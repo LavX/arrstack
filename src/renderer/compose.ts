@@ -314,6 +314,12 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
     if (svc.id === "gluetun") {
       extraEnv.push(...buildGluetunEnv(opts.vpn));
     }
+    if (svc.id === "bazarr" && enabledIds.has("flaresolverr")) {
+      // Bazarr+ 2.8+ reads FLARESOLVERR_URL as the host-wide fallback endpoint
+      // leased to any Subtitle Hub plugin declaring flaresolverr.v1 capability
+      // (a user-saved endpoints.flaresolverr_v1_url setting still takes precedence).
+      extraEnv.push({ key: "FLARESOLVERR_URL", value: "http://flaresolverr:8191/v1" });
+    }
 
     // gluetun publishes its own declared ports plus every VPN-routed service's
     // ports. VPN-routed services themselves publish nothing (they share

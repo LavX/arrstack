@@ -33,7 +33,6 @@ describe("bazarr config.yaml", () => {
     flaskSecretKey: "flask-secret",
     sonarrApiKey: "sonarr-key",
     radarrApiKey: "radarr-key",
-    translatorEncryptionKey: "abcdef0123456789",
   };
 
   test("contains auth section with username and pbkdf2 password", () => {
@@ -75,9 +74,16 @@ describe("bazarr config.yaml", () => {
     expect(output).not.toContain("use_web_scraper");
   });
 
-  test("AI translator encryption key is written so it matches the .env", () => {
+  test("trusts loopback and private/Docker CIDR proxies so Caddy HTTPS Socket.IO works", () => {
     const output = renderBazarrConfig(opts);
-    expect(output).toContain("openrouter_encryption_key: 'abcdef0123456789'");
+    expect(output).toContain("trusted_proxy: '127.0.0.1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16'");
+  });
+
+  test("drops the legacy 2.7 ai-subtitle-translator sidecar block (in-process in 2.8+)", () => {
+    const output = renderBazarrConfig(opts);
+    expect(output).not.toContain("ai-subtitle-translator");
+    expect(output).not.toContain("openrouter_encryption_key");
+    expect(output).not.toContain("gemini-2.5-flash-lite-preview-09-2025");
   });
 
   test("marks Bazarr+ onboarding complete so first visit lands on the dashboard, not /setup", () => {
@@ -213,9 +219,11 @@ describe("FIRST-RUN.md", () => {
     expect(output).toContain("admin");
   });
 
-  test("mentions Jellyseerr manual step", () => {
+  test("mentions Jellyseerr manual step and 5 Bazarr+ providers (no podnapisi)", () => {
     const output = renderFirstRun({ services, hostIp: "192.168.1.10", adminUsername: "admin" });
     expect(output).toContain("Jellyseerr");
+    expect(output).toContain("5 subtitle providers");
+    expect(output).not.toContain("podnapisi");
   });
 });
 

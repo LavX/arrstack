@@ -58,11 +58,9 @@ export const StateSchema = z.object({
   subtitle_languages: z.array(z.string().length(2)).default(["en"]),
   api_keys: z.record(z.string(), z.string()),
   // Long-lived generated secrets that are NOT service API keys but must still
-  // survive reconfigure/resume. Rotating these breaks a running stack: the
-  // AES-GCM key is shared by Bazarr and ai-subtitle-translator (rotating it
-  // orphans everything they encrypted at rest), and the Flask secret would
-  // invalidate all Bazarr sessions. Optional/defaulted so old state.json files
-  // (written before this field existed) still parse.
+  // survive reconfigure/resume. Rotating the Flask secret would invalidate all
+  // Bazarr sessions. translator_encryption_key is retained as optional so
+  // pre-2.8 state.json files still parse cleanly.
   secrets: z
     .object({
       translator_encryption_key: z.string().optional(),

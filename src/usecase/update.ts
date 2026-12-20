@@ -143,13 +143,18 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     phaseTimes["seed-arr-admins"] = d.now() - seedStart;
 
     // Provider Hub: keep the default subtitle providers installed + enabled on
-    // existing installs too (the built-in providers are being retired).
-    // Best-effort: a failure here logs a warning and never fails the update.
+    // existing installs too. Bazarr+ 2.8+ requires form login + password
+    // confirmation for new installs, so pass credentials from admin.txt when
+    // available. Best-effort: a failure here logs a warning and never fails
+    // the update.
     if (state.services_enabled.includes("bazarr")) {
       logAndEcho("[update] Provider Hub: ensuring default subtitle providers");
+      const creds = readAdminCredentials(installDir);
       try {
         await configureBazarrProviderHub({
           apiKey: state.api_keys["bazarr"] ?? "",
+          username: creds?.username ?? state.admin.username,
+          password: creds?.password,
           // Only point the opensubtitles provider at FlareSolverr when it's
           // actually deployed; a legacy install can have bazarr without it.
           flaresolverrUrl: state.services_enabled.includes("flaresolverr")
@@ -206,8 +211,18 @@ async function regenerateInstallerConfig(
   // Existing VPN installs from before the reboot fix don't list deunhealth in
   // services_enabled. Inject it here so `arrstack update` deploys the sidecar
   // that auto-restarts qBittorrent after a reboot (otherwise qbit would carry
-  // the restart label but have no watcher). Idempotent: skipped if present.
-  const enabledIds = [...state.services_enabled];
+  // the restart label but have no watcher). Also prune retired Bazarr+
+  // sidecars (ai-subtitle-translator now runs in-process inside Bazarr+ 2.8+;
+  // opensubtitles-scraper moved into the Subtitle Hub) so state.json stays in
+  // sync with the regenerated compose file and --remove-orphans cleans them up.
+  const retiredServices = new Set(["ai-subtitle-translator", "opensubtitles-scraper"]);
+  let stateChanged = false;
+  const enabledIds = state.services_enabled.filter((id) => {
+    if (!retiredServices.has(id)) return true;
+    log(`[update]   removing retired service ${id} (now built into Bazarr+)`);
+    stateChanged = true;
+    return false;
+  });
   if (
     state.vpn.enabled &&
     enabledIds.includes("qbittorrent") &&
@@ -215,10 +230,13 @@ async function regenerateInstallerConfig(
   ) {
     enabledIds.push("deunhealth");
     log("[update]   adding deunhealth sidecar (auto-restarts qBittorrent after a reboot)");
+    stateChanged = true;
+  }
+  if (stateChanged) {
     // Persist so state.json matches the deployed compose. doctor derives its
-    // service checklist from services_enabled (so it can actually verify the
-    // sidecar is running), and this stops every later update from re-adding and
-    // re-logging it. Written before the docker steps, same as the compose file.
+    // service checklist from services_enabled, and this stops every later
+    // update from re-applying and re-logging the migration. Written before
+    // the docker steps, same as the compose file.
     writeState(installDir, { ...state, services_enabled: enabledIds });
   }
   const services = getServicesByIds(enabledIds);

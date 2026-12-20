@@ -59,13 +59,24 @@ describe("renderCompose", () => {
     expect(output).toContain("max-file");
   });
 
-  test("opensubtitles-scraper is gone; bazarr no longer depends on it", () => {
+  test("opensubtitles-scraper and ai-subtitle-translator are gone; bazarr has no sidecar deps or env", () => {
     const output = renderCompose(getServices(["bazarr", "flaresolverr"]), baseOpts);
     expect(output).not.toContain("opensubtitles-scraper");
     expect(output).not.toContain("OPENSUBTITLES_SCRAPER_URL");
+    expect(output).not.toContain("ai-subtitle-translator");
+    expect(output).not.toContain("ENCRYPTION_KEY");
+    expect(output).not.toContain("OPENROUTER_API_KEY");
     const ctx = buildComposeContext(getServices(["bazarr"]), baseOpts);
     const bazarr = ctx.services.find((s) => s.id === "bazarr")!;
     expect(bazarr.dependsOn.map((d) => d.service)).not.toContain("opensubtitles-scraper");
+    expect(bazarr.dependsOn.map((d) => d.service)).not.toContain("ai-subtitle-translator");
+  });
+
+  test("bazarr receives host-wide FLARESOLVERR_URL when flaresolverr is enabled, omitted otherwise", () => {
+    const withFlare = renderCompose(getServices(["bazarr", "flaresolverr"]), baseOpts);
+    expect(withFlare).toContain("FLARESOLVERR_URL=http://flaresolverr:8191/v1");
+    const withoutFlare = renderCompose(getServices(["bazarr"]), baseOpts);
+    expect(withoutFlare).not.toContain("FLARESOLVERR_URL=");
   });
 
   test("arrstack network is defined", () => {

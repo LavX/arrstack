@@ -383,12 +383,13 @@ describe("buildStateFromWizard", () => {
     expect(state.services_enabled).not.toContain("deunhealth");
   });
 
-  test("enabling bazarr no longer auto-adds opensubtitles-scraper", () => {
+  test("enabling bazarr auto-adds flaresolverr only (no opensubtitles-scraper or ai-subtitle-translator)", () => {
     const state = buildStateFromWizard(
       makeWizardState({ services: [{ id: "bazarr", name: "Bazarr+", checked: true }] })
     );
     expect(state.services_enabled).not.toContain("opensubtitles-scraper");
-    expect(state.services_enabled).toContain("flaresolverr"); // still bundled
+    expect(state.services_enabled).not.toContain("ai-subtitle-translator");
+    expect(state.services_enabled).toContain("flaresolverr");
   });
 
   test("installer_version is a non-empty string", () => {

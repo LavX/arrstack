@@ -103,11 +103,10 @@ export function buildStateFromWizard(
     enabledIds.push("deunhealth");
   }
 
-  // Bazarr+ bundle: when bazarr is checked, auto-add its dependencies
+  // Bazarr+ bundle: when bazarr is checked, auto-add FlareSolverr for Cloudflare-gated providers.
+  // AI subtitle translation runs in-process inside Bazarr+ 2.8+, so no translator sidecar is needed.
   if (enabledIds.includes("bazarr")) {
-    for (const dep of ["flaresolverr", "ai-subtitle-translator"]) {
-      if (!enabledIds.includes(dep)) enabledIds.push(dep);
-    }
+    if (!enabledIds.includes("flaresolverr")) enabledIds.push("flaresolverr");
   }
 
   const extraPaths = ws.extraPaths
@@ -225,10 +224,10 @@ function readExistingAdminPassword(installDir: string): string | null {
 
 // Services managed automatically by the installer, hidden from the user grid
 // Infrastructure: caddy, ddns containers, dnsmasq
-// Bazarr+ deps: flaresolverr, ai-subtitle-translator (bundled with Bazarr+)
+// Bazarr+ deps: flaresolverr (bundled with Bazarr+)
 const AUTO_MANAGED_SERVICES = new Set([
   "caddy", "cloudflare-ddns", "duckdns-updater", "dnsmasq", "deunhealth",
-  "flaresolverr", "ai-subtitle-translator",
+  "flaresolverr",
 ]);
 
 function buildInitialServices(existingEnabled?: string[]): WizardServiceItem[] {

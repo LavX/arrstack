@@ -1,6 +1,5 @@
 import { writeFileSync, readFileSync, mkdirSync, chownSync } from "node:fs";
 import { join } from "node:path";
-import { randomBytes } from "node:crypto";
 
 import type { State } from "../state/schema.js";
 import type { Logger } from "../lib/log.js";
@@ -185,21 +184,17 @@ export async function runInstall(
   let bazarrHash = "";
   let hostIp = "localhost";
   // Long-lived secrets: reuse whatever a prior install persisted so a
-  // reconfigure/resume does NOT rotate them. The AES-GCM key is shared between
-  // the .env (-> ai-subtitle-translator) and Bazarr's config.yaml so their
-  // encryption matches (rotating it orphans data encrypted at rest); the Flask
-  // secret backs Bazarr's sessions. Both are written back into state.json below.
-  // Precedence: the value persisted in state.json (v1.1.1+) wins; otherwise, for
-  // an install created before the secrets field existed, recover the key already
-  // baked into the .env / Bazarr config so we do NOT rotate it (rotating orphans
-  // everything Bazarr and the translator encrypted at rest). Only mint a new one
-  // on a genuinely fresh install where neither exists.
+  // reconfigure/resume does NOT rotate them. The Flask secret backs Bazarr's
+  // sessions; any legacy translator_encryption_key from a pre-2.8 install is
+  // preserved if present, without minting a new one for fresh 2.8+ installs
+  // (AI translation now runs in-process inside Bazarr+).
   const secrets: State["secrets"] = { ...(state.secrets ?? {}) };
-  const translatorEncryptionKey =
+  const legacyEncryptionKey =
     secrets.translator_encryption_key ??
-    readSecretFromFile(join(installDir, ".env"), /^ENCRYPTION_KEY=(.+)$/m) ??
-    randomBytes(32).toString("hex");
-  secrets.translator_encryption_key = translatorEncryptionKey;
+    readSecretFromFile(join(installDir, ".env"), /^ENCRYPTION_KEY=(.+)$/m);
+  if (legacyEncryptionKey) {
+    secrets.translator_encryption_key = legacyEncryptionKey;
+  }
   const bazarrFlaskSecret =
     secrets.bazarr_flask_secret ??
     readSecretFromFile(
@@ -256,7 +251,7 @@ export async function runInstall(
         state.remote_access.mode === "duckdns"
           ? state.remote_access.token
           : undefined,
-      encryptionKey: translatorEncryptionKey,
+      encryptionKey: legacyEncryptionKey,
     });
     writeFileSync(join(installDir, ".env"), content, { mode: 0o600 });
   });
@@ -355,7 +350,6 @@ export async function runInstall(
         flaskSecretKey: bazarrFlaskSecret,
         sonarrApiKey: apiKeys["sonarr"] ?? "",
         radarrApiKey: apiKeys["radarr"] ?? "",
-        translatorEncryptionKey,
       });
       writeFileSync(join(bazarrConfigDir, "config.yaml"), yaml);
     }
@@ -541,13 +535,16 @@ export async function runInstall(
   }
 
   // Step 12b2b: Install + enable the default subtitle providers via the Bazarr+
-  // Provider Hub (the built-in providers are being retired). Best-effort: a
-  // provider that fails to install just logs a warning and never aborts install.
+  // Subtitle Hub (seeded automatically on first boot in Bazarr+ 2.8+, installed
+  // on demand otherwise). Best-effort: a provider that fails to install logs a
+  // warning and never aborts install.
   if (has("bazarr")) {
     await runStep("Installing Bazarr subtitle providers (Provider Hub)", onStep, log, async () => {
       try {
         await configureBazarrProviderHub({
           apiKey: apiKeys["bazarr"] ?? "",
+          username: state.admin.username,
+          password: adminPassword,
           // Only point the opensubtitles provider at FlareSolverr when it's
           // actually deployed; a legacy install can have bazarr without it.
           flaresolverrUrl: has("flaresolverr") ? "http://flaresolverr:8191/v1" : "",

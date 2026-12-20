@@ -9,11 +9,11 @@ export interface EnvRendererOptions {
   apiKeys: Record<string, string>;
   cfApiToken?: string;
   duckdnsToken?: string;
-  // Shared between bazarr and ai-subtitle-translator for encrypting OpenRouter
-  // keys in transit per the Bazarr+ protocol. 32 bytes hex.
+  // Legacy optional keys retained only so upgrades from pre-2.8 installs can
+  // preserve an existing .env without dropping values. Bazarr+ 2.8+ runs AI
+  // translation in-process via its built-in Translation page and does not use
+  // ENCRYPTION_KEY or OPENROUTER_API_KEY env vars.
   encryptionKey?: string;
-  // OpenRouter API key the user pastes during install. Empty by default; the
-  // user can set it later in Bazarr+ Settings > AI Translator.
   openrouterApiKey?: string;
 }
 
@@ -45,9 +45,9 @@ export function renderEnvFile(opts: EnvRendererOptions): string {
     lines.push(`ENCRYPTION_KEY=${opts.encryptionKey}`);
   }
 
-  // Always write the key (empty by default) so docker-compose variable
-  // substitution never fails with "required variable not set".
-  lines.push(`OPENROUTER_API_KEY=${opts.openrouterApiKey ?? ""}`);
+  if (opts.openrouterApiKey !== undefined) {
+    lines.push(`OPENROUTER_API_KEY=${opts.openrouterApiKey}`);
+  }
 
   return lines.join("\n") + "\n";
 }

@@ -211,6 +211,38 @@ test("runUpdate attempts the Bazarr Provider Hub wiring when bazarr is enabled",
   }
   const logTxt = readFileSync(join(dir, "update.log"), "utf-8");
   expect(logTxt.toLowerCase()).toContain("provider hub");
+  const compose = readFileSync(join(dir, "docker-compose.yml"), "utf-8");
+  expect(compose).toContain("FLARESOLVERR_URL=http://flaresolverr:8191/v1");
+});
+
+test("runUpdate prunes retired Bazarr+ sidecars (ai-subtitle-translator, opensubtitles-scraper) from state and compose", async () => {
+  const dir = makeInstallDir(true, false);
+  writeState(dir, {
+    ...VALID_STATE,
+    install_dir: dir,
+    services_enabled: ["sonarr", "bazarr", "flaresolverr", "ai-subtitle-translator", "opensubtitles-scraper"],
+  });
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: any) => {
+    const u = String(url);
+    if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+    if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  }) as any;
+  try {
+    const { deps } = makeDeps();
+    await silently(() => runUpdate(dir, deps));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  const compose = readFileSync(join(dir, "docker-compose.yml"), "utf-8");
+  expect(compose).not.toContain("ai-subtitle-translator");
+  expect(compose).not.toContain("opensubtitles-scraper");
+  const persisted = readState(dir);
+  expect(persisted?.services_enabled).not.toContain("ai-subtitle-translator");
+  expect(persisted?.services_enabled).not.toContain("opensubtitles-scraper");
+  const logTxt = readFileSync(join(dir, "update.log"), "utf-8");
+  expect(logTxt).toContain("removing retired service ai-subtitle-translator");
 });
 
 test("runUpdate seeds arr admin credentials from admin.txt after a failed install", async () => {

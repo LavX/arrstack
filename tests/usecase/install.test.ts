@@ -2123,6 +2123,88 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       expect(brandNewRecreateCalls).toBe(0);
       expect(readState(brandNewDir)?.caddy_recreate_pending).toBeUndefined();
 
+      // Missing Caddyfile with an EXISTING Caddy container schedules recreate right
+      // after Step 6, runs --force-recreate once, and clears caddy_recreate_pending.
+      const runningCaddyDir = mkdtempSync(join(tmpdir(), "arrstack-running-caddy-"));
+      const runningCaddyStorage = mkdtempSync(join(tmpdir(), "arrstack-running-data-"));
+      dirsToClean.push(runningCaddyDir, runningCaddyStorage);
+      let runningPendingAfterStep6: boolean | undefined;
+      let runningRecreateCalls = 0;
+      await runInstall(
+        {
+          ...baseState,
+          install_dir: runningCaddyDir,
+          storage_root: runningCaddyStorage,
+          services_enabled: ["caddy"],
+        },
+        "AdminPass123!",
+        (update) => {
+          if (update.step === "Render Caddyfile" && update.status === "done") {
+            runningPendingAfterStep6 = readState(runningCaddyDir)?.caddy_recreate_pending;
+          }
+        },
+        {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            if (argv.includes("ps") && argv.includes("-aq") && argv.includes("caddy")) {
+              return { ok: true, code: 0, stdout: "caddy-running-123\n", stderr: "" };
+            }
+            if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+              runningRecreateCalls += 1;
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        },
+      );
+      expect(runningPendingAfterStep6).toBe(true);
+      expect(runningRecreateCalls).toBe(1);
+      expect(readState(runningCaddyDir)?.caddy_recreate_pending).toBeUndefined();
+
+      // Missing Caddyfile with FAILED Caddy inspection (`ps -aq caddy` returns !ok)
+      // fails safe: schedules caddy_recreate_pending right after Step 6 so the marker
+      // survives an interruption and forces recreation on retry.
+      const failedPsDir = mkdtempSync(join(tmpdir(), "arrstack-failed-ps-caddy-"));
+      const failedPsStorage = mkdtempSync(join(tmpdir(), "arrstack-failed-ps-data-"));
+      dirsToClean.push(failedPsDir, failedPsStorage);
+      let failedPsPendingAfterStep6: boolean | undefined;
+      await expect(
+        runInstall(
+          {
+            ...baseState,
+            install_dir: failedPsDir,
+            storage_root: failedPsStorage,
+            services_enabled: ["caddy"],
+          },
+          "AdminPass123!",
+          (update) => {
+            if (update.step === "Render Caddyfile" && update.status === "done") {
+              failedPsPendingAfterStep6 = readState(failedPsDir)?.caddy_recreate_pending;
+            }
+            if (update.step === "Render Caddy Dockerfile" && update.status === "done") {
+              throw new Error("interrupted after failed caddy ps");
+            }
+          },
+          {
+            getHostIpFn: async () => "127.0.0.1",
+            waitForHealthFn: async () => {},
+            execFn: async (cmd) => {
+              const argv = Array.isArray(cmd) ? cmd : [cmd];
+              if (argv.includes("ps") && argv.includes("-aq") && argv.includes("caddy")) {
+                return { ok: false, code: 1, stdout: "", stderr: "docker daemon timeout" };
+              }
+              return { ok: true, code: 0, stdout: "", stderr: "" };
+            },
+          },
+        ),
+      ).rejects.toThrow(/interrupted after failed caddy ps/);
+      expect(failedPsPendingAfterStep6).toBe(true);
+      expect(readState(failedPsDir)?.caddy_recreate_pending).toBe(true);
+
       // Fresh install with missing state.json and an existing Caddyfile (or running
       // Caddy container) initializes bazarr_providers_provisioned: [] in Step 6.
       // If interrupted right after Step 6b (before Step 7 writes Bazarr auth config

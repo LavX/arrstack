@@ -4,6 +4,7 @@ import {
   renderBazarrConfig,
   mergeBazarrConfig,
   readExistingBazarrApiKey,
+  readExistingBazarrFlaskSecret,
 } from "../../src/renderer/bazarr-config";
 import { renderQbitConfig } from "../../src/renderer/qbit-config";
 import { renderRecyclarrConfig } from "../../src/renderer/recyclarr-config";
@@ -198,6 +199,26 @@ describe("bazarr config.yaml", () => {
       "  secrets_encryption_key: test-master-key-for-bazarr-283",
     ].join("\n");
     expect(readExistingBazarrApiKey(legacy)).toBeUndefined();
+
+    // readExistingBazarrFlaskSecret decrypts enc:v1:... using general.secrets_encryption_key,
+    // preserves plaintext values, and never returns raw ciphertext on failure.
+    const flaskEncrypted = [
+      "general:",
+      `  flask_secret_key: ${fernetToken}`,
+      "  secrets_encryption_key: test-master-key-for-bazarr-283",
+    ].join("\n");
+    expect(readExistingBazarrFlaskSecret(flaskEncrypted)).toBe("user-rotated-api-key-9876543210");
+    expect(
+      readExistingBazarrFlaskSecret("general:\n  flask_secret_key: plain-flask-secret\n"),
+    ).toBe("plain-flask-secret");
+    expect(
+      readExistingBazarrFlaskSecret(`general:\n  flask_secret_key: ${fernetToken}\n`),
+    ).toBeUndefined();
+    expect(
+      readExistingBazarrFlaskSecret(
+        flaskEncrypted.replace("test-master-key-for-bazarr-283", "wrong-key"),
+      ),
+    ).toBeUndefined();
   });
 
   test("drops the legacy 2.7 ai-subtitle-translator sidecar block (in-process in 2.8+)", () => {

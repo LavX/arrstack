@@ -37,6 +37,12 @@ function makeInstallDir(withCompose = true, withState = true): string {
   return dir;
 }
 
+function seedBazarrConfig(dir: string, content = "auth:\n  type: form\n"): void {
+  const cfgDir = join(dir, "config", "bazarr", "config");
+  mkdirSync(cfgDir, { recursive: true });
+  writeFileSync(join(cfgDir, "config.yaml"), content);
+}
+
 afterEach(() => {
   for (const d of created) rmSync(d, { recursive: true, force: true });
   created = [];
@@ -204,6 +210,7 @@ test("runUpdate does not re-add deunhealth when it's already in services_enabled
 
 test("runUpdate attempts the Bazarr Provider Hub wiring when bazarr is enabled", async () => {
   const dir = makeInstallDir(true, false);
+  seedBazarrConfig(dir);
   writeState(dir, { ...VALID_STATE, install_dir: dir, services_enabled: ["sonarr", "bazarr", "flaresolverr"] });
   const origFetch = globalThis.fetch;
   // Fake a reachable-but-empty Provider Hub so the wiring runs fast instead of
@@ -228,6 +235,7 @@ test("runUpdate attempts the Bazarr Provider Hub wiring when bazarr is enabled",
 
 test("runUpdate prunes retired Bazarr+ sidecars (ai-subtitle-translator, opensubtitles-scraper) from state and compose", async () => {
   const dir = makeInstallDir(true, false);
+  seedBazarrConfig(dir);
   writeState(dir, {
     ...VALID_STATE,
     install_dir: dir,
@@ -256,6 +264,7 @@ test("runUpdate prunes retired Bazarr+ sidecars (ai-subtitle-translator, opensub
 
 test("runUpdate syncs bazarr-docker-proxy with state.bazarr_managed_containers", async () => {
   const dir = makeInstallDir(true, false);
+  seedBazarrConfig(dir);
   writeState(dir, {
     ...VALID_STATE,
     install_dir: dir,
@@ -285,6 +294,7 @@ test("runUpdate syncs bazarr-docker-proxy with state.bazarr_managed_containers",
 
 test("runUpdate removes bazarr-docker-proxy when bazarr_managed_containers flips to false (OCI revocation)", async () => {
   const dir = makeInstallDir(true, false);
+  seedBazarrConfig(dir);
   writeState(dir, {
     ...VALID_STATE,
     install_dir: dir,
@@ -313,6 +323,7 @@ test("runUpdate removes bazarr-docker-proxy when bazarr_managed_containers flips
 
 test("runUpdate rolls back docker-compose.yml and unlinks newly-created Caddyfile if compose up fails", async () => {
   const dir = makeInstallDir(true, false);
+  seedBazarrConfig(dir);
   writeFileSync(join(dir, "docker-compose.yml"), "# original-compose\n");
   // Caddyfile intentionally absent prior to update.
   writeState(dir, {
@@ -416,6 +427,7 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verifie
 
   // Case 1: container owned by this Compose project existed before up and was removed -> confirms and clears flag.
   const ownedDir = makeInstallDir(true, false);
+  seedBazarrConfig(ownedDir);
   writeState(ownedDir, {
     ...VALID_STATE,
     install_dir: ownedDir,
@@ -472,6 +484,7 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verifie
 
   // Case 2: stale state.json & compose YAML mention ai-subtitle-translator, but NO owned container existed -> does NOT confirm.
   const staleDir = makeInstallDir(true, false);
+  seedBazarrConfig(staleDir);
   writeFileSync(join(staleDir, "docker-compose.yml"), "services:\n  ai-subtitle-translator:\n    image: old\n");
   writeState(staleDir, {
     ...VALID_STATE,
@@ -510,6 +523,7 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verifie
 
   // Case 3: first confirm attempt fails (HTTP 500) -> pending flag persists and second run confirms + clears it.
   const retryDir = makeInstallDir(true, false);
+  seedBazarrConfig(retryDir);
   writeState(retryDir, {
     ...VALID_STATE,
     install_dir: retryDir,
@@ -574,6 +588,7 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verifie
 
 test("runUpdate clears pending flag on 'none' only when Bazarr StartedAt is after removal (keeps it if earlier) and persists bazarr_providers_provisioned", async () => {
   const dir = makeInstallDir(true, false);
+  seedBazarrConfig(dir);
   writeState(dir, {
     ...VALID_STATE,
     install_dir: dir,
@@ -672,6 +687,7 @@ test("runUpdate clears pending flag on 'none' only when Bazarr StartedAt is afte
 
 test("runUpdate persists verified legacy removal evidence even when docker compose up fails partially after removing the orphan", async () => {
   const dir = makeInstallDir(true, false);
+  seedBazarrConfig(dir);
   writeFileSync(join(dir, "docker-compose.yml"), "# prior-compose\n");
   writeState(dir, {
     ...VALID_STATE,
@@ -715,6 +731,7 @@ test("runUpdate persists verified legacy removal evidence even when docker compo
 
 test("readState normalizes malformed bazarr_legacy_translator_removed_at to undefined while preserving pending flag, and delayed removal stamps post-verification time", async () => {
   const dir = makeInstallDir(true, false);
+  seedBazarrConfig(dir);
   // Every malformed or non-ISO timestamp (including strings Date.parse accepts
   // like "0", "2025", "1/1/1970") must normalize to undefined while preserving pending=true.
   for (const badTs of ["not-a-valid-timestamp", "0", "2025", "1/1/1970"]) {
@@ -901,6 +918,7 @@ test("runUpdate summary reports changed service images", async () => {
 
 test("runUpdate logs a warning and retries Hub persistence when an in-progress state write fails", async () => {
   const dir = makeInstallDir(true, false);
+  seedBazarrConfig(dir);
   writeState(dir, {
     ...VALID_STATE,
     install_dir: dir,
@@ -1209,6 +1227,7 @@ test("runUpdate persists caddy_recreate_pending before replacing Caddyfile and p
   // with a changed Caddyfile preserves BOTH bazarr_legacy_translator_confirm_pending
   // (with removed_at) AND caddy_recreate_pending across Caddyfile rollback.
   const rollbackDir = makeInstallDir(true, false);
+  seedBazarrConfig(rollbackDir);
   writeState(rollbackDir, {
     ...VALID_STATE,
     install_dir: rollbackDir,
@@ -1260,6 +1279,7 @@ test("runUpdate persists caddy_recreate_pending before replacing Caddyfile and p
   // `caddy` --force-recreate fails; BOTH legacy translator confirmation state
   // AND caddy_recreate_pending are persisted together.
   const recreateFailDir = makeInstallDir(true, false);
+  seedBazarrConfig(recreateFailDir);
   writeState(recreateFailDir, {
     ...VALID_STATE,
     install_dir: recreateFailDir,
@@ -1311,6 +1331,7 @@ test("runUpdate persists caddy_recreate_pending before replacing Caddyfile and p
   // legacy translator removal AND caddy_recreate_pending were ALREADY persisted
   // before `execFn` was invoked.
   const throwDir = makeInstallDir(true, false);
+  seedBazarrConfig(throwDir);
   writeState(throwDir, {
     ...VALID_STATE,
     install_dir: throwDir,
@@ -1426,6 +1447,42 @@ test("runUpdate persists caddy_recreate_pending before replacing Caddyfile and p
   expect(noContainerRecreates).toBe(0);
   expect(readState(noCaddyContainerDir)?.caddy_recreate_pending).toBeUndefined();
 
+  // Case E3: Missing Caddyfile on disk when `ps -aq caddy` FAILS fails safe
+  // (persists caddy_recreate_pending before build and force-recreates caddy).
+  const failedPsCaddyDir = makeInstallDir(true, false);
+  writeState(failedPsCaddyDir, {
+    ...VALID_STATE,
+    install_dir: failedPsCaddyDir,
+    services_enabled: ["caddy", "sonarr"],
+  });
+  let failedPsPendingBeforeBuild: boolean | undefined;
+  let failedPsRecreates = 0;
+  const { deps: failedPsDeps } = makeDeps({
+    runStreaming: async (argv) => {
+      if (argv.includes("build")) {
+        failedPsPendingBeforeBuild = readState(failedPsCaddyDir)?.caddy_recreate_pending;
+      }
+      return { ok: true, code: 0 };
+    },
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      if (argv.includes("ps") && argv.includes("-aq") && argv.includes("caddy")) {
+        return { ok: false, code: 1, stdout: "", stderr: "docker daemon timeout" };
+      }
+      if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+        failedPsRecreates += 1;
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await silently(() => runUpdate(failedPsCaddyDir, failedPsDeps));
+  expect(failedPsPendingBeforeBuild).toBe(true);
+  expect(failedPsRecreates).toBe(1);
+  expect(readState(failedPsCaddyDir)?.caddy_recreate_pending).toBeUndefined();
+
   // Case F: Stale caddy_recreate_pending is cleared without invoking
   // --force-recreate when caddy is disabled.
   const disabledCaddyDir = makeInstallDir(true, false);
@@ -1451,4 +1508,69 @@ test("runUpdate persists caddy_recreate_pending before replacing Caddyfile and p
   await silently(() => runUpdate(disabledCaddyDir, disabledCaddyDeps));
   expect(disabledRecreates).toBe(0);
   expect(readState(disabledCaddyDir)?.caddy_recreate_pending).toBeUndefined();
+});
+
+test("runUpdate rejects missing or empty Bazarr config.yaml with ZERO Docker calls while preserving deliberate auth.type: null", async () => {
+  // Missing config.yaml, 0-byte file, and comment-only file on a completed install
+  // must all abort BEFORE captureImages or any Docker/Compose command.
+  for (const variant of ["missing", "", "# comment-only\n   \n"] as const) {
+    const dir = makeInstallDir(true, false);
+    writeState(dir, {
+      ...VALID_STATE,
+      install_dir: dir,
+      services_enabled: ["sonarr", "bazarr", "flaresolverr"],
+      api_keys: { bazarr: "BZKEY" },
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    if (variant !== "missing") {
+      seedBazarrConfig(dir, variant);
+    }
+    let captureCount = 0;
+    let execCount = 0;
+    const { deps, calls } = makeDeps({
+      captureImages: async () => {
+        captureCount += 1;
+        return new Map();
+      },
+      execFn: async () => {
+        execCount += 1;
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await expect(silently(() => runUpdate(dir, deps))).rejects.toThrow(
+      /missing or empty.*arrstack install --resume/i,
+    );
+    expect(captureCount).toBe(0);
+    expect(execCount).toBe(0);
+    expect(calls).toHaveLength(0);
+  }
+
+  // Deliberate auth.type: null in a non-empty config.yaml is preserved and updates normally.
+  const authNullDir = makeInstallDir(true, false);
+  seedBazarrConfig(authNullDir, "auth:\n  type: null\n  apikey: keep-null-auth-key\n");
+  writeState(authNullDir, {
+    ...VALID_STATE,
+    install_dir: authNullDir,
+    services_enabled: ["sonarr", "bazarr", "flaresolverr"],
+    api_keys: { bazarr: "keep-null-auth-key" },
+    install_completed_at: "2026-12-19T00:00:00.000Z",
+  });
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: any) => {
+    const u = String(url);
+    if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+    if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  }) as any;
+  try {
+    const { deps, calls } = makeDeps();
+    await silently(() => runUpdate(authNullDir, deps));
+    expect(calls.some((c) => c.argv.includes("up"))).toBe(true);
+    expect(readFileSync(join(authNullDir, "config", "bazarr", "config", "config.yaml"), "utf-8")).toContain(
+      "type: null",
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

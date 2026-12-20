@@ -23,7 +23,7 @@ import type { Service } from "../catalog/schema.js";
 import type { PendingHubJob, State } from "../state/schema.js";
 import { renderCaddyfile } from "../renderer/caddy.js";
 import { renderCompose } from "../renderer/compose.js";
-import { readExistingBazarrApiKey } from "../renderer/bazarr-config.js";
+import { isEmptyBazarrYaml, readExistingBazarrApiKey } from "../renderer/bazarr-config.js";
 import { resolveVpnWireguardKey } from "../wiring/nordvpn.js";
 import {
   confirmLegacyTranslatorStopped,
@@ -122,11 +122,11 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
   }
 
   // Refuse to deploy an incomplete initial installation (e.g. interrupted
-  // before service authentication configs and admin.txt were written), so
-  // `arrstack update` can never start Bazarr+ or Arr services unauthenticated.
+  // before Step 7 writes Bazarr+ authentication config and Step 8b writes
+  // admin.txt), so `arrstack update` cannot start Bazarr+ unauthenticated.
   if (state.install_in_progress === true && !state.install_completed_at) {
     throw new Error(
-      `Initial installation in ${installDir} did not complete. Finish setup before updating with: arrstack install --install-dir ${shellQuote(installDir)}`,
+      `Initial installation in ${installDir} did not complete. Finish setup before updating with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
     );
   }
 
@@ -158,22 +158,32 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     // Validate Bazarr's config path and capture any live Bazarr API key
     // (plaintext or Fernet-encrypted) BEFORE running any Docker/Compose command.
     // Abort deployment if Bazarr is enabled and its config path traverses a
-    // symlink or non-regular file; fall back to stored API key only on ordinary
-    // permission/read errors.
+    // symlink/non-regular file OR is missing/empty (starting Bazarr+ without
+    // config.yaml defaults auth.type to None and exposes the API key in UI).
+    // Deliberate non-empty configs (including explicit `auth.type: null`) are
+    // preserved. Fall back to stored API key only on ordinary read errors.
     let preDeployBazarrApiKey: string | undefined;
     if (state.services_enabled.includes("bazarr")) {
+      let bazarrYaml: string | null = null;
+      let bazarrReadErr: unknown;
       try {
-        const yaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
-        if (yaml !== null) {
-          preDeployBazarrApiKey = readExistingBazarrApiKey(yaml);
-        }
+        bazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
       } catch (err: any) {
         if (err instanceof UnsafePathError) {
           throw err;
         }
+        bazarrReadErr = err;
+      }
+      if (bazarrReadErr !== undefined) {
         logAndEcho(
-          `[update]   warning: could not read ${bazarrConfigPath} (${err?.message ?? err}); using stored API key`,
+          `[update]   warning: could not read ${bazarrConfigPath} (${(bazarrReadErr as Error)?.message ?? bazarrReadErr}); using stored API key`,
         );
+      } else if (bazarrYaml === null || isEmptyBazarrYaml(bazarrYaml)) {
+        throw new Error(
+          `Bazarr configuration is missing or empty at ${bazarrConfigPath}. Starting Bazarr+ without config.yaml would leave authentication disabled. Restore from backup or run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+        );
+      } else {
+        preDeployBazarrApiKey = readExistingBazarrApiKey(bazarrYaml);
       }
     }
 

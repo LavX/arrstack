@@ -32,7 +32,9 @@ import {
   renderBazarrConfig,
   mergeBazarrConfig,
   isEmptyBazarrYaml,
+  isEncryptedBazarrSecret,
   readExistingBazarrApiKey,
+  readExistingBazarrFlaskSecret,
   hasEncryptedBazarrApiKey,
   type BazarrConfigOptions,
   type MergeBazarrConfigOptions,
@@ -517,17 +519,25 @@ export async function runInstall(
     /^OPENROUTER_API_KEY=(.+)$/m,
     installDir,
   );
-  const bazarrFlaskSecret =
-    secrets.bazarr_flask_secret ??
-    readSecretFromFile(
-      join(installDir, "config", "bazarr", "config", "config.yaml"),
-      // Bazarr rewrites this file at runtime, so be strict: anchor to the line,
-      // require a same-line (not newline-swallowed) value, and strip optional
-      // surrounding quotes. An empty/quoted/commented key then falls through to
-      // generation rather than capturing the wrong text.
-      /^\s*flask_secret_key:[ \t]*["']?([^"'\s]+)["']?\s*$/m,
+  let existingBazarrFlaskSecret: string | undefined;
+  try {
+    const rawBazarrCfg = readRegularFileNoFollow(
       installDir,
-    ) ??
+      join(installDir, "config", "bazarr", "config", "config.yaml"),
+    );
+    if (rawBazarrCfg !== null) {
+      existingBazarrFlaskSecret = readExistingBazarrFlaskSecret(rawBazarrCfg);
+    }
+  } catch (err) {
+    if (err instanceof UnsafePathError) throw err;
+  }
+  const persistedFlaskSecret =
+    secrets.bazarr_flask_secret && !isEncryptedBazarrSecret(secrets.bazarr_flask_secret)
+      ? secrets.bazarr_flask_secret
+      : undefined;
+  const bazarrFlaskSecret =
+    persistedFlaskSecret ??
+    existingBazarrFlaskSecret ??
     generateApiKey();
   secrets.bazarr_flask_secret = bazarrFlaskSecret;
 
@@ -665,7 +675,15 @@ export async function runInstall(
             ["docker", "compose", "-f", composeFileForCaddyCheck, "ps", "-aq", "caddy"],
             { timeoutMs: 15_000 },
           );
-          caddyContainerExists = psCaddy.ok && psCaddy.stdout.trim().length > 0;
+          if (!psCaddy.ok) {
+            log.warn(
+              "caddy",
+              `could not inspect existing caddy container (${psCaddy.stderr.trim() || `exit ${psCaddy.code}`}); scheduling caddy recreate defensively`,
+            );
+            caddyContainerExists = true;
+          } else {
+            caddyContainerExists = psCaddy.stdout.trim().length > 0;
+          }
         }
         if (prevCaddyfile !== null || caddyContainerExists) {
           caddyRecreatePending = true;

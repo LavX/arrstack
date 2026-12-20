@@ -19,14 +19,26 @@ Your media library is irreplaceable to you. Your configs took an hour of tuning 
   TMP=""
 )
 
-# Media: rsync to a separate disk, nightly (verify backup mount, per-library source files,
-# and a --max-delete cap BEFORE deleting anything; add `mountpoint -q` for each separate source mount)
+# Media: rsync to a separate disk, nightly (verify backup mount, source mount identity,
+# per-library source files, and a --max-delete cap BEFORE deleting anything)
 (
   set -euo pipefail
   trap 'echo "Media backup aborted at line $LINENO" >&2' ERR
-  SRC="$HOME/arrstack/data/media"
+  # Set SRC to your storage_root/media path and MEDIA_MOUNT to its mountpoint.
+  # Set SRC="$HOME/arrstack/data/media" and MEDIA_MOUNT="" only if media lives on the root filesystem.
+  SRC="/mnt/media"
+  MEDIA_MOUNT="/mnt/media"
+  # List any separate per-library mounts here (for example: EXTRA_MEDIA_MOUNTS=(/mnt/media/movies /mnt/media/tv)).
+  EXTRA_MEDIA_MOUNTS=()
   DST="/mnt/backup/media"
   mountpoint -q /mnt/backup
+  if [[ -n "$MEDIA_MOUNT" ]]; then
+    mountpoint -q "$MEDIA_MOUNT" || { echo "Refusing rsync --delete: $MEDIA_MOUNT is not mounted (set MEDIA_MOUNT to your media mountpoint, or '' only if media lives on the root filesystem)" >&2; exit 1; }
+    [[ "$(findmnt -no TARGET -T "$SRC")" == "$MEDIA_MOUNT" ]] || { echo "Refusing rsync --delete: $SRC is not on mountpoint $MEDIA_MOUNT" >&2; exit 1; }
+  fi
+  for extra_mnt in "${EXTRA_MEDIA_MOUNTS[@]}"; do
+    mountpoint -q "$extra_mnt" || { echo "Refusing rsync --delete: library mount $extra_mnt is not mounted" >&2; exit 1; }
+  done
   if [[ -e "$DST" ]]; then
     [[ -d "$DST" && -r "$DST" && -x "$DST" ]] || { echo "Refusing rsync --delete: backup destination $DST is not readable" >&2; exit 1; }
   fi

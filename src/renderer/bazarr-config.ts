@@ -151,6 +151,31 @@ export function hasEncryptedBazarrApiKey(existingYaml: string): boolean {
   }
 }
 
+// Read general.flask_secret_key from an existing Bazarr+ config.yaml. Supports
+// both plaintext secrets and Bazarr+ 2.8+ Fernet-encrypted values ("enc:v1:...")
+// when general.secrets_encryption_key is present. Never returns raw ciphertext.
+export function readExistingBazarrFlaskSecret(existingYaml: string): string | undefined {
+  try {
+    const parsed = YAML.parse(existingYaml) as {
+      general?: { flask_secret_key?: unknown; secrets_encryption_key?: unknown };
+    } | null;
+    const rawSecret = parsed?.general?.flask_secret_key;
+    if (typeof rawSecret !== "string") return undefined;
+    const trimmed = rawSecret.trim();
+    if (!trimmed) return undefined;
+    if (!isEncryptedBazarrSecret(trimmed)) {
+      return trimmed;
+    }
+    const masterKey = parsed?.general?.secrets_encryption_key;
+    if (typeof masterKey !== "string" || !masterKey.trim()) {
+      return undefined;
+    }
+    return decryptBazarrFernetSecret(trimmed, masterKey);
+  } catch {
+    return undefined;
+  }
+}
+
 // Merge installer-owned wiring keys into an existing Bazarr+ config.yaml
 // without clobbering Bazarr+-managed secrets or user customizations.
 // Preserves general.secrets_encryption_key, explicit auth.type: null (disabled

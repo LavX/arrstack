@@ -94,23 +94,50 @@ If Bazarr+ OCI cleanup was incomplete, `config/bazarr/provider_hub/oci_owner_id`
 The installer never deletes your media directory for you. If you truly want every byte gone:
 
 ```bash
-# 1. Capture the storage root BEFORE purging state.json
-STORAGE_ROOT=$(jq -er '.storage_root | select(type == "string" and length > 0)' < ~/arrstack/state.json)
+(
+  set -euo pipefail
+  INSTALL_DIR=$(realpath ~/arrstack)
+  REAL_HOME=$(realpath "$HOME")
 
-# 2. Stop containers, remove Bazarr+ OCI resources, and purge installer files and config/
-arrstack uninstall --purge
+  # 1. Capture and validate the canonical storage root BEFORE purging state.json
+  STORAGE_ROOT=$(jq -er '.storage_root | select(type == "string" and length > 0)' < "$INSTALL_DIR/state.json")
+  [[ "$STORAGE_ROOT" = /* ]] || { echo "Refusing relative storage_root: $STORAGE_ROOT" >&2; exit 1; }
+  REAL_STORAGE=$(realpath "$STORAGE_ROOT")
+  case "$REAL_STORAGE" in
+    /|/home|/root|/mnt|/srv|/var|/opt|/usr|/etc)
+      echo "Refusing dangerous storage_root: $REAL_STORAGE" >&2
+      exit 1
+      ;;
+  esac
+  if [[ "$REAL_HOME" = "$REAL_STORAGE" || "$REAL_HOME" = "$REAL_STORAGE"/* || "$INSTALL_DIR" = "$REAL_STORAGE" || "$INSTALL_DIR" = "$REAL_STORAGE"/* ]]; then
+    echo "Refusing storage_root that equals or contains HOME or INSTALL_DIR: $REAL_STORAGE" >&2
+    exit 1
+  fi
 
-# 3. Delete the media root you saved in step 1 (this includes ~/arrstack/data if you used the default)
-rm -rf "${STORAGE_ROOT:?STORAGE_ROOT is empty}"
+  # 2. Require explicit interactive confirmation of the exact resolved media path
+  read -r -p "Type DELETE to permanently wipe $REAL_STORAGE and purge $INSTALL_DIR: " CONFIRM
+  [[ "$CONFIRM" = "DELETE" ]] || { echo "Aborted." >&2; exit 1; }
 
-# 4. Remove the now-empty install directory if nothing custom remains inside it
-rmdir ~/arrstack
+  # 3. Stop containers, remove Bazarr+ OCI resources, and purge installer files and config/
+  #    (because set -e is active, a failed uninstall aborts before any media deletion)
+  arrstack uninstall --purge
 
-# 5. Remove any remaining arrstack-scoped named volumes
-docker volume ls -q | grep ^arrstack_ | xargs -r docker volume rm
+  # 4. Delete the verified media root (this includes ~/arrstack/data if you used the default)
+  rm -rf -- "${REAL_STORAGE:?}"
+
+  # 5. Remove the now-empty install directory if nothing custom remains inside it
+  rmdir "$INSTALL_DIR" 2>/dev/null || true
+
+  # 6. Remove any remaining arrstack-scoped named volumes
+  ALL_VOLS=$(docker volume ls -q)
+  ARR_VOLS=$(printf '%s\n' "$ALL_VOLS" | grep '^arrstack_' || true)
+  if [[ -n "$ARR_VOLS" ]]; then
+    printf '%s\n' "$ARR_VOLS" | xargs -r docker volume rm
+  fi
+)
 ```
 
-Run these commands one at a time. There is no undo.
+There is no undo.
 
 ---
 
@@ -352,13 +379,17 @@ See [08. Backup and restore](../guide/08-backup-restore.md) for full details. Sh
      TMP=""
    )
    ```
-2. Copy `arrstack-configs.tar.gz` and your `storage_root` (media) to the new machine.
-3. Extract to the same layout (`mkdir -p` first so `~/arrstack` stays user-owned):
+2. Copy `arrstack-configs.tar.gz` and your `storage_root` (media) to the new machine. Because the archive is root-owned mode `0600`, copy it with `sudo` (for example `sudo rsync` or `sudo scp`), or run `sudo chown "$(id -u):$(id -g)" arrstack-configs.tar.gz` before copying as your user.
+3. Extract configs and restore media BEFORE starting containers (`mkdir -p` first so `~/arrstack` stays user-owned):
    ```bash
-   mkdir -p "$HOME/arrstack"
-   sudo tar -xzf arrstack-configs.tar.gz -C "$HOME"
+   (
+     set -euo pipefail
+     sudo tar -tzf arrstack-configs.tar.gz arrstack/state.json arrstack/admin.txt arrstack/config >/dev/null
+     mkdir -p "$HOME/arrstack" "$HOME/arrstack/data/media"
+     sudo tar -xzf arrstack-configs.tar.gz -C "$HOME"
+   )
    ```
-4. If PUID/PGID differ, run `sudo chown -R "$(id -u):$(id -g)" ~/arrstack` and update them in `state.json`, then run `arrstack install --resume`.
+4. Copy your media into the configured `storage_root` (default `~/arrstack/data/media/`) and verify it is non-empty. If PUID/PGID differ, run `sudo chown -R "$(id -u):$(id -g)" ~/arrstack` and update `puid`/`pgid` in `~/arrstack/state.json`, then run `arrstack install --resume`.
 5. `arrstack doctor` should report green.
 
 ---

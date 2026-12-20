@@ -6,16 +6,13 @@ Your media library is irreplaceable to you. Your configs took an hour of tuning 
 
 ```bash
 # Backup: state + configs + media (media is the big one)
-tar -czf arrstack-configs-$(date +%F).tar.gz \
-  ~/arrstack/state.json \
-  ~/arrstack/admin.txt \
-  ~/arrstack/config/
+tar -czf arrstack-configs-$(date +%F).tar.gz -C ~/arrstack state.json admin.txt config
 
 # Media: rsync to a separate disk, nightly
 rsync -aAX --delete ~/arrstack/data/media/ /mnt/backup/media/
 
 # Restore on a new box
-# extract state.json, admin.txt, and config/ into ~/arrstack, then:
+mkdir -p ~/arrstack && tar -xzf arrstack-configs-YYYY-MM-DD.tar.gz -C ~/arrstack
 arrstack install --resume          # recreate compose/containers over restored state + config
 ```
 

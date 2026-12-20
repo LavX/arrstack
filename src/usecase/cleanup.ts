@@ -22,6 +22,7 @@ import {
   type OciCleanupResult,
 } from "../wiring/bazarr-oci.js";
 import { resolveComposeProjectName } from "../wiring/bazarr-legacy.js";
+import { EXTRA_STORAGE_SUBDIRS, PRIMARY_STORAGE_SUBDIRS } from "../storage/layout.js";
 
 const PURGE_ENTRIES = [
   "state.json",
@@ -67,8 +68,8 @@ function expandTildePath(p: string): string {
 
 /**
  * Validate that all configured media paths (`storage_root` and `extra_paths`)
- * are nonblank, untrimmed-clean, non-interpolated (no `$`), explicit absolute
- * paths (not relative `./...` and not unexpanded `~`).
+ * are nonblank, untrimmed-clean, control-char-free, non-interpolated (no `$`),
+ * explicit absolute paths (not relative `./...` and not unexpanded `~`).
  */
 export function validateAbsoluteMediaPaths(
   mediaPaths: ReadonlyArray<string | undefined | null>,
@@ -78,11 +79,18 @@ export function validateAbsoluteMediaPaths(
       return `Configured media path cannot be empty or whitespace-only.`;
     }
     if (rawPath !== rawPath.trim()) {
-      return `Configured media path '${rawPath}' must not contain leading or trailing whitespace.`;
+      return (
+        `Configured media path '${rawPath}' must not contain leading or trailing whitespace. ` +
+        `Run 'arrstack install' and set an exact absolute path, or edit state.json.`
+      );
+    }
+    if (/[\x00-\x1f]/.test(rawPath)) {
+      return `Configured media path '${rawPath}' must not contain control characters.`;
     }
     if (rawPath.includes("$")) {
       return (
-        `Configured media path '${rawPath}' must not contain '$' (Docker Compose variable interpolation is not allowed in media paths).`
+        `Configured media path '${rawPath}' must not contain '$' (Docker Compose variable interpolation is not allowed in media paths). ` +
+        `Run 'arrstack install' and set storage_root/extra_paths to the expanded absolute path, or edit state.json.`
       );
     }
     if (!isAbsolute(rawPath)) {
@@ -95,17 +103,23 @@ export function validateAbsoluteMediaPaths(
   return null;
 }
 
+const DERIVED_MEDIA_SUBDIRS = Array.from(
+  new Set<string>([...PRIMARY_STORAGE_SUBDIRS, ...EXTRA_STORAGE_SUBDIRS]),
+);
+
 /**
  * Verify that none of the configured media paths (`storage_root` or
- * `extra_paths`) is blank/padded, uses Docker Compose `$` variable
- * interpolation, or falls inside any recursive purge target under `installDir`
- * (notably `config/` and `caddy/`, or any other entry in `PURGE_ENTRIES`).
+ * `extra_paths`), nor any installer-managed derived subdirectory under them
+ * (`media`, `media/tv`, `media/movies`, `torrents/*`, `transcode_cache`, `tv`,
+ * `movies`), is blank/padded, uses Docker Compose `$` variable interpolation,
+ * or falls inside any recursive purge target under `installDir` (notably
+ * `config/` and `caddy/`, or any other entry in `PURGE_ENTRIES`).
  *
  * Expands leading `~` (matching Docker Compose short-syntax volume mounts),
  * resolves relative paths against BOTH `installDir` (matching Compose's project
  * directory resolution) and the current working directory, and compares both
- * lexical and canonical (realpath-resolved) paths so symlink aliases cannot
- * hide an overlap.
+ * lexical and canonical (realpath-resolved) paths so symlink aliases (including
+ * symlinked storage subdirectories) cannot hide an overlap.
  *
  * Returns a descriptive error string when a conflict is detected, or `null`.
  */
@@ -120,37 +134,58 @@ export function findMediaPurgeConflict(
     return { entry, lexical, canonical };
   });
 
+  const checkCandidate = (
+    displayPath: string,
+    lexMedia: string,
+  ): string | null => {
+    const canMedia = canonicalizePathBestEffort(lexMedia);
+    for (const target of purgeTargets) {
+      const lexOverlap =
+        lexMedia === target.lexical || lexMedia.startsWith(target.lexical + sep);
+      const canOverlap =
+        canMedia === target.canonical || canMedia.startsWith(target.canonical + sep);
+      if (lexOverlap || canOverlap) {
+        return (
+          `Configured media path '${displayPath}' falls inside purge target '${join(installDir, target.entry)}'. ` +
+          `Place media outside '<install-dir>/config/' and '<install-dir>/caddy/' (for example '${join(installDir, "data")}' or a separate drive).`
+        );
+      }
+    }
+    return null;
+  };
+
   for (const rawPath of mediaPaths) {
     if (typeof rawPath !== "string" || rawPath.length === 0 || !rawPath.trim()) {
       return `Configured media path cannot be empty or whitespace-only.`;
     }
     if (rawPath !== rawPath.trim()) {
-      return `Configured media path '${rawPath}' must not contain leading or trailing whitespace.`;
+      return (
+        `Configured media path '${rawPath}' must not contain leading or trailing whitespace. ` +
+        `Run 'arrstack install' and set an exact absolute path, or edit state.json.`
+      );
+    }
+    if (/[\x00-\x1f]/.test(rawPath)) {
+      return `Configured media path '${rawPath}' must not contain control characters.`;
     }
     if (rawPath.includes("$")) {
       return (
         `Configured media path '${rawPath}' contains '$' (Docker Compose variable interpolation); ` +
-        `media paths cannot be verified safe from purge while using variable interpolation.`
+        `media paths cannot be verified safe from purge while using variable interpolation. ` +
+        `Run 'arrstack install' and set storage_root/extra_paths to the expanded absolute path, or edit state.json.`
       );
     }
     const expanded = expandTildePath(rawPath);
     // Check resolution relative to installDir (Compose project dir) AND cwd.
-    const candidates = isAbsolute(expanded)
+    const rootCandidates = isAbsolute(expanded)
       ? [resolve(expanded)]
       : [resolve(absInstallDir, expanded), resolve(expanded)];
-    for (const lexMedia of candidates) {
-      const canMedia = canonicalizePathBestEffort(lexMedia);
-      for (const target of purgeTargets) {
-        const lexOverlap =
-          lexMedia === target.lexical || lexMedia.startsWith(target.lexical + sep);
-        const canOverlap =
-          canMedia === target.canonical || canMedia.startsWith(target.canonical + sep);
-        if (lexOverlap || canOverlap) {
-          return (
-            `Configured media path '${rawPath}' falls inside purge target '${join(installDir, target.entry)}'. ` +
-            `Place media outside '<install-dir>/config/' and '<install-dir>/caddy/' (for example '${join(installDir, "data")}' or a separate drive).`
-          );
-        }
+    for (const rootLex of rootCandidates) {
+      const rootConflict = checkCandidate(rawPath, rootLex);
+      if (rootConflict) return rootConflict;
+      for (const sub of DERIVED_MEDIA_SUBDIRS) {
+        const subLex = join(rootLex, sub);
+        const subConflict = checkCandidate(join(rawPath, sub), subLex);
+        if (subConflict) return subConflict;
       }
     }
   }

@@ -37,6 +37,31 @@ interface DataMount {
   // Bind mode. Only set for volumes that should be read-only inside the
   // container (e.g. Caddyfile). Omitted = default rw.
   mode?: "ro";
+  // When src/dst contains YAML or Compose short-syntax special characters
+  // (`:`, `#`, quotes, brackets, backslashes, or control chars), render Compose
+  // long syntax with JSON-encoded YAML strings so comments or colon splitting
+  // never alter the intended mount.
+  longSyntax?: boolean;
+  quotedSrc?: string;
+  quotedDst?: string;
+}
+
+const UNSAFE_SHORT_MOUNT_RE = /[:#"'\\`[\]{},\n\r\t\x00-\x1f]/;
+
+function finalizeMount(mount: { src: string; dst: string; mode?: "ro" }): DataMount {
+  const needsLongSyntax =
+    UNSAFE_SHORT_MOUNT_RE.test(mount.src) ||
+    UNSAFE_SHORT_MOUNT_RE.test(mount.dst) ||
+    /^\s|\s$/.test(mount.src);
+  if (!needsLongSyntax) {
+    return mount;
+  }
+  return {
+    ...mount,
+    longSyntax: true,
+    quotedSrc: JSON.stringify(mount.src),
+    quotedDst: JSON.stringify(mount.dst),
+  };
 }
 
 interface EnvEntry {
@@ -70,6 +95,7 @@ interface ServiceContext {
   tag: string;
   build?: { context: string; dockerfile: string };
   configPath: string;
+  configMount: DataMount;
   ports: PortBinding[];
   apiKeyEnv: string | undefined;
   apiKey: string | undefined;
@@ -407,17 +433,23 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
     const readOnly = svc.id === "bazarr-docker-proxy" ? true : undefined;
     const tmpfs = svc.id === "bazarr-docker-proxy" ? ["/run"] : [];
 
+    const configMount = finalizeMount({
+      src: `${opts.installDir}/config/${svc.id}`,
+      dst: svc.configPath,
+    });
+
     return {
       id: svc.id,
       image: caddyImage.image,
       tag: caddyImage.tag,
       build: caddyImage.build,
       configPath: svc.configPath,
+      configMount,
       ports,
       apiKeyEnv,
       apiKey,
       extraEnv,
-      dataMounts,
+      dataMounts: dataMounts.map(finalizeMount),
       devices: buildDevices(svc, opts.gpu),
       capAdd: svc.capAdd,
       groupAdd: buildGroupAdd(svc, opts.gpu),

@@ -6,10 +6,27 @@ const PRIMARY_DIRS = [
   "media/tv", "media/movies", "media/music",
 ];
 
+// Installer-managed subdirectories derived from storage_root (including parent
+// dirs and Tdarr's transcode_cache mount) checked by the purge-conflict guard
+// so symlinks inside storage_root cannot point into purge targets.
+export const PRIMARY_STORAGE_SUBDIRS = [
+  "torrents",
+  "torrents/tv",
+  "torrents/movies",
+  "torrents/music",
+  "torrents/books",
+  "media",
+  "media/tv",
+  "media/movies",
+  "media/music",
+  "transcode_cache",
+] as const;
+
 // Subdirs created inside each extra (additional drive) path so Sonarr/Radarr
 // root folders and Jellyfin library paths like /data/extra-0/tv resolve to
 // real directories.
-const EXTRA_DIRS = ["tv", "movies"];
+export const EXTRA_STORAGE_SUBDIRS = ["tv", "movies"] as const;
+const EXTRA_DIRS = EXTRA_STORAGE_SUBDIRS;
 
 function mkOrThrow(full: string, root: string): void {
   try {

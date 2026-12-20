@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import YAML from "yaml";
 import { renderCompose, buildComposeContext } from "../../src/renderer/compose";
 import { getService, getServicesByIds } from "../../src/catalog";
 
@@ -436,5 +437,50 @@ describe("healthchecks + deunhealth reboot self-heal", () => {
     expect(output).toContain("deunhealth:");
     expect(output).toContain("deunhealth.restart.on.unhealthy=true");
     expect(output).toContain("/var/run/docker.sock:/var/run/docker.sock:ro");
+  });
+
+  test("encodes bind mounts containing '#', colons, or quotes in Compose long syntax so YAML parsing preserves exact paths", () => {
+    const specialRoot = `/srv/Media #2`;
+    const colonExtra = `/srv/disk:1/library`;
+    const quoteExtra = `/srv/Bob's "Movies"`;
+    const output = renderCompose(getServices(["sonarr", "caddy"]), {
+      ...baseOpts,
+      installDir: `/srv/stack #1`,
+      storageRoot: specialRoot,
+      extraPaths: [colonExtra, quoteExtra],
+    });
+    const parsed = YAML.parse(output) as {
+      services: {
+        sonarr: { volumes: Array<string | { type: string; source: string; target: string; read_only?: boolean }> };
+        caddy: { volumes: Array<string | { type: string; source: string; target: string; read_only?: boolean }> };
+      };
+    };
+    const sonarrVols = parsed.services.sonarr.volumes;
+    expect(sonarrVols).toContainEqual({
+      type: "bind",
+      source: `/srv/stack #1/config/sonarr`,
+      target: "/config",
+    });
+    expect(sonarrVols).toContainEqual({
+      type: "bind",
+      source: specialRoot,
+      target: "/data",
+    });
+    expect(sonarrVols).toContainEqual({
+      type: "bind",
+      source: colonExtra,
+      target: "/data/extra-0",
+    });
+    expect(sonarrVols).toContainEqual({
+      type: "bind",
+      source: quoteExtra,
+      target: "/data/extra-1",
+    });
+    expect(parsed.services.caddy.volumes).toContainEqual({
+      type: "bind",
+      source: `/srv/stack #1/Caddyfile`,
+      target: "/etc/caddy/Caddyfile",
+      read_only: true,
+    });
   });
 });

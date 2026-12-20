@@ -70,9 +70,24 @@ services:
       - {{key}}={{value}}
 {{/each}}
     volumes:
-      - {{../installDir}}/config/{{id}}:{{configPath}}
+{{#if configMount.longSyntax}}
+      - type: bind
+        source: {{configMount.quotedSrc}}
+        target: {{configMount.quotedDst}}
+{{else}}
+      - {{configMount.src}}:{{configMount.dst}}
+{{/if}}
 {{#each dataMounts}}
+{{#if longSyntax}}
+      - type: bind
+        source: {{quotedSrc}}
+        target: {{quotedDst}}
+{{#if mode}}
+        read_only: true
+{{/if}}
+{{else}}
       - {{src}}:{{dst}}{{#if mode}}:{{mode}}{{/if}}
+{{/if}}
 {{/each}}
 {{#if devices}}
     devices:

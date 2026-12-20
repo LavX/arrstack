@@ -4,7 +4,9 @@ import {
   writeFileSync,
   mkdirSync,
   existsSync,
+  lstatSync,
   readFileSync,
+  readlinkSync,
   chmodSync,
   renameSync,
   symlinkSync,
@@ -13,6 +15,7 @@ import {
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import {
+  assertNoForeignProjectContainers,
   findMediaPurgeConflict,
   purgeInstallDir,
   purgeInstallDirDetailed,
@@ -1068,6 +1071,8 @@ test("purgeInstallDirDetailed only unlinks regular files matching STATE_TMP_FILE
   expect(res.partial).toBe(true);
   expect(res.preserved).toContain(tmpDir);
   expect(res.preserved).toContain(tmpLink);
+  expect(lstatSync(tmpLink).isSymbolicLink()).toBe(true);
+  expect(readlinkSync(tmpLink)).toBe(extTarget);
   expect(readFileSync(join(tmpDir, "media", "video.mkv"), "utf-8")).toBe("do-not-delete");
   expect(readFileSync(extTarget, "utf-8")).toBe("do-not-touch");
 });
@@ -1111,11 +1116,34 @@ test("media validators reject empty/padded strings and Compose '$' interpolation
 
   const uninstSymRoot = makeTempDir("arrstack-uninst-sym-");
   const uninstSym = join(uninstSymRoot, "stack");
-  const extState = join(uninstSymRoot, "ext.json");
+  const extStateDir = join(uninstSymRoot, "ext");
   mkdirSync(uninstSym, { recursive: true });
-  writeFileSync(extState, JSON.stringify({ storage_root: "/data" }));
-  symlinkSync(extState, join(uninstSym, "state.json"));
-  await expect(runUninstall(uninstSym, true, { execFn: countExec })).rejects.toThrow(/Cannot load/);
+  mkdirSync(extStateDir, { recursive: true });
+  // Write a COMPLETE schema-valid State so rejection proves symlink refusal
+  // rather than schema-validation failure on an incomplete fixture.
+  writeState(extStateDir, {
+    schema_version: 1,
+    installer_version: "1.2.3",
+    install_dir: uninstSym,
+    storage_root: "/data",
+    extra_paths: [],
+    admin: { username: "admin" },
+    services_enabled: ["sonarr"],
+    gpu: { vendor: "none" },
+    remote_access: { mode: "none" },
+    local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
+    vpn: { enabled: false },
+    timezone: "UTC",
+    puid: 1000,
+    pgid: 1000,
+    subtitle_languages: ["en"],
+    api_keys: {},
+    secrets: {},
+  });
+  symlinkSync(join(extStateDir, "state.json"), join(uninstSym, "state.json"));
+  await expect(runUninstall(uninstSym, true, { execFn: countExec })).rejects.toThrow(
+    /refusing symlink|symlink/i,
+  );
 
   if (typeof process.getuid !== "function" || process.getuid() !== 0) {
     const uninstLocked = makeTempDir("arrstack-uninst-locked-");
@@ -1177,5 +1205,122 @@ test("destructive teardown aborts BEFORE docker compose down --remove-orphans wh
     );
     expect(downCalled).toBe(false);
     expect(existsSync(join(dir, "state.json"))).toBe(true);
+  }
+});
+
+test("findMediaPurgeConflict catches symlinked derived media subdirectories pointing into purge targets", async () => {
+  const root = makeTempDir("arrstack-derived-sym-");
+  const stackDir = join(root, "stack");
+  const storageDir = join(root, "storage");
+  const hiddenLibrary = join(stackDir, "config", "library");
+
+  mkdirSync(hiddenLibrary, { recursive: true });
+  mkdirSync(storageDir, { recursive: true });
+  writeFileSync(join(hiddenLibrary, "sentinel-movie.mkv"), "do-not-delete");
+  symlinkSync(hiddenLibrary, join(storageDir, "media"));
+  writeState(stackDir, {
+    schema_version: 1,
+    installer_version: "1.2.3",
+    install_dir: stackDir,
+    storage_root: storageDir,
+    extra_paths: [],
+    admin: { username: "admin" },
+    services_enabled: ["sonarr"],
+    gpu: { vendor: "none" },
+    remote_access: { mode: "none" },
+    local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
+    vpn: { enabled: false },
+    timezone: "UTC",
+    puid: 1000,
+    pgid: 1000,
+    subtitle_languages: ["en"],
+    api_keys: {},
+    secrets: {},
+  });
+
+  expect(findMediaPurgeConflict(stackDir, [storageDir])).toContain("falls inside purge target");
+
+  let dockerCalls = 0;
+  const countExec = async () => {
+    dockerCalls += 1;
+    return { ok: true, code: 0, stdout: "", stderr: "" };
+  };
+  await expect(
+    resetInstallDirForFresh(stackDir, { execFn: countExec, log: () => {}, warn: () => {} }),
+  ).rejects.toThrow(/falls inside purge target/);
+  await expect(runUninstall(stackDir, true, { execFn: countExec })).rejects.toThrow(
+    /falls inside purge target/,
+  );
+  expect(dockerCalls).toBe(0);
+  expect(readFileSync(join(hiddenLibrary, "sentinel-movie.mkv"), "utf-8")).toBe("do-not-delete");
+});
+
+test("assertNoForeignProjectContainers covers config failure, ps failure, malformed JSON, and own-container pass cases (direct + symlink alias)", async () => {
+  const root = makeTempDir("arrstack-guard-direct-");
+  const realDir = join(root, "real-stack");
+  const aliasDir = join(root, "alias-stack");
+  mkdirSync(realDir, { recursive: true });
+  writeFileSync(join(realDir, "docker-compose.yml"), "services:\n  sonarr:\n    image: x\n");
+  symlinkSync(realDir, aliasDir);
+
+  // 1. docker compose config failure -> fails closed
+  await expect(
+    assertNoForeignProjectContainers(
+      realDir,
+      async () => ({ ok: false, code: 1, stdout: "", stderr: "invalid compose yaml" }),
+      "test-op",
+    ),
+  ).rejects.toThrow(/could not verify Compose project ownership/);
+
+  // 2. docker ps failure -> fails closed
+  await expect(
+    assertNoForeignProjectContainers(
+      realDir,
+      async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
+        return { ok: false, code: 1, stdout: "", stderr: "daemon unreachable" };
+      },
+      "test-op",
+    ),
+  ).rejects.toThrow(/could not inspect containers/);
+
+  // 3. malformed non-JSON line -> fails closed
+  await expect(
+    assertNoForeignProjectContainers(
+      realDir,
+      async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
+        return { ok: true, code: 0, stdout: "not-json\n", stderr: "" };
+      },
+      "test-op",
+    ),
+  ).rejects.toThrow(/could not parse docker ps output/);
+
+  // 4. Own container matching realDir directly AND matching via symlink aliasDir both PASS!
+  for (const labelDir of [realDir, aliasDir]) {
+    await expect(
+      assertNoForeignProjectContainers(
+        realDir,
+        async (cmd) => {
+          const argv = Array.isArray(cmd) ? cmd : [cmd];
+          if (argv.includes("config") && argv.includes("--format")) {
+            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+          }
+          return {
+            ok: true,
+            code: 0,
+            stdout: JSON.stringify({ id: "own1234567890", dir: labelDir }) + "\n",
+            stderr: "",
+          };
+        },
+        "test-op",
+      ),
+    ).resolves.toBeUndefined();
   }
 });

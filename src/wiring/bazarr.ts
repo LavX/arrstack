@@ -98,7 +98,8 @@ export async function waitForBazarrApiReady(
 }
 
 // Fail closed: POST /api/system/settings deletes any language profile omitted
-// from languages-profiles. Never fall back to [] on a failed or malformed read.
+// from languages-profiles and replaces each profile's items list. Never fall
+// back to [] on a failed, non-200, or malformed read.
 async function fetchExistingProfiles(
   base: string,
   apiKey: string,
@@ -107,7 +108,7 @@ async function fetchExistingProfiles(
     headers: { "X-API-KEY": apiKey },
     signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
   });
-  if (!res.ok) {
+  if (res.status !== 200) {
     throw new Error(
       `Failed to read existing Bazarr language profiles (HTTP ${res.status}); ` +
         `aborting settings update to avoid deleting existing profiles.`,
@@ -119,18 +120,63 @@ async function fetchExistingProfiles(
       "Unexpected response from /api/system/languages/profiles (expected array); aborting settings update.",
     );
   }
+  const seenIds = new Set<number>();
   for (const row of body) {
-    if (!row || typeof row !== "object" || typeof (row as any).profileId !== "number") {
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
       throw new Error(
         "Malformed profile entry in /api/system/languages/profiles; aborting settings update.",
       );
+    }
+    const p = row as Record<string, unknown>;
+    if (
+      typeof p.profileId !== "number" ||
+      !Number.isInteger(p.profileId) ||
+      !Number.isFinite(p.profileId)
+    ) {
+      throw new Error(
+        "Malformed profileId in /api/system/languages/profiles; aborting settings update.",
+      );
+    }
+    if (seenIds.has(p.profileId)) {
+      throw new Error(
+        `Duplicate profileId ${p.profileId} in /api/system/languages/profiles; aborting settings update.`,
+      );
+    }
+    seenIds.add(p.profileId);
+    if (typeof p.name !== "string" || p.name.trim().length === 0) {
+      throw new Error(
+        `Malformed profile name for profileId ${p.profileId} in /api/system/languages/profiles; aborting settings update.`,
+      );
+    }
+    if (!Array.isArray(p.items)) {
+      throw new Error(
+        `Malformed profile items for profileId ${p.profileId} in /api/system/languages/profiles; aborting settings update.`,
+      );
+    }
+    for (const item of p.items) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        throw new Error(
+          `Malformed profile item in profileId ${p.profileId}; aborting settings update.`,
+        );
+      }
+      const it = item as Record<string, unknown>;
+      if (
+        typeof it.id !== "number" ||
+        !Number.isInteger(it.id) ||
+        typeof it.language !== "string" ||
+        it.language.trim().length === 0
+      ) {
+        throw new Error(
+          `Malformed profile item fields in profileId ${p.profileId}; aborting settings update.`,
+        );
+      }
     }
   }
   return body as BazarrLanguageProfile[];
 }
 
 // Fail closed: POST /api/system/settings disables every language omitted from
-// languages-enabled. Never fall back to [] on a failed or malformed read.
+// languages-enabled. Never fall back to [] on a failed, non-200, or malformed read.
 async function fetchExistingEnabledLanguages(
   base: string,
   apiKey: string,
@@ -139,7 +185,7 @@ async function fetchExistingEnabledLanguages(
     headers: { "X-API-KEY": apiKey },
     signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
   });
-  if (!res.ok) {
+  if (res.status !== 200) {
     throw new Error(
       `Failed to read existing Bazarr enabled languages (HTTP ${res.status}); ` +
         `aborting settings update to avoid disabling existing languages.`,
@@ -153,13 +199,23 @@ async function fetchExistingEnabledLanguages(
   }
   const codes: string[] = [];
   for (const row of body) {
-    if (!row || typeof row !== "object" || typeof (row as any).code2 !== "string") {
+    if (!row || typeof row !== "object" || Array.isArray(row)) {
       throw new Error(
         "Malformed language entry in /api/system/languages; aborting settings update.",
       );
     }
-    if ((row as any).enabled) {
-      codes.push((row as any).code2);
+    const r = row as Record<string, unknown>;
+    if (
+      typeof r.code2 !== "string" ||
+      r.code2.trim().length === 0 ||
+      typeof r.enabled !== "boolean"
+    ) {
+      throw new Error(
+        "Malformed language entry fields in /api/system/languages; aborting settings update.",
+      );
+    }
+    if (r.enabled) {
+      codes.push(r.code2);
     }
   }
   return codes;
@@ -234,9 +290,7 @@ export async function configureBazarrLanguages(
     // Keep existing profile 1 customizations (name, cutoff, filters, combine,
     // plugin_options, and existing items) and append only newly requested
     // languages not already present in the profile.
-    const existingItems = Array.isArray(existingDefault.items)
-      ? existingDefault.items
-      : [];
+    const existingItems = existingDefault.items;
     const presentLangs = new Set(existingItems.map((it) => it.language));
     let nextId =
       existingItems.reduce((max, it) => Math.max(max, Number(it.id) || 0), 0) + 1;
@@ -297,12 +351,13 @@ export async function configureBazarrLanguages(
 export async function findLegacyTranslatorNotice(
   base: string,
   apiKey: string,
+  timeoutMs = REQ_TIMEOUT_MS,
 ): Promise<{ token: string; text: string } | null> {
   const res = await fetch(`${base}/api/system/announcements`, {
     headers: { "X-API-KEY": apiKey },
-    signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
+    signal: AbortSignal.timeout(Math.max(1, timeoutMs)),
   });
-  if (!res.ok) {
+  if (res.status !== 200) {
     throw new Error(`GET /api/system/announcements returned HTTP ${res.status}`);
   }
   const body = (await res.json()) as { data?: AnnouncementRow[] };
@@ -323,10 +378,10 @@ export async function findLegacyTranslatorNotice(
 }
 
 // When upgrading a pre-2.8 arrstack install whose legacy ai-subtitle-translator
-// sidecar was managed and just stopped/removed by arrstack, Bazarr+ 2.8+'s
+// sidecar was verified owned and removed by this Compose project, Bazarr+ 2.8+'s
 // legacy_drain watcher pauses in-process AI translation until confirmation is
-// posted. Polls briefly when pollTimeoutMs > 0 in case the drain watcher has
-// not emitted the notice yet on first boot.
+// posted. Polls within a single strict total deadline when pollTimeoutMs > 0 in
+// case the drain watcher has not emitted the notice yet on first boot.
 export async function confirmLegacyTranslatorStopped(
   opts: LegacyTranslatorConfirmOptions,
 ): Promise<LegacyTranslatorConfirmResult> {
@@ -335,12 +390,23 @@ export async function confirmLegacyTranslatorStopped(
   const pollTimeoutMs = opts.pollTimeoutMs ?? 0;
   const pollIntervalMs = opts.pollIntervalMs ?? 2000;
 
-  let notice = await findLegacyTranslatorNotice(base, opts.apiKey);
-  if (!notice && pollTimeoutMs > 0) {
+  let notice: { token: string; text: string } | null = null;
+  if (pollTimeoutMs <= 0) {
+    notice = await findLegacyTranslatorNotice(base, opts.apiKey, REQ_TIMEOUT_MS);
+  } else {
     const deadline = Date.now() + pollTimeoutMs;
-    while (!notice && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, Math.max(1, deadline - Date.now()))));
-      notice = await findLegacyTranslatorNotice(base, opts.apiKey);
+    while (!notice) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      notice = await findLegacyTranslatorNotice(
+        base,
+        opts.apiKey,
+        Math.min(REQ_TIMEOUT_MS, remaining),
+      );
+      if (notice) break;
+      const sleepMs = Math.min(pollIntervalMs, deadline - Date.now());
+      if (sleepMs <= 0) break;
+      await new Promise((r) => setTimeout(r, sleepMs));
     }
   }
   if (!notice) return "none";

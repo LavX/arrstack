@@ -2,8 +2,16 @@ import { describe, test, expect, afterEach } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { getHostIp, readSecretFromFile, writeBazarrConfigFile } from "../../src/usecase/install.js";
-import type { StepUpdate } from "../../src/usecase/install.js";
+import {
+  getHostIp,
+  readSecretFromFile,
+  runInstall,
+  writeBazarrConfigFile,
+  type InstallDeps,
+  type StepUpdate,
+} from "../../src/usecase/install.js";
+import { readState } from "../../src/state/store.js";
+import type { State } from "../../src/state/schema.js";
 
 // Import the unexported runStep via a local re-implementation for isolation
 // (runStep is not exported; we test its contract through a local wrapper)
@@ -196,5 +204,254 @@ describe("step helper contract", () => {
     const done = updates.find((u) => u.status === "done");
     expect(done).toBeDefined();
     expect(done!.durationMs).toBeGreaterThanOrEqual(0);
+  });
+});
+
+describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, legacy confirm)", () => {
+  const origFetch = globalThis.fetch;
+  let dirs: string[] = [];
+
+  afterEach(() => {
+    globalThis.fetch = origFetch;
+    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+    dirs = [];
+  });
+
+  function makeState(installDir: string, storageRoot: string, overrides: Partial<State> = {}): State {
+    return {
+      schema_version: 1,
+      installer_version: "1.2.3",
+      install_dir: installDir,
+      storage_root: storageRoot,
+      extra_paths: [],
+      admin: { username: "admin" },
+      services_enabled: ["bazarr"],
+      gpu: { vendor: "none" },
+      remote_access: { mode: "none" },
+      local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
+      vpn: { enabled: false },
+      timezone: "UTC",
+      puid: process.getuid?.() ?? 1000,
+      pgid: process.getgid?.() ?? 1000,
+      subtitle_languages: ["en"],
+      api_keys: { bazarr: "state-bazarr-key" },
+      secrets: {},
+      ...overrides,
+    };
+  }
+
+  function mockBazarrFetch(opts: {
+    token?: string;
+    onConfirm?: (body: string) => void;
+    onPatch?: (url: string) => void;
+    onStatusKey?: (key: string) => void;
+    providerRows?: Array<Record<string, unknown>>;
+  } = {}) {
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/ping")) return new Response("pong", { status: 200 });
+      if (u.endsWith("/api/system/status")) {
+        opts.onStatusKey?.(init?.headers?.["X-API-KEY"] ?? "");
+        return new Response("{}", { status: 200 });
+      }
+      if (u.endsWith("/api/system/languages/profiles")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (u.includes("/api/system/languages")) {
+        return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      }
+      if (u.endsWith("/api/system/settings") && init.method === "POST") {
+        return new Response("", { status: 204 });
+      }
+      if (u.endsWith("/api/system/announcements")) {
+        const data = opts.token
+          ? [{ action: "confirm_legacy_translator_stopped", action_token: opts.token }]
+          : [];
+        return new Response(JSON.stringify({ data }), { status: 200 });
+      }
+      if (u.endsWith("/api/system/announcements/legacy-translator-stopped")) {
+        opts.onConfirm?.(String(init.body ?? ""));
+        return new Response(null, { status: 204 });
+      }
+      if (u.endsWith("/api/provider-hub/catalog")) {
+        return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+      }
+      if (u.endsWith("/api/provider-hub/providers")) {
+        return new Response(JSON.stringify({ data: opts.providerRows ?? [] }), { status: 200 });
+      }
+      if (u.includes("/api/provider-hub/providers/") && init.method === "PATCH") {
+        opts.onPatch?.(u);
+        return new Response("{}", { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+  }
+
+  test("reconfigure syncs encrypted auth.apikey, uses update hub mode, skips restart when container started after merge, and runs OCI cleanup", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
+    dirs.push(installDir, storageDir);
+
+    // Existing 2.8+ config.yaml with encrypted auth.apikey and secrets_encryption_key.
+    const bzCfgDir = join(installDir, "config", "bazarr", "config");
+    mkdirSync(bzCfgDir, { recursive: true });
+    writeFileSync(
+      join(bzCfgDir, "config.yaml"),
+      [
+        "auth:",
+        "  apikey: enc:v1:ui-rotated-ciphertext",
+        "  type: form",
+        "general:",
+        "  secrets_encryption_key: keep-fernet-key",
+        "",
+      ].join("\n"),
+      { mode: 0o644 },
+    );
+    // Existing OCI owner ID file so opt-out cleanup executes.
+    const hubDir = join(installDir, "config", "bazarr", "provider_hub");
+    mkdirSync(hubDir, { recursive: true });
+    writeFileSync(join(hubDir, "oci_owner_id"), "owner-abc123\n");
+
+    let seenStatusKey = "";
+    let patchCount = 0;
+    mockBazarrFetch({
+      onStatusKey: (k) => { seenStatusKey = k; },
+      onPatch: () => { patchCount += 1; },
+      // Disabled provider must stay disabled because reconfigure uses mode="update".
+      providerRows: [{ provider_id: "opensubtitles", state: "active", enabled: false }],
+    });
+
+    const dockerCalls: string[][] = [];
+    const fixedNow = Date.parse("2026-12-20T12:00:00.000Z");
+    const deps: Partial<InstallDeps> = {
+      now: () => fixedNow,
+      getHostIpFn: async () => "127.0.0.1",
+      waitForHealthFn: async () => {},
+      legacyConfirmTimeoutMs: 20,
+      legacyConfirmIntervalMs: 5,
+      bazarrPingWaitMs: 20,
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        dockerCalls.push(argv);
+        if (argv.includes("ps") && argv.includes("bazarr")) {
+          return { ok: true, code: 0, stdout: "bazarr-cid-1\n", stderr: "" };
+        }
+        if (argv[1] === "inspect") {
+          // Container started AFTER merge -> must skip redundant `restart bazarr`.
+          return { ok: true, code: 0, stdout: "2026-12-20T12:00:05.000Z\n", stderr: "" };
+        }
+        if (argv[1] === "ps" && argv.includes("label=bazarr-plus.owner=owner-abc123")) {
+          return { ok: true, code: 0, stdout: "oci-ctr-1\n", stderr: "" };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    await runInstall(
+      makeState(installDir, storageDir, {
+        bazarr_managed_containers: false,
+        install_completed_at: "2026-12-19T00:00:00.000Z",
+      }),
+      "AdminPass123!",
+      () => {},
+      deps,
+    );
+
+    // Installer key was forced into config.yaml (overriding enc:v1: ciphertext) while preserving fernet key.
+    const cfgTxt = readFileSync(join(bzCfgDir, "config.yaml"), "utf-8");
+    expect(cfgTxt).toContain("apikey: state-bazarr-key");
+    expect(cfgTxt).toContain("secrets_encryption_key: keep-fernet-key");
+    expect(statSync(join(bzCfgDir, "config.yaml")).mode & 0o777).toBe(0o600);
+    expect(seenStatusKey).toBe("state-bazarr-key");
+
+    // Reconfigure used mode="update", so disabled opensubtitles was NOT patched.
+    expect(patchCount).toBe(0);
+
+    // Container started after merge -> zero `restart bazarr` calls.
+    expect(dockerCalls.some((c) => c.includes("restart") && c.includes("bazarr"))).toBe(false);
+
+    // OCI opt-out removed the scoped container.
+    expect(dockerCalls.some((c) => c.join(" ") === "docker rm -f oci-ctr-1")).toBe(true);
+  });
+
+  test("reconfigure restarts bazarr when container started BEFORE merge, mints key when missing, and confirms verified legacy container removal", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
+    dirs.push(installDir, storageDir);
+
+    const bzCfgDir = join(installDir, "config", "bazarr", "config");
+    mkdirSync(bzCfgDir, { recursive: true });
+    writeFileSync(
+      join(bzCfgDir, "config.yaml"),
+      "auth:\n  apikey: enc:v1:encrypted-only\n  type: form\n",
+      { mode: 0o600 },
+    );
+
+    const token = "11112222333344445555666677778888";
+    let confirmedBody = "";
+    mockBazarrFetch({
+      token,
+      onConfirm: (b) => { confirmedBody = b; },
+    });
+
+    const dockerCalls: string[][] = [];
+    let upRan = false;
+    const fixedNow = Date.parse("2026-12-20T12:00:00.000Z");
+    const deps: Partial<InstallDeps> = {
+      now: () => fixedNow,
+      getHostIpFn: async () => "127.0.0.1",
+      waitForHealthFn: async () => {},
+      legacyConfirmTimeoutMs: 20,
+      legacyConfirmIntervalMs: 5,
+      bazarrPingWaitMs: 20,
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        dockerCalls.push(argv);
+        if (argv.includes("up")) {
+          upRan = true;
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        }
+        if (argv[1] === "ps" && argv.includes("label=com.docker.compose.service=ai-subtitle-translator") && !upRan) {
+          return {
+            ok: true,
+            code: 0,
+            stdout: `old-sidecar\tarrstack\tai-subtitle-translator\t${installDir}\n`,
+            stderr: "",
+          };
+        }
+        if (argv.includes("ps") && argv.includes("bazarr")) {
+          return { ok: true, code: 0, stdout: "bazarr-cid-old\n", stderr: "" };
+        }
+        if (argv[1] === "inspect") {
+          // Container started BEFORE merge -> must restart bazarr.
+          return { ok: true, code: 0, stdout: "2026-12-20T11:55:00.000Z\n", stderr: "" };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    };
+
+    await runInstall(
+      makeState(installDir, storageDir, {
+        services_enabled: ["bazarr", "ai-subtitle-translator"],
+        api_keys: {},
+      }),
+      "AdminPass123!",
+      () => {},
+      deps,
+    );
+
+    // Minted fresh key written into both config.yaml and state.json.
+    const finalState = readState(installDir);
+    expect(finalState?.api_keys["bazarr"]).toMatch(/^[0-9a-f]{32}$/);
+    expect(readFileSync(join(bzCfgDir, "config.yaml"), "utf-8")).toContain(
+      `apikey: ${finalState!.api_keys["bazarr"]}`,
+    );
+
+    // Container was running from before merge -> restarted.
+    expect(dockerCalls.some((c) => c.includes("restart") && c.includes("bazarr"))).toBe(true);
+
+    // Owned legacy container was removed -> confirmed and pending flag cleared.
+    expect(confirmedBody).toBe(`notice=${token}`);
+    expect(finalState?.bazarr_legacy_translator_confirm_pending).toBeUndefined();
   });
 });

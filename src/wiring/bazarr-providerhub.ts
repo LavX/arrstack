@@ -178,9 +178,16 @@ export async function configureBazarrProviderHub(opts: ProviderHubOptions): Prom
     headers,
     signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
   });
-  if (!catRes.ok) throw new Error(`catalog returned ${catRes.status}`);
-  const catalog = (await catRes.json()) as { entries?: CatalogEntry[] };
-  const catalogById = selectCatalogEntries(catalog.entries ?? []);
+  if (catRes.status !== 200) throw new Error(`catalog returned ${catRes.status}`);
+  const catalog = (await catRes.json()) as unknown;
+  if (!catalog || typeof catalog !== "object" || !Array.isArray((catalog as { entries?: unknown }).entries)) {
+    throw new Error("catalog returned malformed payload (expected { entries: [...] })");
+  }
+  const catalogById = selectCatalogEntries((catalog as { entries: CatalogEntry[] }).entries);
+
+  // Fail closed before any mutation if the installed-provider inventory read
+  // returns a malformed envelope or invalid entries.
+  await listProviderRows(base, headers);
 
   // Session state for lazily establishing/renewing password confirmation.
   let confirmedHeaders: Record<string, string> | null = null;
@@ -299,6 +306,8 @@ export async function configureBazarrProviderHub(opts: ProviderHubOptions): Prom
       }
 
       const wasPreviouslyFailed = existing?.state === "failed";
+      const preserveDisabled =
+        mode === "update" && existing !== undefined && existing.enabled === false;
       const res = await postInstallWithConfirm(installBody);
       if (!res.ok) throw new Error(`install returned ${res.status}`);
       const jobId = await extractJobId(res);
@@ -311,6 +320,11 @@ export async function configureBazarrProviderHub(opts: ProviderHubOptions): Prom
         jobId,
         wasPreviouslyFailed,
       );
+
+      if (preserveDisabled) {
+        log(`Provider Hub: ${target.id} reinstalled (preserved disabled state)`);
+        continue;
+      }
 
       const patch = await fetch(`${base}/api/provider-hub/providers/${target.id}`, {
         method: "PATCH",
@@ -479,12 +493,27 @@ async function listProviderRows(
     headers,
     signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
   });
-  if (!r.ok) throw new Error(`list providers returned ${r.status}`);
-  const j = (await r.json()) as { data?: ProviderRow[] };
+  if (r.status !== 200) throw new Error(`list providers returned ${r.status}`);
+  const j = (await r.json()) as unknown;
+  if (!j || typeof j !== "object" || !Array.isArray((j as { data?: unknown }).data)) {
+    throw new Error("list providers returned malformed payload (expected { data: [...] })");
+  }
   const map = new Map<string, ProviderRow>();
-  for (const row of j.data ?? []) {
-    const id = row.provider_id ?? row.id;
-    if (id) map.set(id, row);
+  for (const raw of (j as { data: unknown[] }).data) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("list providers returned malformed provider entry");
+    }
+    const row = raw as ProviderRow;
+    const id =
+      typeof row.provider_id === "string" && row.provider_id.trim()
+        ? row.provider_id.trim()
+        : typeof row.id === "string" && row.id.trim()
+          ? row.id.trim()
+          : "";
+    if (!id) {
+      throw new Error("list providers returned entry without provider_id");
+    }
+    map.set(id, row);
   }
   return map;
 }
@@ -495,10 +524,13 @@ async function fetchSystemJob(
   jobId: number,
 ): Promise<SystemJobRow | null> {
   try {
-    const r = await fetch(`${base}/api/system/jobs`, {
-      headers,
-      signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
-    });
+    const r = await fetch(
+      `${base}/api/system/jobs?id=${encodeURIComponent(String(jobId))}`,
+      {
+        headers,
+        signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
+      },
+    );
     if (!r.ok) return null;
     const j = (await r.json()) as { data?: SystemJobRow[] };
     if (!Array.isArray(j?.data)) return null;

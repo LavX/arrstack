@@ -62,6 +62,11 @@ export const StateSchema = z.object({
   // Bazarr+. Off by default because Docker API write access is host
   // root-equivalent.
   bazarr_managed_containers: z.boolean().optional(),
+  // Set once arrstack proves this Compose project owned and removed a retired
+  // ai-subtitle-translator container; cleared after Bazarr+ confirms the
+  // legacy-translator-stopped announcement. Preserves retry authorization if
+  // the initial confirmation attempt fails (e.g. slow first boot or 401/5xx).
+  bazarr_legacy_translator_confirm_pending: z.boolean().optional(),
   api_keys: z.record(z.string(), z.string()),
   // Long-lived generated secrets that are NOT service API keys but must still
   // survive reconfigure/resume. Rotating the Flask secret would invalidate all

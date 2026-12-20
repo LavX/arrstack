@@ -26,6 +26,7 @@ import {
   renderBazarrConfig,
   mergeBazarrConfig,
   readExistingBazarrApiKey,
+  hasEncryptedBazarrApiKey,
   type BazarrConfigOptions,
   type MergeBazarrConfigOptions,
 } from "../renderer/bazarr-config.js";
@@ -56,7 +57,11 @@ import {
   confirmLegacyTranslatorStopped,
   findLegacyTranslatorNotice,
 } from "../wiring/bazarr.js";
-import { cleanupBazarrManagedOci } from "../wiring/bazarr-oci.js";
+import {
+  captureOwnedLegacyTranslatorContainers,
+  verifyLegacyTranslatorContainersRemoved,
+} from "../wiring/bazarr-legacy.js";
+import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
 import { configureBazarrProviderHub } from "../wiring/bazarr-providerhub.js";
 import { runRecyclarrSync } from "../wiring/recyclarr.js";
 
@@ -220,24 +225,58 @@ export function readSecretFromFile(path: string, re: RegExp): string | undefined
   }
 }
 
+export interface InstallDeps {
+  execFn: ExecFn;
+  waitForHealthFn: typeof waitForHealth;
+  getHostIpFn: typeof getHostIp;
+  legacyConfirmTimeoutMs: number;
+  legacyConfirmIntervalMs: number;
+  bazarrPingWaitMs: number;
+  now: () => number;
+}
+
+async function waitBrieflyForBazarrPing(timeoutMs: number): Promise<void> {
+  if (timeoutMs <= 0) return;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const remaining = Math.max(1, deadline - Date.now());
+      const res = await fetch("http://localhost:6767/api/system/ping", {
+        signal: AbortSignal.timeout(Math.min(2000, remaining)),
+      });
+      if (res.ok) return;
+    } catch {
+      // Still booting.
+    }
+    const sleepMs = Math.min(500, deadline - Date.now());
+    if (sleepMs <= 0) break;
+    await new Promise((r) => setTimeout(r, sleepMs));
+  }
+}
+
 export async function runInstall(
   rawState: State,
   adminPassword: string,
-  onStep: (update: StepUpdate) => void
+  onStep: (update: StepUpdate) => void,
+  deps?: Partial<InstallDeps>,
 ): Promise<InstallResult> {
-  const { state, removedRetired } = normalizeState(rawState);
+  const d: InstallDeps = {
+    execFn: deps?.execFn ?? exec,
+    waitForHealthFn: deps?.waitForHealthFn ?? waitForHealth,
+    getHostIpFn: deps?.getHostIpFn ?? getHostIp,
+    legacyConfirmTimeoutMs: deps?.legacyConfirmTimeoutMs ?? 30_000,
+    legacyConfirmIntervalMs: deps?.legacyConfirmIntervalMs ?? 2000,
+    bazarrPingWaitMs: deps?.bazarrPingWaitMs ?? 15_000,
+    now: deps?.now ?? Date.now,
+  };
+  const { state } = normalizeState(rawState);
   const installDir = state.install_dir;
   const logPath = join(installDir, "install.log");
 
-  // Detect before overwriting docker-compose.yml whether this compose project
-  // previously managed the retired ai-subtitle-translator sidecar.
-  const composeFilePath = join(installDir, "docker-compose.yml");
-  const priorComposeHadLegacyTranslator =
-    existsSync(composeFilePath) &&
-    /^\s*ai-subtitle-translator:/m.test(readFileSync(composeFilePath, "utf-8"));
-  const ownedLegacyTranslator =
-    removedRetired.includes("ai-subtitle-translator") || priorComposeHadLegacyTranslator;
   let bazarrConfigMerged = false;
+  let bazarrConfigMergedAtMs = 0;
+  let legacyConfirmPending = Boolean(state.bazarr_legacy_translator_confirm_pending);
+  let removedOwnedLegacy = false;
 
   mkdirSync(installDir, { recursive: true });
   const log = createLogger(logPath);
@@ -422,20 +461,36 @@ export async function runInstall(
       // use the same value. If an existing config.yaml already carries an
       // apikey, reuse it so reconfigure stays authenticated.
       const bazarrConfigPath = join(bazarrConfigDir, "config.yaml");
-      const existingBazarrApiKey = existsSync(bazarrConfigPath)
-        ? readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"))
+      const existingBazarrYaml = existsSync(bazarrConfigPath)
+        ? readFileSync(bazarrConfigPath, "utf-8")
         : undefined;
+      const existingBazarrApiKey =
+        existingBazarrYaml !== undefined
+          ? readExistingBazarrApiKey(existingBazarrYaml)
+          : undefined;
+      const existingKeyEncrypted =
+        existingBazarrYaml !== undefined && hasEncryptedBazarrApiKey(existingBazarrYaml);
       let forceApiKey = false;
       if (existingBazarrApiKey) {
         // Prefer an existing plaintext auth.apikey in config.yaml over a
         // potentially stale key in state.json (e.g. rotated by the user).
         apiKeys["bazarr"] = existingBazarrApiKey;
+      } else if (existingKeyEncrypted) {
+        // Bazarr+ 2.8+ encrypts auth.apikey as enc:v1:... on first boot, so we
+        // cannot verify whether it was rotated in the UI. Write the installer's
+        // known key (or mint one if missing) so post-deploy wiring stays
+        // authenticated; Bazarr+ reloads and re-encrypts it on restart.
+        if (!apiKeys["bazarr"]) {
+          apiKeys["bazarr"] = generateApiKey();
+        }
+        forceApiKey = true;
+        log.info(
+          "bazarr-config",
+          "synchronized encrypted auth.apikey in config.yaml with installer key (any UI-rotated key is reset to the installer key)",
+        );
       } else if (!apiKeys["bazarr"]) {
-        // Fresh install, or state.json has no key while config.yaml holds only
-        // an enc:v1:... ciphertext we cannot send as X-API-KEY: mint a fresh
-        // key and write it into config.yaml so Bazarr+ loads and re-encrypts it.
         apiKeys["bazarr"] = generateApiKey();
-        forceApiKey = existsSync(bazarrConfigPath);
+        forceApiKey = existingBazarrYaml !== undefined;
       }
       const outcome = writeBazarrConfigFile(
         bazarrConfigPath,
@@ -452,6 +507,9 @@ export async function runInstall(
         { forceApiKey, syncCredentials: true },
       );
       bazarrConfigMerged = outcome === "merged";
+      if (bazarrConfigMerged) {
+        bazarrConfigMergedAtMs = d.now();
+      }
       log.info("bazarr-config", `${outcome} ${bazarrConfigPath} (mode 0600)`);
     }
 
@@ -494,7 +552,7 @@ export async function runInstall(
   // Step 8: If local DNS enabled, render dnsmasq.conf
   if (state.local_dns.enabled) {
     await runStep("Render dnsmasq.conf", onStep, log, async () => {
-      hostIp = await getHostIp();
+      hostIp = await d.getHostIpFn();
       const content = renderDnsmasqConf({
         tld: state.local_dns.tld,
         hostIp,
@@ -504,7 +562,7 @@ export async function runInstall(
       writeFileSync(join(configDir, "dnsmasq.conf"), content);
     });
   } else {
-    hostIp = await getHostIp();
+    hostIp = await d.getHostIpFn();
   }
 
   // Step 8b: Persist a resumable state snapshot BEFORE any docker work. The
@@ -540,13 +598,13 @@ export async function runInstall(
     await runStep("Prepare Caddy image", onStep, log, async () => {
       const prebuiltRef = "ghcr.io/lavx/arrstack-caddy:latest";
       log.info("caddy", `trying ${prebuiltRef}`);
-      const pull = await exec(["docker", "pull", prebuiltRef], { timeoutMs: 300_000 });
+      const pull = await d.execFn(["docker", "pull", prebuiltRef], { timeoutMs: 300_000 });
       if (pull.ok) {
         log.info("caddy", `fetched ${prebuiltRef} from ghcr`);
         return;
       }
       log.info("caddy", "ghcr pull failed, falling back to local xcaddy build");
-      const build = await exec(
+      const build = await d.execFn(
         ["docker", "compose", "-f", join(installDir, "docker-compose.yml"), "build", "caddy"],
         { timeoutMs: 600_000 }
       );
@@ -561,7 +619,7 @@ export async function runInstall(
   // that above. In LAN mode nothing has a build block and everything pulls
   // normally.
   await runStep("docker compose pull", onStep, log, async () => {
-    const result = await exec(
+    const result = await d.execFn(
       [
         "docker", "compose", "-f", join(installDir, "docker-compose.yml"),
         "pull", "--ignore-buildable",
@@ -578,35 +636,91 @@ export async function runInstall(
   // bazarr-docker-proxy) or retiring old services during reconfigure stops and
   // removes them immediately instead of leaving privileged containers running.
   await runStep("docker compose up", onStep, log, async () => {
-    const result = await exec(
-      [
-        "docker", "compose", "-f", join(installDir, "docker-compose.yml"),
-        "up", "-d", "--remove-orphans",
-      ],
+    const composeFile = join(installDir, "docker-compose.yml");
+    const preLegacy = await captureOwnedLegacyTranslatorContainers(installDir, d.execFn);
+    if (!preLegacy.ok) {
+      log.warn("bazarr-migration", `could not inspect legacy translator containers before up: ${preLegacy.error}`);
+    }
+
+    const result = await d.execFn(
+      ["docker", "compose", "-f", composeFile, "up", "-d", "--remove-orphans"],
       { timeoutMs: 120_000 }
     );
     if (!result.ok) {
       throw new Error(`docker compose up failed: ${result.stderr}`);
     }
-    // If an existing Bazarr+ config.yaml was merged (e.g. admin password or
-    // API key sync on reconfigure), restart bazarr so the running process
-    // reloads the file rather than overwriting it from in-memory state.
-    if (bazarrConfigMerged && state.services_enabled.includes("bazarr")) {
-      const restart = await exec(
-        ["docker", "compose", "-f", join(installDir, "docker-compose.yml"), "restart", "bazarr"],
-        { timeoutMs: 60_000 },
+
+    if (preLegacy.ok && preLegacy.containerIds.length > 0) {
+      removedOwnedLegacy = await verifyLegacyTranslatorContainersRemoved(
+        installDir,
+        preLegacy.containerIds,
+        d.execFn,
       );
-      if (!restart.ok) {
-        log.warn("bazarr-restart", `could not restart bazarr after config merge: ${restart.stderr}`);
+      if (removedOwnedLegacy && !legacyConfirmPending) {
+        legacyConfirmPending = true;
+        writeState(installDir, {
+          ...state,
+          api_keys: apiKeys,
+          secrets,
+          bazarr_legacy_translator_confirm_pending: true,
+          install_started_at: installStartedAt,
+        });
       }
     }
+
+    // If an existing Bazarr+ config.yaml was merged (e.g. admin password or
+    // API key sync on reconfigure), restart bazarr ONLY when the container was
+    // already running prior to the merge; if `up -d` just created or recreated
+    // it after our merge, avoid interrupting its first boot with SIGTERM.
+    if (bazarrConfigMerged && state.services_enabled.includes("bazarr")) {
+      let alreadyRestartedAfterMerge = false;
+      let startedAtKnown = false;
+      const cidRes = await d.execFn(
+        ["docker", "compose", "-f", composeFile, "ps", "-q", "bazarr"],
+        { timeoutMs: 15_000 },
+      );
+      const cid = cidRes.ok ? cidRes.stdout.trim() : "";
+      if (cid) {
+        const inspectRes = await d.execFn(
+          ["docker", "inspect", "--format", "{{.State.StartedAt}}", cid],
+          { timeoutMs: 15_000 },
+        );
+        const startedAtMs = inspectRes.ok ? Date.parse(inspectRes.stdout.trim()) : Number.NaN;
+        if (Number.isFinite(startedAtMs)) {
+          startedAtKnown = true;
+          alreadyRestartedAfterMerge = startedAtMs >= bazarrConfigMergedAtMs;
+        }
+      }
+      if (alreadyRestartedAfterMerge) {
+        log.info("bazarr-restart", "bazarr started after config merge; skipping redundant restart");
+      } else {
+        if (!startedAtKnown) {
+          await waitBrieflyForBazarrPing(d.bazarrPingWaitMs);
+        }
+        const restart = await d.execFn(
+          ["docker", "compose", "-f", composeFile, "restart", "bazarr"],
+          { timeoutMs: 60_000 },
+        );
+        if (!restart.ok) {
+          log.warn("bazarr-restart", `could not restart bazarr after config merge: ${restart.stderr}`);
+        }
+      }
+    }
+
     // When Docker OCI managed containers are disabled, remove any containers
     // and networks previously created by this Bazarr+ instance (e.g. Whisper
     // GPU containers holding VRAM) since Bazarr+ can no longer reach Docker.
     if (!state.bazarr_managed_containers) {
-      await cleanupBazarrManagedOci(installDir, {
+      const ociRes = await cleanupBazarrManagedOci(installDir, {
+        execFn: d.execFn,
         log: (m) => log.info("bazarr-oci-cleanup", m),
       });
+      if (ociRes.incomplete) {
+        log.warn(
+          "bazarr-oci-cleanup",
+          `managed OCI cleanup was incomplete (${ociRes.errors.join("; ")})`,
+        );
+      }
     }
   });
 
@@ -617,7 +731,7 @@ export async function runInstall(
     );
     for (const svc of healthChecks) {
       const health = svc.health!;
-      await waitForHealth(svc.id, health.port, health.path ?? "/", 180_000, installDir);
+      await d.waitForHealthFn(svc.id, health.port, health.path ?? "/", 180_000, installDir);
     }
   });
 
@@ -660,14 +774,17 @@ export async function runInstall(
         apiKey: apiKeys["bazarr"] ?? "",
         languages: state.subtitle_languages,
       });
-      if (ownedLegacyTranslator) {
+      if (legacyConfirmPending && apiKeys["bazarr"]) {
         try {
-          await confirmLegacyTranslatorStopped({
-            apiKey: apiKeys["bazarr"] ?? "",
-            pollTimeoutMs: 30_000,
-            pollIntervalMs: 2000,
+          const confirmRes = await confirmLegacyTranslatorStopped({
+            apiKey: apiKeys["bazarr"],
+            pollTimeoutMs: removedOwnedLegacy ? d.legacyConfirmTimeoutMs : 0,
+            pollIntervalMs: d.legacyConfirmIntervalMs,
             log: (m) => log.info("bazarr-migration", m),
           });
+          if (confirmRes === "confirmed") {
+            legacyConfirmPending = false;
+          }
         } catch (err) {
           log.warn("bazarr-migration", `legacy translator confirm skipped: ${(err as Error).message}`);
         }
@@ -862,8 +979,10 @@ export async function runInstall(
 
   // Step 15: Write final state
   await runStep("Write state", onStep, log, async () => {
+    const { bazarr_legacy_translator_confirm_pending: _prevPending, ...baseState } = state;
     const finalState: State = {
-      ...state,
+      ...baseState,
+      ...(legacyConfirmPending ? { bazarr_legacy_translator_confirm_pending: true } : {}),
       api_keys: apiKeys,
       secrets,
       install_started_at: installStartedAt,

@@ -58,6 +58,15 @@ export function readExistingBazarrApiKey(existingYaml: string): string | undefin
   }
 }
 
+export function hasEncryptedBazarrApiKey(existingYaml: string): boolean {
+  try {
+    const parsed = YAML.parse(existingYaml) as { auth?: { apikey?: unknown } } | null;
+    return isEncryptedBazarrSecret(parsed?.auth?.apikey);
+  } catch {
+    return false;
+  }
+}
+
 // Merge installer-owned wiring keys into an existing Bazarr+ config.yaml
 // without clobbering Bazarr+-managed secrets or user customizations.
 // Preserves general.secrets_encryption_key, explicit auth.type: null (disabled

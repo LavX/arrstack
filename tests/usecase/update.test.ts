@@ -327,12 +327,13 @@ test("runUpdate rolls back docker-compose.yml and unlinks newly-created Caddyfil
   expect(readState(dir)?.services_enabled).toContain("ai-subtitle-translator");
 });
 
-test("runUpdate syncs a user-rotated plaintext Bazarr API key from config.yaml into state.json", async () => {
+test("runUpdate captures a user-rotated plaintext Bazarr API key before deploy even if boot encrypts config.yaml", async () => {
   const dir = makeInstallDir(true, false);
   const bzCfgDir = join(dir, "config", "bazarr", "config");
   const { mkdirSync } = await import("node:fs");
   mkdirSync(bzCfgDir, { recursive: true });
-  writeFileSync(join(bzCfgDir, "config.yaml"), "auth:\n  apikey: rotated-live-key\n");
+  const bzCfgPath = join(bzCfgDir, "config.yaml");
+  writeFileSync(bzCfgPath, "auth:\n  apikey: rotated-live-key\n");
   writeState(dir, {
     ...VALID_STATE,
     install_dir: dir,
@@ -350,7 +351,15 @@ test("runUpdate syncs a user-rotated plaintext Bazarr API key from config.yaml i
     return new Response("{}", { status: 200 });
   }) as any;
   try {
-    const { deps } = makeDeps();
+    const { deps } = makeDeps({
+      runStreaming: async (argv) => {
+        // Simulate Bazarr+ 2.8+ encrypting auth.apikey on first boot during `compose up`.
+        if (argv.includes("up")) {
+          writeFileSync(bzCfgPath, "auth:\n  apikey: enc:v1:boot-encrypted-ciphertext\n");
+        }
+        return { ok: true, code: 0 };
+      },
+    });
     await silently(() => runUpdate(dir, deps));
   } finally {
     globalThis.fetch = origFetch;
@@ -359,10 +368,10 @@ test("runUpdate syncs a user-rotated plaintext Bazarr API key from config.yaml i
   expect(readState(dir)?.api_keys["bazarr"]).toBe("rotated-live-key");
 });
 
-test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY when arrstack owned and removed it", async () => {
+test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verified container ownership and persists retry pending flag", async () => {
   const token = "abcdef0123456789abcdef0123456789";
 
-  // Case 1: arrstack owned ai-subtitle-translator -> auto-confirms.
+  // Case 1: container owned by this Compose project existed before up and was removed -> confirms and clears flag.
   const ownedDir = makeInstallDir(true, false);
   writeState(ownedDir, {
     ...VALID_STATE,
@@ -370,6 +379,7 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY when arrstac
     services_enabled: ["sonarr", "bazarr", "flaresolverr", "ai-subtitle-translator"],
     api_keys: { bazarr: "BZKEY" },
   });
+  let upRan = false;
   let confirmedOwned = "";
   const origFetch = globalThis.fetch;
   globalThis.fetch = (async (url: any, init: any = {}) => {
@@ -389,22 +399,41 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY when arrstac
     return new Response("{}", { status: 200 });
   }) as any;
   try {
-    const { deps } = makeDeps();
+    const { deps } = makeDeps({
+      runStreaming: async (argv) => {
+        if (argv.includes("up")) upRan = true;
+        return { ok: true, code: 0 };
+      },
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv[1] === "ps" && argv.includes("label=com.docker.compose.service=ai-subtitle-translator") && !upRan) {
+          return {
+            ok: true,
+            code: 0,
+            stdout: `ctr-legacy-1\tarrstack\tai-subtitle-translator\t${ownedDir}\n`,
+            stderr: "",
+          };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
     await silently(() => runUpdate(ownedDir, deps));
   } finally {
     globalThis.fetch = origFetch;
   }
   expect(confirmedOwned).toBe(`notice=${token}`);
+  expect(readState(ownedDir)?.bazarr_legacy_translator_confirm_pending).toBeUndefined();
 
-  // Case 2: arrstack did NOT manage ai-subtitle-translator -> logs notice, does NOT auto-confirm.
-  const externalDir = makeInstallDir(true, false);
-  writeState(externalDir, {
+  // Case 2: stale state.json & compose YAML mention ai-subtitle-translator, but NO owned container existed -> does NOT confirm.
+  const staleDir = makeInstallDir(true, false);
+  writeFileSync(join(staleDir, "docker-compose.yml"), "services:\n  ai-subtitle-translator:\n    image: old\n");
+  writeState(staleDir, {
     ...VALID_STATE,
-    install_dir: externalDir,
-    services_enabled: ["sonarr", "bazarr", "flaresolverr"],
+    install_dir: staleDir,
+    services_enabled: ["sonarr", "bazarr", "flaresolverr", "ai-subtitle-translator"],
     api_keys: { bazarr: "BZKEY" },
   });
-  let confirmedExternal = false;
+  let confirmedStale = false;
   globalThis.fetch = (async (url: any) => {
     const u = String(url);
     if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
@@ -416,19 +445,79 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY when arrstac
       );
     }
     if (u.endsWith("/api/system/announcements/legacy-translator-stopped")) {
-      confirmedExternal = true;
+      confirmedStale = true;
       return new Response(null, { status: 204 });
     }
     return new Response("{}", { status: 200 });
   }) as any;
   try {
     const { deps } = makeDeps();
-    await silently(() => runUpdate(externalDir, deps));
+    await silently(() => runUpdate(staleDir, deps));
   } finally {
     globalThis.fetch = origFetch;
   }
-  expect(confirmedExternal).toBe(false);
-  expect(readFileSync(join(externalDir, "update.log"), "utf-8")).toContain("sidecar not managed by this arrstack compose");
+  expect(confirmedStale).toBe(false);
+  expect(readState(staleDir)?.bazarr_legacy_translator_confirm_pending).toBeUndefined();
+  expect(readFileSync(join(staleDir, "update.log"), "utf-8")).toContain("sidecar not managed by this arrstack compose");
+
+  // Case 3: first confirm attempt fails (HTTP 500) -> pending flag persists and second run confirms + clears it.
+  const retryDir = makeInstallDir(true, false);
+  writeState(retryDir, {
+    ...VALID_STATE,
+    install_dir: retryDir,
+    services_enabled: ["sonarr", "bazarr", "flaresolverr", "ai-subtitle-translator"],
+    api_keys: { bazarr: "BZKEY" },
+  });
+  let retryUpRan = false;
+  let confirmAttempts = 0;
+  globalThis.fetch = (async (url: any) => {
+    const u = String(url);
+    if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+    if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    if (u.endsWith("/api/system/announcements")) {
+      return new Response(
+        JSON.stringify({ data: [{ action: "confirm_legacy_translator_stopped", action_token: token }] }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith("/api/system/announcements/legacy-translator-stopped")) {
+      confirmAttempts += 1;
+      return confirmAttempts === 1
+        ? new Response("temporary error", { status: 500 })
+        : new Response(null, { status: 204 });
+    }
+    return new Response("{}", { status: 200 });
+  }) as any;
+  try {
+    const { deps: deps1 } = makeDeps({
+      runStreaming: async (argv) => {
+        if (argv.includes("up")) retryUpRan = true;
+        return { ok: true, code: 0 };
+      },
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv[1] === "ps" && argv.includes("label=com.docker.compose.service=ai-subtitle-translator") && !retryUpRan) {
+          return {
+            ok: true,
+            code: 0,
+            stdout: `ctr-retry-1\tarrstack\tai-subtitle-translator\t${retryDir}\n`,
+            stderr: "",
+          };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await silently(() => runUpdate(retryDir, deps1));
+    expect(readState(retryDir)?.bazarr_legacy_translator_confirm_pending).toBe(true);
+
+    // Second run has NO legacy container left, yet retries via persisted flag and clears it!
+    const { deps: deps2 } = makeDeps();
+    await silently(() => runUpdate(retryDir, deps2));
+    expect(confirmAttempts).toBe(2);
+    expect(readState(retryDir)?.bazarr_legacy_translator_confirm_pending).toBeUndefined();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });
 
 test("runUpdate seeds arr admin credentials from admin.txt after a failed install", async () => {

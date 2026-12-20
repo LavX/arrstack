@@ -429,7 +429,7 @@ describe("configureBazarrProviderHub", () => {
         // Row stays "failed" while job 99 is still queued/running!
         return new Response(JSON.stringify({ job_id: 99 }), { status: 202 });
       }
-      if (u.endsWith("/api/system/jobs")) {
+      if (u.endsWith("/api/system/jobs?id=99")) {
         jobPolls += 1;
         if (jobPolls === 1) {
           return new Response(JSON.stringify({ data: [{ job_id: 99, status: "running" }] }), { status: 200 });
@@ -471,7 +471,7 @@ describe("configureBazarrProviderHub", () => {
       if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
         return new Response(JSON.stringify({ job_id: 77 }), { status: 202 });
       }
-      if (u.endsWith("/api/system/jobs")) {
+      if (u.endsWith("/api/system/jobs?id=77")) {
         return new Response(
           JSON.stringify({ data: [{ job_id: 77, status: "failed", error: { message: "bundle signature invalid" } }] }),
           { status: 200 },
@@ -511,6 +511,78 @@ describe("configureBazarrProviderHub", () => {
     });
     expect(Date.now() - start).toBeLessThan(1000);
     expect(warnings.some((w) => w.includes("checksum mismatch"))).toBe(true);
+  });
+
+  test("retrying a failed disabled provider in update mode preserves enabled=false with ZERO enable PATCHes", async () => {
+    let jobPolls = 0;
+    let enablePatchCount = 0;
+    const providerStates = new Map<string, { state: string; enabled: boolean }>(
+      IDS.slice(1).map((id) => [id, { state: "active", enabled: true }]),
+    );
+    providerStates.set("opensubtitles", { state: "failed", enabled: false });
+
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({
+            data: [...providerStates.entries()].map(([provider_id, v]) => ({ provider_id, ...v })),
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+        return new Response(JSON.stringify({ job_id: 105 }), { status: 202 });
+      }
+      if (u.endsWith("/api/system/jobs?id=105")) {
+        jobPolls += 1;
+        providerStates.set("opensubtitles", { state: "active", enabled: false });
+        return new Response(JSON.stringify({ data: [{ job_id: 105, status: "completed" }] }), { status: 200 });
+      }
+      if (u.includes("/providers/") && init.method === "PATCH") {
+        enablePatchCount += 1;
+        return new Response("{}", { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      base: "http://bz.test",
+      pollTimeoutMs: 1000,
+      pollIntervalMs: 5,
+    });
+
+    expect(jobPolls).toBe(1);
+    expect(enablePatchCount).toBe(0);
+    expect(providerStates.get("opensubtitles")).toEqual({ state: "active", enabled: false });
+  });
+
+  test("fails closed with ZERO install or enable requests when GET /provider-hub/providers returns malformed inventory", async () => {
+    for (const badBody of [{}, { data: "nope" }, { data: [{ state: "active" }] }]) {
+      let mutations = 0;
+      globalThis.fetch = (async (url: any, init: any = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+        if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
+        if (u.endsWith("/provider-hub/providers")) {
+          return new Response(JSON.stringify(badBody), { status: 200 });
+        }
+        if (init.method === "POST" || init.method === "PATCH") {
+          mutations += 1;
+          return new Response("{}", { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      }) as any;
+
+      await expect(
+        configureBazarrProviderHub({ apiKey: "K", mode: "update", base: "http://bz.test" }),
+      ).rejects.toThrow(/malformed|provider_id/);
+      expect(mutations).toBe(0);
+    }
   });
 
   test("falls back to { manifest } payload for older catalogs lacking source/version", async () => {

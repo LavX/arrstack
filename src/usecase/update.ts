@@ -24,6 +24,10 @@ import {
   confirmLegacyTranslatorStopped,
   findLegacyTranslatorNotice,
 } from "../wiring/bazarr.js";
+import {
+  captureOwnedLegacyTranslatorContainers,
+  verifyLegacyTranslatorContainersRemoved,
+} from "../wiring/bazarr-legacy.js";
 import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
 import { configureBazarrProviderHub } from "../wiring/bazarr-providerhub.js";
 import {
@@ -106,12 +110,24 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     // safe; the .env (which holds secrets like admin password / encryption
     // key) is intentionally left alone.
     const caddyfilePath = join(installDir, "Caddyfile");
+    const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
     const prevComposeExisted = existsSync(composeFile);
     const prevCaddyExisted = existsSync(caddyfilePath);
     const prevCompose = prevComposeExisted ? readFileSync(composeFile, "utf-8") : null;
     const prevCaddy = prevCaddyExisted ? readFileSync(caddyfilePath, "utf-8") : null;
-    const priorComposeHadLegacyTranslator =
-      prevCompose !== null && /^\s*ai-subtitle-translator:/m.test(prevCompose);
+    // Capture any plaintext rotated Bazarr API key BEFORE `docker compose up`
+    // starts Bazarr+ 2.8+, which encrypts auth.apikey to enc:v1:... on boot.
+    const preDeployBazarrApiKey = existsSync(bazarrConfigPath)
+      ? readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"))
+      : undefined;
+    // Capture pre-deploy container ownership proof for ai-subtitle-translator
+    // before `up -d --remove-orphans` removes it.
+    const preLegacy = await captureOwnedLegacyTranslatorContainers(installDir, d.execFn);
+    if (!preLegacy.ok) {
+      logAndEcho(
+        `[update]   warning: could not inspect legacy translator containers before deploy: ${preLegacy.error}`,
+      );
+    }
     let deployed = false;
 
     let reconciled!: ReturnType<typeof reconcileServices>;
@@ -122,7 +138,6 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       phaseTimes["render-config"] = d.now() - renderStart;
 
       // Tighten Bazarr config.yaml permissions if an older install left it world-readable.
-      const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
       if (existsSync(bazarrConfigPath)) {
         try { chmodSync(bazarrConfigPath, 0o600); } catch { /* ignore */ }
       }
@@ -186,17 +201,39 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       throw err;
     }
 
-    // Sync rotated plaintext Bazarr API key from config.yaml if present.
-    const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
-    const liveBazarrApiKey = existsSync(bazarrConfigPath)
+    // Sync rotated plaintext Bazarr API key from config.yaml if present. Prefer
+    // a post-deploy plaintext value, falling back to the pre-deploy plaintext
+    // capture if Bazarr+ 2.8+ encrypted the file on startup during `up -d`.
+    const postDeployBazarrApiKey = existsSync(bazarrConfigPath)
       ? readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"))
       : undefined;
+    const liveBazarrApiKey = postDeployBazarrApiKey ?? preDeployBazarrApiKey;
     let activeState = reconciled.state;
     let stateNeedsWrite = reconciled.changed;
     if (liveBazarrApiKey && liveBazarrApiKey !== activeState.api_keys["bazarr"]) {
       activeState = {
         ...activeState,
         api_keys: { ...activeState.api_keys, bazarr: liveBazarrApiKey },
+      };
+      stateNeedsWrite = true;
+    }
+
+    // Verify post-deploy that any legacy ai-subtitle-translator container
+    // proven owned by this Compose project before `up` was actually removed.
+    const removedOwnedLegacy =
+      preLegacy.ok &&
+      preLegacy.containerIds.length > 0 &&
+      (await verifyLegacyTranslatorContainersRemoved(
+        installDir,
+        preLegacy.containerIds,
+        d.execFn,
+      ));
+    let legacyConfirmPending =
+      Boolean(activeState.bazarr_legacy_translator_confirm_pending) || removedOwnedLegacy;
+    if (legacyConfirmPending && !activeState.bazarr_legacy_translator_confirm_pending) {
+      activeState = {
+        ...activeState,
+        bazarr_legacy_translator_confirm_pending: true,
       };
       stateNeedsWrite = true;
     }
@@ -214,10 +251,15 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     // any managed containers and networks created by this Bazarr+ instance so
     // they do not keep holding VRAM after the proxy is removed.
     if (!activeState.bazarr_managed_containers) {
-      await cleanupBazarrManagedOci(installDir, {
+      const ociRes = await cleanupBazarrManagedOci(installDir, {
         execFn: d.execFn,
         log: (m) => logAndEcho(`[update]   ${m}`),
       });
+      if (ociRes.incomplete) {
+        logAndEcho(
+          `[update]   warning: managed OCI cleanup was incomplete (${ociRes.errors.join("; ")})`,
+        );
+      }
     }
 
     const healthStart = d.now();
@@ -252,17 +294,23 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       } catch (err) {
         logAndEcho(`[update]   Provider Hub wiring skipped: ${(err as Error).message}`);
       }
-      const ownedLegacyTranslator =
-        reconciled.removedRetired.includes("ai-subtitle-translator") ||
-        priorComposeHadLegacyTranslator;
-      if (bazarrApiKey && ownedLegacyTranslator) {
+      if (bazarrApiKey && legacyConfirmPending) {
         try {
-          await confirmLegacyTranslatorStopped({
+          const confirmRes = await confirmLegacyTranslatorStopped({
             apiKey: bazarrApiKey,
-            pollTimeoutMs: d.legacyConfirmTimeoutMs,
+            pollTimeoutMs: removedOwnedLegacy ? d.legacyConfirmTimeoutMs : 0,
             pollIntervalMs: d.legacyConfirmIntervalMs,
             log: (m) => logAndEcho(`[update]   ${m}`),
           });
+          if (confirmRes === "confirmed") {
+            const { bazarr_legacy_translator_confirm_pending: _cleared, ...rest } = activeState;
+            activeState = rest;
+            legacyConfirmPending = false;
+            writeState(installDir, {
+              ...activeState,
+              last_updated_at: new Date().toISOString(),
+            });
+          }
         } catch (err) {
           logAndEcho(
             `[update]   legacy translator confirmation skipped: ${(err as Error).message}`,

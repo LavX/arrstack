@@ -155,6 +155,92 @@ describe("configureBazarrLanguages", () => {
     ).rejects.toThrow(/expected array/);
     expect(settingsPostCount).toBe(0);
   });
+
+  test("fails closed with ZERO settings POSTs on malformed profile items (items: null), duplicate profileId, or non-200", async () => {
+    const badResponses: Array<{ status: number; body: unknown; pattern: RegExp }> = [
+      {
+        status: 200,
+        body: [{ profileId: 1, name: "Custom", items: null }],
+        pattern: /Malformed profile items/,
+      },
+      {
+        status: 200,
+        body: [{ profileId: 1, name: "Custom", items: [{ id: 1 }] }],
+        pattern: /Malformed profile item fields/,
+      },
+      {
+        status: 200,
+        body: [
+          { profileId: 1, name: "A", items: [] },
+          { profileId: 1, name: "B", items: [] },
+        ],
+        pattern: /Duplicate profileId/,
+      },
+      {
+        status: 204,
+        body: [],
+        pattern: /HTTP 204/,
+      },
+    ];
+
+    for (const tc of badResponses) {
+      let settingsPostCount = 0;
+      globalThis.fetch = (async (url: any, init: any = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+        if (u.endsWith("/api/system/languages/profiles")) {
+          return tc.status === 204
+            ? new Response(null, { status: 204 })
+            : new Response(JSON.stringify(tc.body), { status: tc.status });
+        }
+        if (u.includes("/api/system/languages")) {
+          return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+        }
+        if (u.endsWith("/api/system/settings") && init.method === "POST") {
+          settingsPostCount += 1;
+          return new Response("", { status: 204 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as any;
+
+      await expect(
+        configureBazarrLanguages({ apiKey: "K", languages: ["en"], base: "http://bz.test" }),
+      ).rejects.toThrow(tc.pattern);
+      expect(settingsPostCount).toBe(0);
+    }
+  });
+
+  test("fails closed with ZERO settings POSTs on malformed language entries (missing boolean enabled or empty code2)", async () => {
+    const badPayloads: unknown[] = [
+      [{ code2: "ja" }],
+      [{ code2: "ja", enabled: "yes" }],
+      [{ code2: "", enabled: true }],
+    ];
+
+    for (const payload of badPayloads) {
+      let settingsPostCount = 0;
+      globalThis.fetch = (async (url: any, init: any = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+        if (u.endsWith("/api/system/languages/profiles")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (u.includes("/api/system/languages")) {
+          return new Response(JSON.stringify(payload), { status: 200 });
+        }
+        if (u.endsWith("/api/system/settings") && init.method === "POST") {
+          settingsPostCount += 1;
+          return new Response("", { status: 204 });
+        }
+        return new Response("not found", { status: 404 });
+      }) as any;
+
+      await expect(
+        configureBazarrLanguages({ apiKey: "K", languages: ["en"], base: "http://bz.test" }),
+      ).rejects.toThrow(/Malformed language entry/);
+      expect(settingsPostCount).toBe(0);
+    }
+  });
 });
 
 describe("confirmLegacyTranslatorStopped", () => {
@@ -262,5 +348,26 @@ describe("confirmLegacyTranslatorStopped", () => {
     await expect(
       confirmLegacyTranslatorStopped({ apiKey: "BAD", base: "http://bz.test" }),
     ).rejects.toThrow(/401/);
+  });
+
+  test("enforces a single total deadline across the initial request and subsequent polls", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      await new Promise((r) => setTimeout(r, 35));
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    }) as any;
+
+    const start = Date.now();
+    const result = await confirmLegacyTranslatorStopped({
+      apiKey: "K",
+      base: "http://bz.test",
+      pollTimeoutMs: 60,
+      pollIntervalMs: 10,
+    });
+    const elapsed = Date.now() - start;
+    expect(result).toBe("none");
+    expect(calls).toBeLessThanOrEqual(2);
+    expect(elapsed).toBeLessThan(200);
   });
 });

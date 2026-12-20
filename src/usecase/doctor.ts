@@ -205,9 +205,12 @@ export async function runDoctor(installDir: string): Promise<void> {
       try {
         const notice = await findLegacyTranslatorNotice("http://localhost:6767", bazarrApiKey);
         if (notice) {
+          const guidance = state.bazarr_legacy_translator_confirm_pending
+            ? "run 'arrstack update' to retry confirmation, or confirm in the Bazarr+ UI"
+            : "verify any external translator is stopped and confirm in the Bazarr+ UI";
           warn(
             "AI translation migration",
-            "Bazarr+ is waiting for confirmation that the old ai-subtitle-translator sidecar stopped (run 'arrstack update' or confirm in the Bazarr+ UI)",
+            `Bazarr+ is waiting for confirmation that the old ai-subtitle-translator sidecar stopped (${guidance})`,
           );
         }
       } catch (err) {

@@ -1142,10 +1142,38 @@ describe("configureBazarrProviderHub", () => {
     expect(secondMalformed.provisioned).not.toContain("opensubtitles");
     expect(secondMalformed.pendingJobs).toEqual({ opensubtitles: { job_id: 55, awaiting_session: true } });
 
-    // Recovery run where lookup succeeds with nonterminal "running" (sess-R):
+    // Restart before first session capture: job 55 is now an UNRELATED running job
+    // ("Syncing Sonarr episodes") under a new session -> MUST NOT adopt its session,
+    // and takes the conservative non-reinstall branch (0 POSTs even if it later fails)!
+    partEJobResponse = () =>
+      new Response(
+        JSON.stringify({
+          data: [{ job_id: 55, session: "sess-UNRELATED", job_name: "Syncing Sonarr episodes", status: "running" }],
+        }),
+        { status: 200 },
+      );
+    const unrelatedRecovery = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: secondMalformed.provisioned,
+      pendingJobs: secondMalformed.pendingJobs,
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(malformedInitPosts).toBe(1);
+    expect(unrelatedRecovery.provisioned).toContain("opensubtitles");
+    expect(unrelatedRecovery.pendingJobs).toEqual({});
+
+    // Recovery run where lookup returns a CORROBORATED nonterminal install job ("Installing provider opensubtitles", sess-R):
     // MUST persist session "sess-R" (dropping awaiting_session) and NOT mark provisioned!
     partEJobResponse = () =>
-      new Response(JSON.stringify({ data: [{ job_id: 55, session: "sess-R", status: "running" }] }), { status: 200 });
+      new Response(
+        JSON.stringify({
+          data: [{ job_id: 55, session: "sess-R", job_name: "Installing provider opensubtitles", status: "running" }],
+        }),
+        { status: 200 },
+      );
     const recoveredRunning = await configureBazarrProviderHub({
       apiKey: "K",
       mode: "update",

@@ -1,4 +1,5 @@
-import { readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, renameSync, existsSync, unlinkSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { StateSchema, type State } from "./schema.js";
 import { shellQuote } from "../lib/shell.js";
@@ -101,8 +102,16 @@ export function readAdminCredentials(installDir: string): AdminCredentials | nul
 
 export function writeState(installDir: string, state: State): void {
   const statePath = join(installDir, STATE_FILE);
-  const tmpPath = `${statePath}.tmp`;
+  const tmpPath = join(
+    installDir,
+    `.${STATE_FILE}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`,
+  );
   const serialized = JSON.stringify(state, null, 2);
-  writeFileSync(tmpPath, serialized, { mode: 0o600 });
-  renameSync(tmpPath, statePath);
+  writeFileSync(tmpPath, serialized, { flag: "wx", mode: 0o600 });
+  try {
+    renameSync(tmpPath, statePath);
+  } catch (err) {
+    try { unlinkSync(tmpPath); } catch { /* ignore cleanup failure */ }
+    throw err;
+  }
 }

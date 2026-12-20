@@ -1,5 +1,5 @@
 import { test, expect, afterEach } from "bun:test";
-import { mkdirSync, rmSync, statSync, writeFileSync, chmodSync } from "node:fs";
+import { mkdirSync, rmSync, statSync, writeFileSync, chmodSync, symlinkSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -152,4 +152,16 @@ test("readStateOrExplain quotes paths with spaces in recovery commands", () => {
       `mv '${join(spacedDir, "state.json").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}' '${join(spacedDir, "state.json.bak").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}' && arrstack install --install-dir '${spacedDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'`,
     ),
   );
+});
+
+test("writeState uses an exclusive unique temp file and never follows a pre-existing state.json.tmp symlink", () => {
+  mkdirSync(TMP, { recursive: true });
+  const targetFile = join(TMP, "external-secret.txt");
+  writeFileSync(targetFile, "untouched-target");
+  symlinkSync(targetFile, join(TMP, "state.json.tmp"));
+
+  writeState(TMP, VALID_STATE);
+
+  expect(readFileSync(targetFile, "utf-8")).toBe("untouched-target");
+  expect(readState(TMP)?.install_dir).toBe("/opt/arrstack");
 });

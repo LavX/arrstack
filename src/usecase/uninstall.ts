@@ -28,7 +28,7 @@ export async function runUninstall(
   // resources or purging config/ (for both ordinary uninstall and --purge).
   await ensureStackStopped(installDir, {
     execFn: run,
-    removeOrphans: false,
+    removeOrphans: true,
     log: (msg) => console.log(msg),
     warn: (msg) => console.warn(msg),
   });

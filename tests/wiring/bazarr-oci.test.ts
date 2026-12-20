@@ -1,5 +1,5 @@
 import { describe, test, expect, afterEach } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -91,6 +91,57 @@ describe("cleanupBazarrManagedOci", () => {
       expect(res.errors).toHaveLength(1);
       expect(logs.some((m) => m.includes("OCI cleanup skipped"))).toBe(true);
       expect(calls).toHaveLength(0);
+    }
+
+    // Symlinked config/bazarr pointing at an external dir with a valid owner ID,
+    // symlinked oci_owner_id file, and directory named oci_owner_id MUST all be
+    // rejected BEFORE making any Docker calls!
+    const symRoot = mkdtempSync(join(tmpdir(), "arrstack-oci-sym-"));
+    try {
+      const extDir = join(symRoot, "external");
+      mkdirSync(join(extDir, "provider_hub"), { recursive: true });
+      writeFileSync(join(extDir, "provider_hub", "oci_owner_id"), `${OWNER_ID}\n`);
+
+      const symBazarrDir = join(symRoot, "stack-sym-dir");
+      mkdirSync(join(symBazarrDir, "config"), { recursive: true });
+      symlinkSync(extDir, join(symBazarrDir, "config", "bazarr"));
+      const symCalls: Array<string | string[]> = [];
+      const symRes = await cleanupBazarrManagedOci(symBazarrDir, {
+        execFn: async (cmd) => {
+          symCalls.push(cmd);
+          return { ok: true, code: 0, stdout: `${CTR_OURS}\n`, stderr: "" };
+        },
+      });
+      expect(symRes.incomplete).toBe(true);
+      expect(symCalls).toHaveLength(0);
+
+      const symFileDir = join(symRoot, "stack-sym-file");
+      mkdirSync(join(symFileDir, "config", "bazarr", "provider_hub"), { recursive: true });
+      symlinkSync(
+        join(extDir, "provider_hub", "oci_owner_id"),
+        join(symFileDir, "config", "bazarr", "provider_hub", "oci_owner_id"),
+      );
+      const symFileRes = await cleanupBazarrManagedOci(symFileDir, {
+        execFn: async (cmd) => {
+          symCalls.push(cmd);
+          return { ok: true, code: 0, stdout: `${CTR_OURS}\n`, stderr: "" };
+        },
+      });
+      expect(symFileRes.incomplete).toBe(true);
+      expect(symCalls).toHaveLength(0);
+
+      const dirAsFile = join(symRoot, "stack-dir-as-file");
+      mkdirSync(join(dirAsFile, "config", "bazarr", "provider_hub", "oci_owner_id"), { recursive: true });
+      const dirAsFileRes = await cleanupBazarrManagedOci(dirAsFile, {
+        execFn: async (cmd) => {
+          symCalls.push(cmd);
+          return { ok: true, code: 0, stdout: `${CTR_OURS}\n`, stderr: "" };
+        },
+      });
+      expect(dirAsFileRes.incomplete).toBe(true);
+      expect(symCalls).toHaveLength(0);
+    } finally {
+      rmSync(symRoot, { recursive: true, force: true });
     }
   });
 

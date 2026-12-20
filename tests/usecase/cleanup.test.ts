@@ -1,5 +1,14 @@
-import { test, expect } from "bun:test";
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync, readFileSync, chmodSync, symlinkSync } from "node:fs";
+import { test, expect, afterEach } from "bun:test";
+import {
+  mkdtempSync,
+  writeFileSync,
+  mkdirSync,
+  existsSync,
+  readFileSync,
+  chmodSync,
+  symlinkSync,
+  rmSync,
+} from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -10,14 +19,33 @@ import {
 import { runUninstall } from "../../src/usecase/uninstall.js";
 import { writeState } from "../../src/state/store.js";
 
-test("purgeInstallDir removes installer-generated files and preserves sibling storage", async () => {
-  const root = mkdtempSync(join(tmpdir(), "arrstack-purge-"));
+const tempDirs: string[] = [];
+const restoreModes: Array<{ path: string; mode: number }> = [];
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  for (const item of restoreModes.splice(0).reverse()) {
+    try { chmodSync(item.path, item.mode); } catch { /* ignore */ }
+  }
+  for (const dir of tempDirs.splice(0)) {
+    try { rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+});
+
+test("purgeInstallDir removes installer-generated files (including stale state.json.tmp) and preserves sibling storage", async () => {
+  const root = makeTempDir("arrstack-purge-");
   const installDir = join(root, "arrstack");
   const storageRoot = join(root, "data");
   mkdirSync(installDir, { recursive: true });
   mkdirSync(storageRoot, { recursive: true });
 
   writeFileSync(join(installDir, "state.json"), "{}");
+  writeFileSync(join(installDir, "state.json.tmp"), "{}");
   writeFileSync(join(installDir, "admin.txt"), "user\npass\n");
   writeFileSync(join(installDir, "docker-compose.yml"), "version: '3'\n");
   writeFileSync(join(installDir, ".env"), "FOO=bar\n");
@@ -37,6 +65,7 @@ test("purgeInstallDir removes installer-generated files and preserves sibling st
 
   for (const entry of [
     "state.json",
+    "state.json.tmp",
     "admin.txt",
     "docker-compose.yml",
     ".env",
@@ -55,7 +84,7 @@ test("purgeInstallDir removes installer-generated files and preserves sibling st
 });
 
 test("purgeInstallDir is idempotent when files are already absent and does not claim nonexistent files were removed", async () => {
-  const installDir = mkdtempSync(join(tmpdir(), "arrstack-purge-empty-"));
+  const installDir = makeTempDir("arrstack-purge-empty-");
   expect(await purgeInstallDir(installDir)).toEqual([]);
   expect(await purgeInstallDir(installDir)).toEqual([]);
   expect(existsSync(installDir)).toBe(true);
@@ -66,7 +95,7 @@ test("runUninstall cleans Bazarr+ managed OCI resources before purging config/ a
   const ctrId = "1111111111111111111111111111111111111111111111111111111111111111";
 
   // Case 1: OCI cleanup succeeds -> managed container removed BEFORE config/ (and oci_owner_id) is deleted.
-  const okDir = mkdtempSync(join(tmpdir(), "arrstack-uninst-ok-"));
+  const okDir = makeTempDir("arrstack-uninst-ok-");
   const hubDir = join(okDir, "config", "bazarr", "provider_hub");
   mkdirSync(hubDir, { recursive: true });
   writeFileSync(join(hubDir, "oci_owner_id"), `${ownerId}\n`);
@@ -95,7 +124,9 @@ test("runUninstall cleans Bazarr+ managed OCI resources before purging config/ a
   await runUninstall(okDir, true, {
     execFn: async (cmd) => {
       const argv = Array.isArray(cmd) ? cmd : [cmd];
-      if (argv[1] === "ps") return { ok: true, code: 0, stdout: `${ctrId}\n`, stderr: "" };
+      if (argv[1] === "ps" && argv.includes("label=bazarr-plus.managed=true")) {
+        return { ok: true, code: 0, stdout: `${ctrId}\n`, stderr: "" };
+      }
       if (argv[1] === "inspect" && argv.includes("{{json .}}")) {
         return {
           ok: true,
@@ -118,7 +149,7 @@ test("runUninstall cleans Bazarr+ managed OCI resources before purging config/ a
   expect(existsSync(join(okDir, "config"))).toBe(false);
 
   // Case 2: OCI cleanup fails (daemon error) -> oci_owner_id is preserved across purge for recovery.
-  const failDir = mkdtempSync(join(tmpdir(), "arrstack-uninst-fail-"));
+  const failDir = makeTempDir("arrstack-uninst-fail-");
   const failHub = join(failDir, "config", "bazarr", "provider_hub");
   mkdirSync(failHub, { recursive: true });
   writeFileSync(join(failHub, "oci_owner_id"), `${ownerId}\n`);
@@ -147,7 +178,9 @@ test("runUninstall cleans Bazarr+ managed OCI resources before purging config/ a
   await runUninstall(failDir, true, {
     execFn: async (cmd) => {
       const argv = Array.isArray(cmd) ? cmd : [cmd];
-      if (argv[1] === "ps") return { ok: false, code: 1, stdout: "", stderr: "daemon offline" };
+      if (argv[1] === "ps" && argv.includes("label=bazarr-plus.managed=true")) {
+        return { ok: false, code: 1, stdout: "", stderr: "daemon offline" };
+      }
       return { ok: true, code: 0, stdout: "", stderr: "" };
     },
   });
@@ -155,13 +188,13 @@ test("runUninstall cleans Bazarr+ managed OCI resources before purging config/ a
   expect(readFileSync(join(failHub, "oci_owner_id"), "utf-8").trim()).toBe(ownerId);
 });
 
-test("resetInstallDirForFresh (--fresh) removes managed OCI containers & cache volumes before purge, and preserves an unreadable oci_owner_id IN PLACE", async () => {
+test("resetInstallDirForFresh (--fresh) removes managed OCI resources, preserves unreadable oci_owner_id IN PLACE, and warns-and-continues on non-owner EACCES dirs like Caddy", async () => {
   const ownerId = "aabbccdd11223344";
   const ctrId = "1111111111111111111111111111111111111111111111111111111111111111";
   const volName = "bazarr-plus-aabbccdd-whisper-cache";
 
   // Case 1: Clean --fresh removes managed container & cache volume, then purges config/.
-  const freshDir = mkdtempSync(join(tmpdir(), "arrstack-fresh-ok-"));
+  const freshDir = makeTempDir("arrstack-fresh-ok-");
   const freshHub = join(freshDir, "config", "bazarr", "provider_hub");
   mkdirSync(freshHub, { recursive: true });
   writeFileSync(join(freshHub, "oci_owner_id"), `${ownerId}\n`);
@@ -174,7 +207,9 @@ test("resetInstallDirForFresh (--fresh) removes managed OCI containers & cache v
     warn: () => {},
     execFn: async (cmd) => {
       const argv = Array.isArray(cmd) ? cmd : [cmd];
-      if (argv[1] === "ps") return { ok: true, code: 0, stdout: `${ctrId}\n`, stderr: "" };
+      if (argv[1] === "ps" && argv.includes("label=bazarr-plus.managed=true")) {
+        return { ok: true, code: 0, stdout: `${ctrId}\n`, stderr: "" };
+      }
       if (argv[1] === "inspect" && argv.includes("{{json .}}")) {
         return {
           ok: true,
@@ -215,75 +250,112 @@ test("resetInstallDirForFresh (--fresh) removes managed OCI containers & cache v
   expect(okRes.ownerIdPreserved).toBe(false);
   expect(existsSync(join(freshDir, "config"))).toBe(false);
 
-  // Case 2: Unreadable (mode 000) oci_owner_id inside a writable directory MUST survive purge IN PLACE!
   if (typeof process.getuid === "function" && process.getuid() === 0) return;
-  const unreadableDir = mkdtempSync(join(tmpdir(), "arrstack-fresh-unreadable-"));
+
+  // Case 2: Unreadable (mode 000) oci_owner_id inside a writable directory survives purge IN PLACE.
+  const unreadableDir = makeTempDir("arrstack-fresh-unreadable-");
   const unreadableHub = join(unreadableDir, "config", "bazarr", "provider_hub");
   mkdirSync(unreadableHub, { recursive: true });
   const ownerPath = join(unreadableHub, "oci_owner_id");
   writeFileSync(ownerPath, `${ownerId}\n`);
   writeFileSync(join(unreadableDir, "config", "bazarr", "sibling.txt"), "delete me");
   chmodSync(ownerPath, 0o000);
+  restoreModes.push({ path: ownerPath, mode: 0o600 });
 
   const warns: string[] = [];
-  try {
-    const res = await resetInstallDirForFresh(unreadableDir, {
-      log: () => {},
-      warn: (m) => warns.push(m),
-      execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
-    });
-    expect(res.ociCleanup.incomplete).toBe(true);
-    expect(res.ownerIdPreserved).toBe(true);
-    expect(res.partial).toBe(true);
-    expect(res.removed).not.toContain(join(unreadableDir, "config"));
-    expect(existsSync(ownerPath)).toBe(true);
-    expect(existsSync(join(unreadableDir, "config", "bazarr", "sibling.txt"))).toBe(false);
-    expect(warns.some((w) => w.includes("Preserved") && w.includes(ownerPath))).toBe(true);
-  } finally {
-    try { chmodSync(ownerPath, 0o600); } catch { /* ignore */ }
-  }
+  const res = await resetInstallDirForFresh(unreadableDir, {
+    log: () => {},
+    warn: (m) => warns.push(m),
+    execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+  });
+  expect(res.ociCleanup.incomplete).toBe(true);
+  expect(res.ownerIdPreserved).toBe(true);
+  expect(res.partial).toBe(true);
+  expect(res.removed).not.toContain(join(unreadableDir, "config"));
+  expect(existsSync(ownerPath)).toBe(true);
+  expect(existsSync(join(unreadableDir, "config", "bazarr", "sibling.txt"))).toBe(false);
+  expect(warns.some((w) => w.includes("Preserved") && w.includes(ownerPath))).toBe(true);
+
+  // Case 3: Non-owner EACCES directory (e.g. Caddy's root-owned config/caddy/caddy) MUST warn and continue!
+  const caddyEaccesDir = makeTempDir("arrstack-fresh-caddy-");
+  const lockedCaddy = join(caddyEaccesDir, "config", "caddy", "caddy");
+  mkdirSync(lockedCaddy, { recursive: true });
+  writeFileSync(join(lockedCaddy, "autosave.json"), "{}");
+  writeFileSync(join(caddyEaccesDir, "state.json"), "{}");
+  chmodSync(lockedCaddy, 0o500);
+  restoreModes.push({ path: lockedCaddy, mode: 0o700 });
+
+  const caddyRes = await resetInstallDirForFresh(caddyEaccesDir, {
+    log: () => {},
+    warn: () => {},
+    execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+  });
+  expect(caddyRes.partial).toBe(true);
+  expect(existsSync(join(caddyEaccesDir, "state.json"))).toBe(false);
 });
 
-test("in-place purge never traverses a symlinked config/bazarr and resetInstallDirForFresh refuses to proceed over the preserved symlink", async () => {
-  const root = mkdtempSync(join(tmpdir(), "arrstack-symlink-"));
+test("in-place purge never traverses a symlinked config/bazarr, and resetInstallDirForFresh aborts BEFORE deleting state or running Docker cleanup on symlinked config/bazarr or oci_owner_id", async () => {
+  const root = makeTempDir("arrstack-symlink-");
   const installDir = join(root, "stack");
   const externalDir = join(root, "external-bazarr");
   mkdirSync(join(installDir, "config", "sonarr"), { recursive: true });
   mkdirSync(join(externalDir, "provider_hub"), { recursive: true });
+  writeFileSync(join(installDir, "state.json"), '{"keep":true}');
   writeFileSync(join(installDir, "config", "sonarr", "config.xml"), "<Config/>");
   writeFileSync(join(externalDir, "user-data.txt"), "precious host data");
   writeFileSync(join(externalDir, "provider_hub", "oci_owner_id"), "aabbccdd11223344\n");
   symlinkSync(externalDir, join(installDir, "config", "bazarr"));
 
-  const res = await purgeInstallDirDetailed(installDir, { preserveOciOwnerId: true });
-  expect(res.partial).toBe(true);
-  expect(res.removed).not.toContain(join(installDir, "config"));
-  expect(res.preserved).toContain(join(installDir, "config", "bazarr"));
-  // Sibling inside config/ was deleted, while external symlink target was completely untouched!
-  expect(existsSync(join(installDir, "config", "sonarr"))).toBe(false);
-  expect(readFileSync(join(externalDir, "user-data.txt"), "utf-8")).toBe("precious host data");
-  expect(existsSync(join(externalDir, "provider_hub", "oci_owner_id"))).toBe(true);
-
-  // End-to-end --fresh teardown with incomplete OCI cleanup MUST abort rather than allowing install to write through the symlink!
+  // Preflight in resetInstallDirForFresh aborts BEFORE stopping containers, running Docker cleanup, or deleting state.json!
+  const dockerCalls: string[][] = [];
   await expect(
     resetInstallDirForFresh(installDir, {
       log: () => {},
       warn: () => {},
       execFn: async (cmd) => {
-        const argv = Array.isArray(cmd) ? cmd : [cmd];
-        if (argv[1] === "ps" && argv.includes("label=bazarr-plus.managed=true")) {
-          return { ok: false, code: 1, stdout: "", stderr: "daemon offline" };
-        }
+        dockerCalls.push(Array.isArray(cmd) ? cmd : [cmd]);
         return { ok: true, code: 0, stdout: "", stderr: "" };
       },
     }),
-  ).rejects.toThrow(/unsafe or non-removable path/);
+  ).rejects.toThrow(/symlink or non-directory/);
+  expect(dockerCalls).toHaveLength(0);
+  expect(existsSync(join(installDir, "state.json"))).toBe(true);
   expect(readFileSync(join(externalDir, "user-data.txt"), "utf-8")).toBe("precious host data");
+
+  // Also reject a symlinked oci_owner_id regular-file check before deleting state.json!
+  const symOwnerStack = join(root, "stack-sym-owner");
+  mkdirSync(join(symOwnerStack, "config", "bazarr", "provider_hub"), { recursive: true });
+  writeFileSync(join(symOwnerStack, "state.json"), '{"keep":true}');
+  symlinkSync(
+    join(externalDir, "provider_hub", "oci_owner_id"),
+    join(symOwnerStack, "config", "bazarr", "provider_hub", "oci_owner_id"),
+  );
+  await expect(
+    resetInstallDirForFresh(symOwnerStack, {
+      log: () => {},
+      warn: () => {},
+      execFn: async (cmd) => {
+        dockerCalls.push(Array.isArray(cmd) ? cmd : [cmd]);
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    }),
+  ).rejects.toThrow(/not a regular file/);
+  expect(dockerCalls).toHaveLength(0);
+  expect(existsSync(join(symOwnerStack, "state.json"))).toBe(true);
+
+  // Direct purgeInstallDirDetailed also refuses to traverse symlinked config/bazarr.
+  const res = await purgeInstallDirDetailed(installDir, { preserveOciOwnerId: true });
+  expect(res.partial).toBe(true);
+  expect(res.removed).not.toContain(join(installDir, "config"));
+  expect(res.preserved).toContain(join(installDir, "config", "bazarr"));
+  expect(existsSync(join(installDir, "config", "sonarr"))).toBe(false);
+  expect(readFileSync(join(externalDir, "user-data.txt"), "utf-8")).toBe("precious host data");
+  expect(existsSync(join(externalDir, "provider_hub", "oci_owner_id"))).toBe(true);
 });
 
-test("teardown guards handle failed down (running vs ps-fail vs empty) and missing docker-compose.yml for both --fresh and uninstall", async () => {
+test("teardown guards handle failed down (running vs ps-fail vs empty), successful down with surviving orphan, and missing docker-compose.yml", async () => {
   const makeStack = (withCompose: boolean) => {
-    const dir = mkdtempSync(join(tmpdir(), "arrstack-guard-"));
+    const dir = makeTempDir("arrstack-guard-");
     mkdirSync(join(dir, "config", "bazarr", "provider_hub"), { recursive: true });
     writeFileSync(join(dir, "config", "bazarr", "provider_hub", "oci_owner_id"), "aabbccdd11223344\n");
     writeFileSync(join(dir, "config", "bazarr", "keep.txt"), "running");
@@ -337,7 +409,25 @@ test("teardown guards handle failed down (running vs ps-fail vs empty) and missi
   expect(existsSync(join(runningDir, "state.json"))).toBe(true);
   expect(existsSync(join(runningDir, "config", "bazarr", "keep.txt"))).toBe(true);
 
-  // 2. down fails + ps itself fails -> abort fail-closed!
+  // 2. down SUCCEEDS (exit 0), yet working-dir label check finds a surviving orphan -> MUST abort!
+  const orphanAfterDownExec = async (cmd: string | string[]) => {
+    const argv = Array.isArray(cmd) ? cmd : [cmd];
+    if (argv.includes("down")) return { ok: true, code: 0, stdout: "", stderr: "" };
+    if (argv[1] === "ps" && argv.some((a) => a.includes("com.docker.compose.project.working_dir="))) {
+      return { ok: true, code: 0, stdout: "surviving-orphan-ctr\n", stderr: "" };
+    }
+    ociCalls.push(argv);
+    return { ok: true, code: 0, stdout: "", stderr: "" };
+  };
+  await expect(
+    resetInstallDirForFresh(runningDir, { execFn: orphanAfterDownExec, log: () => {}, warn: () => {} }),
+  ).rejects.toThrow(/orphan containers remain/);
+  await expect(runUninstall(runningDir, true, { execFn: orphanAfterDownExec })).rejects.toThrow(
+    /orphan containers remain/,
+  );
+  expect(ociCalls).toHaveLength(0);
+
+  // 3. down fails + ps itself fails -> abort fail-closed!
   const psFailExec = async (cmd: string | string[]) => {
     const argv = Array.isArray(cmd) ? cmd : [cmd];
     if (argv.includes("down")) return { ok: false, code: 1, stdout: "", stderr: "daemon error" };
@@ -351,7 +441,7 @@ test("teardown guards handle failed down (running vs ps-fail vs empty) and missi
     /could not verify containers stopped/,
   );
 
-  // 3. down fails + compose ps -a -q returns empty -> confirmed stopped, proceeds cleanly!
+  // 4. down fails + compose ps & working-dir check return empty -> confirmed stopped, proceeds cleanly!
   const downFailEmptyExec = async (cmd: string | string[]) => {
     const argv = Array.isArray(cmd) ? cmd : [cmd];
     if (argv.includes("down")) return { ok: false, code: 1, stdout: "", stderr: "network already removed" };
@@ -365,7 +455,7 @@ test("teardown guards handle failed down (running vs ps-fail vs empty) and missi
   await runUninstall(emptyUninstDir, true, { execFn: downFailEmptyExec });
   expect(existsSync(join(emptyUninstDir, "config"))).toBe(false);
 
-  // 4. Missing docker-compose.yml: aborts when label check finds running containers, proceeds when empty!
+  // 5. Missing docker-compose.yml: aborts when label check finds running containers, proceeds when empty!
   const noComposeRunning = makeStack(false);
   const labelRunningExec = async (cmd: string | string[]) => {
     const argv = Array.isArray(cmd) ? cmd : [cmd];

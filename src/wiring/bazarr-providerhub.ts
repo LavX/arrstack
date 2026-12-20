@@ -92,6 +92,7 @@ interface CatalogEntry {
   source?: string;
   source_name?: string;
   provider_id?: string;
+  name?: string;
   version?: string;
   manifest?: unknown;
   trusted?: boolean;
@@ -417,11 +418,15 @@ export async function configureBazarrProviderHub(
           }
           if (
             lookup.status === "found" &&
-            (lookup.job.status === "pending" || lookup.job.status === "running")
+            (lookup.job.status === "pending" || lookup.job.status === "running") &&
+            matchesProviderInstallJobName(
+              lookup.job.job_name,
+              target.id,
+              catalogById.get(target.id)?.name,
+            )
           ) {
-            // Persist the observed session so later lookups require session
-            // continuity (same-session failure retries, cross-session restart
-            // takes the conservative non-reinstall branch).
+            // Corroborated nonterminal install job for this provider: persist the
+            // observed session so later lookups require session continuity.
             pendingJobs[target.id] = { job_id: prior.job_id, session: lookup.job.session };
             notifyProgress();
             log(
@@ -579,6 +584,28 @@ export async function configureBazarrProviderHub(
   }
 
   return { provisioned: [...provisioned], pendingJobs };
+}
+
+/**
+ * Verify that a Bazarr+ `/api/system/jobs` `job_name` matches a Provider Hub
+ * installation job for `providerId` (`bazarr/provider_hub/jobs.py:181`:
+ * `f"Installing {_noun(...)} {name or provider_id}"`), preventing recovery of an
+ * `awaiting_session` job from adopting an unrelated job after a backend restart.
+ */
+function matchesProviderInstallJobName(
+  jobName: string | undefined,
+  providerId: string,
+  displayName?: string,
+): boolean {
+  if (typeof jobName !== "string") return false;
+  const m = jobName.trim().match(/^Installing\s+(?:provider|plugin)\s+(.+)$/i);
+  if (!m) return false;
+  const labelTarget = m[1].trim().toLowerCase();
+  if (labelTarget === providerId.toLowerCase()) return true;
+  if (typeof displayName === "string" && displayName.trim()) {
+    return labelTarget === displayName.trim().toLowerCase();
+  }
+  return false;
 }
 
 function buildInstallPayload(entry: CatalogEntry | undefined): Record<string, unknown> | null {

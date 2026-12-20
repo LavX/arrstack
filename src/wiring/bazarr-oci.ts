@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { exec, type ExecResult } from "../lib/exec.js";
 
@@ -39,8 +39,76 @@ export interface OciCleanupResult {
   errors: string[];
 }
 
+export type OwnerPathValidation =
+  | { status: "ok"; path: string }
+  | { status: "absent" }
+  | { status: "unreadable"; error: string }
+  | { status: "unsafe"; path: string; error: string };
+
+/**
+ * Validate every path component of `<installDir>/config/bazarr/provider_hub/oci_owner_id`
+ * with `lstatSync` (never following symlinks):
+ * - Every ancestor (`config`, `config/bazarr`, `config/bazarr/provider_hub`) must be a real directory.
+ * - `oci_owner_id` itself must be a real regular file (not a symlink, directory, or special file).
+ */
+export function validateBazarrOciOwnerPath(installDir: string): OwnerPathValidation {
+  const ancestors = [
+    join(installDir, "config"),
+    join(installDir, "config", "bazarr"),
+    join(installDir, "config", "bazarr", "provider_hub"),
+  ];
+  for (const dirPath of ancestors) {
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(dirPath);
+    } catch (err: any) {
+      if (err && err.code === "ENOENT") return { status: "absent" };
+      return {
+        status: "unreadable",
+        error: `could not inspect ${dirPath}: ${err?.message ?? String(err)}`,
+      };
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return {
+        status: "unsafe",
+        path: dirPath,
+        error: `refusing to traverse symlink or non-directory in OCI owner path: ${dirPath}`,
+      };
+    }
+  }
+  const ownerPath = join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id");
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(ownerPath);
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") return { status: "absent" };
+    return {
+      status: "unreadable",
+      error: `could not inspect ${ownerPath}: ${err?.message ?? String(err)}`,
+    };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return {
+      status: "unsafe",
+      path: ownerPath,
+      error: `OCI owner path is not a regular file: ${ownerPath}`,
+    };
+  }
+  return { status: "ok", path: ownerPath };
+}
+
 export function inspectBazarrOciOwnerId(installDir: string): OwnerIdReadResult {
-  const path = join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id");
+  const validated = validateBazarrOciOwnerPath(installDir);
+  if (validated.status === "absent") {
+    return { status: "absent" };
+  }
+  if (validated.status === "unreadable") {
+    return { status: "unreadable", error: validated.error };
+  }
+  if (validated.status === "unsafe") {
+    return { status: "malformed", error: validated.error };
+  }
+  const path = validated.path;
   let rawBytes: Buffer;
   try {
     rawBytes = readFileSync(path);

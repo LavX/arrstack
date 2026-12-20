@@ -10,8 +10,9 @@ import {
   type InstallDeps,
   type StepUpdate,
 } from "../../src/usecase/install.js";
-import { readState } from "../../src/state/store.js";
+import { readState, writeState } from "../../src/state/store.js";
 import { buildStateFromWizard, type WizardState } from "../../src/ui/wizard/useWizardState.js";
+import { isInstallIncomplete } from "../../src/usecase/doctor.js";
 import { runUpdate } from "../../src/usecase/update.js";
 import type { State } from "../../src/state/schema.js";
 
@@ -825,7 +826,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       return new Response("{}", { status: 200 });
     }) as any;
 
-    // Fresh install with Hub catalog temporarily returning 503.
+    // Fresh install with Hub catalog temporarily returning 404.
     await runInstall(
       makeState(installDir, storageDir, { bazarr_providers_provisioned: undefined }),
       "AdminPass123!",
@@ -908,5 +909,149 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     const st = readState(installDir)!;
     expect(st.bazarr_legacy_translator_confirm_pending).toBe(true);
     expect(st.bazarr_legacy_translator_removed_at).toBe("2026-12-20T12:00:45.000Z");
+    expect(st.bazarr_providers_provisioned).toEqual([]);
+  });
+
+  test("interrupted fresh install (pull failure) persists [] history and doctor reports incomplete; interrupted reconfigure also reports incomplete", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
+    dirs.push(installDir, storageDir);
+
+    // 1. Fresh install fails at docker compose pull -> Step 8b already persisted [].
+    await expect(
+      runInstall(makeState(installDir, storageDir), "AdminPass123!", () => {}, {
+        getHostIpFn: async () => "127.0.0.1",
+        execFn: async (cmd) => {
+          const argv = Array.isArray(cmd) ? cmd : [cmd];
+          if (argv.includes("pull")) {
+            return { ok: false, code: 1, stdout: "", stderr: "network error" };
+          }
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        },
+      }),
+    ).rejects.toThrow(/docker compose pull failed/);
+
+    const stFreshFail = readState(installDir)!;
+    expect(stFreshFail.bazarr_providers_provisioned).toEqual([]);
+    expect(isInstallIncomplete(stFreshFail)).toBe(true);
+
+    // 2. Reconfigure of a previously completed install fails at pull ->
+    //    install_started_at > install_completed_at so doctor STILL flags incomplete!
+    const completedState: State = {
+      ...stFreshFail,
+      install_started_at: "2026-11-30T23:55:00.000Z",
+      install_completed_at: "2026-12-01T00:00:00.000Z",
+    };
+    writeState(installDir, completedState);
+    expect(isInstallIncomplete(completedState)).toBe(false);
+
+    await expect(
+      runInstall(completedState, "AdminPass123!", () => {}, {
+        getHostIpFn: async () => "127.0.0.1",
+        execFn: async (cmd) => {
+          const argv = Array.isArray(cmd) ? cmd : [cmd];
+          if (argv.includes("pull")) {
+            return { ok: false, code: 1, stdout: "", stderr: "pull failed" };
+          }
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        },
+      }),
+    ).rejects.toThrow(/docker compose pull failed/);
+
+    const stReconfigFail = readState(installDir)!;
+    expect(stReconfigFail.install_completed_at).toBe("2026-12-01T00:00:00.000Z");
+    expect(isInstallIncomplete(stReconfigFail)).toBe(true);
+  });
+
+  test("runInstall recovers on-disk completion/migration/provisioned fields when input State omits them and persists Hub history immediately", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
+    dirs.push(installDir, storageDir);
+
+    const bzCfgDir = join(installDir, "config", "bazarr", "config");
+    mkdirSync(bzCfgDir, { recursive: true });
+    writeFileSync(join(bzCfgDir, "config.yaml"), "auth:\n  apikey: disk-key\n  type: form\n", { mode: 0o600 });
+
+    const fixedNow = Date.parse("2026-12-20T14:00:00.000Z");
+    writeState(installDir, makeState(installDir, storageDir, {
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+      bazarr_providers_provisioned: ["opensubtitles", "addic7ed"],
+      bazarr_legacy_translator_confirm_pending: true,
+      bazarr_legacy_translator_removed_at: "2026-12-20T13:59:00.000Z",
+      api_keys: { bazarr: "disk-key" },
+    }));
+
+    let hubMutations = 0;
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) return new Response(JSON.stringify([]), { status: 200 });
+      if (u.includes("/api/system/languages")) return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
+      if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) {
+        return new Response(
+          JSON.stringify({
+            entries: [
+              { source: "official", provider_id: "addic7ed", version: "1.0.0", trusted: true },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({ data: [{ provider_id: "opensubtitles", state: "active", enabled: true }] }),
+          { status: 200 },
+        );
+      }
+      if (u.includes("/api/v2/auth/login")) {
+        // Fail qBittorrent wiring AFTER Hub succeeds to prove Hub history persisted immediately!
+        return new Response("qbit down", { status: 500 });
+      }
+      if (init.method === "POST" || init.method === "PATCH") hubMutations += 1;
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    // Pass a fresh State missing all four historical fields, plus qbittorrent so install aborts AFTER Hub.
+    await expect(
+      runInstall(
+        makeState(installDir, storageDir, {
+          services_enabled: ["bazarr", "qbittorrent"],
+          install_completed_at: undefined,
+          bazarr_providers_provisioned: undefined,
+          bazarr_legacy_translator_confirm_pending: undefined,
+          bazarr_legacy_translator_removed_at: undefined,
+        }),
+        "AdminPass123!",
+        () => {},
+        {
+          now: () => fixedNow,
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("ps") && argv.includes("bazarr")) {
+              return { ok: true, code: 0, stdout: "bz-cid\n", stderr: "" };
+            }
+            if (argv[1] === "inspect") {
+              // StartedAt BEFORE removed_at -> pending flag & removed_at stay preserved.
+              return { ok: true, code: 0, stdout: "2026-12-20T13:50:00.000Z\n", stderr: "" };
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        },
+      ),
+    ).rejects.toThrow();
+
+    expect(hubMutations).toBe(0);
+    const saved = readState(installDir)!;
+    expect(saved.install_completed_at).toBe("2026-12-19T00:00:00.000Z");
+    expect(saved.bazarr_providers_provisioned).toEqual(["opensubtitles", "addic7ed"]);
+    expect(saved.bazarr_legacy_translator_confirm_pending).toBe(true);
+    expect(saved.bazarr_legacy_translator_removed_at).toBe("2026-12-20T13:59:00.000Z");
   });
 });

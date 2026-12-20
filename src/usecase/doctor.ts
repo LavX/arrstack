@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { readState } from "../state/store.js";
+import type { State } from "../state/schema.js";
 import { runPreflight, type CheckResult } from "../platform/preflight.js";
 import { exec } from "../lib/exec.js";
 import { getServicesByIds } from "../catalog/index.js";
@@ -67,6 +68,16 @@ async function getContainerStatuses(composeFile: string): Promise<ContainerStatu
   return statuses;
 }
 
+export function isInstallIncomplete(
+  state: Pick<State, "install_started_at" | "install_completed_at">,
+): boolean {
+  if (!state.install_completed_at) return true;
+  if (!state.install_started_at) return false;
+  const startedMs = Date.parse(state.install_started_at);
+  const completedMs = Date.parse(state.install_completed_at);
+  return Number.isFinite(startedMs) && Number.isFinite(completedMs) && startedMs > completedMs;
+}
+
 export async function runDoctor(installDir: string): Promise<void> {
   const state = readState(installDir);
   if (!state) {
@@ -75,16 +86,19 @@ export async function runDoctor(installDir: string): Promise<void> {
 
   let allOk = true;
 
-  // A failed install (most often an image pull failure) writes state.json
-  // before the docker steps but never reaches the wiring steps. Containers can
-  // still be started by hand and answer health checks while no arr admin user
-  // exists, so admin.txt credentials fail to log in. Surface that here.
-  if (!state.install_completed_at) {
+  // A failed install or interrupted reconfigure writes state.json before the
+  // docker steps (with a fresh install_started_at) and never reaches the final
+  // state write. Containers can still be started by hand and answer health
+  // checks while wiring never finished. Surface that here.
+  if (isInstallIncomplete(state)) {
     section("Install state");
     allOk = false;
+    const reason = !state.install_completed_at
+      ? "state.json has no install_completed_at timestamp"
+      : `reconfigure started (${state.install_started_at}) after last completion (${state.install_completed_at})`;
     fail(
       "Install incomplete",
-      "state.json has no install_completed_at timestamp",
+      reason,
       "Run: arrstack install --resume to finish service wiring (arr logins, Jellyfin setup)",
     );
   }

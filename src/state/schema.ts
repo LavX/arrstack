@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+const StrictIsoDatetime = z.string().datetime();
+
 export const StateSchema = z.object({
   schema_version: z.literal(1),
   installer_version: z.string(),
@@ -72,8 +74,8 @@ export const StateSchema = z.object({
   // persisted values normalize to undefined so readState() never aborts while
   // keeping bazarr_legacy_translator_confirm_pending intact.
   bazarr_legacy_translator_removed_at: z.preprocess(
-    (v) => (typeof v === "string" && Number.isFinite(Date.parse(v)) ? v : undefined),
-    z.string().optional(),
+    (v) => (StrictIsoDatetime.safeParse(v).success ? v : undefined),
+    StrictIsoDatetime.optional(),
   ),
   // Default Bazarr+ Subtitle Hub provider IDs that arrstack has already
   // provisioned for this install. Bazarr+ deletes installation rows after

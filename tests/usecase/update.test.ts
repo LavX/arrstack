@@ -704,22 +704,24 @@ test("runUpdate persists verified legacy removal evidence even when docker compo
 
 test("readState normalizes malformed bazarr_legacy_translator_removed_at to undefined while preserving pending flag, and delayed removal stamps post-verification time", async () => {
   const dir = makeInstallDir(true, false);
-  // Write raw JSON containing a malformed removed_at string alongside pending=true.
-  const rawState = {
-    ...VALID_STATE,
-    install_dir: dir,
-    services_enabled: ["bazarr", "ai-subtitle-translator"],
-    api_keys: { bazarr: "BZKEY" },
-    bazarr_legacy_translator_confirm_pending: true,
-    bazarr_legacy_translator_removed_at: "not-a-valid-timestamp",
-  };
-  writeFileSync(join(dir, "state.json"), JSON.stringify(rawState, null, 2));
+  // Every malformed or non-ISO timestamp (including strings Date.parse accepts
+  // like "0", "2025", "1/1/1970") must normalize to undefined while preserving pending=true.
+  for (const badTs of ["not-a-valid-timestamp", "0", "2025", "1/1/1970"]) {
+    const rawState = {
+      ...VALID_STATE,
+      install_dir: dir,
+      services_enabled: ["bazarr", "ai-subtitle-translator"],
+      api_keys: { bazarr: "BZKEY" },
+      bazarr_legacy_translator_confirm_pending: true,
+      bazarr_legacy_translator_removed_at: badTs,
+    };
+    writeFileSync(join(dir, "state.json"), JSON.stringify(rawState, null, 2));
 
-  // readState must NOT abort on the malformed timestamp and must preserve pending=true.
-  const loaded = readState(dir);
-  expect(loaded).not.toBeNull();
-  expect(loaded!.bazarr_legacy_translator_confirm_pending).toBe(true);
-  expect(loaded!.bazarr_legacy_translator_removed_at).toBeUndefined();
+    const loaded = readState(dir);
+    expect(loaded).not.toBeNull();
+    expect(loaded!.bazarr_legacy_translator_confirm_pending).toBe(true);
+    expect(loaded!.bazarr_legacy_translator_removed_at).toBeUndefined();
+  }
 
   // Delayed removal during a slow compose up with an intervening Bazarr restart:
   // clock advances from T+0s (start of up) to T+60s (after removal verification).

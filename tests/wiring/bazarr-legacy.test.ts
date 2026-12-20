@@ -137,6 +137,10 @@ describe("legacy translator container ownership verification", () => {
     };
     expect(await canClearLegacyConfirmOnNone(dir, undefined, removedAtMs + 600_000, trackingExec)).toBe(false);
     expect(await canClearLegacyConfirmOnNone(dir, "not-a-date", removedAtMs + 600_000, trackingExec)).toBe(false);
+    // Parseable non-ISO strings (which Date.parse accepts) must also fail closed!
+    expect(await canClearLegacyConfirmOnNone(dir, "0", removedAtMs + 600_000, trackingExec)).toBe(false);
+    expect(await canClearLegacyConfirmOnNone(dir, "2025", removedAtMs + 600_000, trackingExec)).toBe(false);
+    expect(await canClearLegacyConfirmOnNone(dir, "1/1/1970", removedAtMs + 600_000, trackingExec)).toBe(false);
     expect(inspectCalls).toBe(0);
 
     // 329,999 ms elapsed with StartedAt before removal -> keeps pending.

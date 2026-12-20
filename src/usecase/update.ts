@@ -27,6 +27,7 @@ import {
 import {
   canClearLegacyConfirmOnNone,
   captureOwnedLegacyTranslatorContainers,
+  isValidIsoTimestamp,
   verifyLegacyTranslatorContainersRemoved,
 } from "../wiring/bazarr-legacy.js";
 import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
@@ -266,10 +267,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       : activeState.bazarr_legacy_translator_removed_at;
     // Never fail open on a persisted pending flag lacking a removal timestamp:
     // stamp a conservative observation time so the normal grace period applies.
-    if (
-      legacyConfirmPending &&
-      (!legacyRemovedAtIso || !Number.isFinite(Date.parse(legacyRemovedAtIso)))
-    ) {
+    if (legacyConfirmPending && !isValidIsoTimestamp(legacyRemovedAtIso)) {
       legacyRemovedAtIso = new Date(d.now()).toISOString();
     }
     if (

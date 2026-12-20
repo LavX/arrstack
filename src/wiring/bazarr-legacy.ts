@@ -183,6 +183,16 @@ export async function getBazarrContainerStartedAtMs(
 // (WATCH_SECONDS = 300). Only treat an uninterrupted "none" window as final
 // when Bazarr+ started at or after sidecar removal OR >5.5 minutes have passed.
 const LEGACY_DRAIN_WATCH_CLEAR_MS = 330_000;
+const STRICT_ISO_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export function isValidIsoTimestamp(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    STRICT_ISO_DATETIME_RE.test(value) &&
+    Number.isFinite(Date.parse(value))
+  );
+}
 
 export async function canClearLegacyConfirmOnNone(
   installDir: string,
@@ -190,9 +200,8 @@ export async function canClearLegacyConfirmOnNone(
   nowMs: number,
   execFn: LegacyExecFn = exec,
 ): Promise<boolean> {
-  if (!removedAtIso) return false;
+  if (!isValidIsoTimestamp(removedAtIso)) return false;
   const removedAtMs = Date.parse(removedAtIso);
-  if (!Number.isFinite(removedAtMs)) return false;
   if (nowMs - removedAtMs >= LEGACY_DRAIN_WATCH_CLEAR_MS) return true;
   const startedAtMs = await getBazarrContainerStartedAtMs(installDir, execFn);
   return startedAtMs !== null && startedAtMs >= removedAtMs;

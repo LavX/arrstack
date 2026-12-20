@@ -121,6 +121,15 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     assertSafeSubpathNoSymlinks(installDir, join(installDir, rootFile), { allowMissing: true });
   }
 
+  // Refuse to deploy an incomplete initial installation (e.g. interrupted
+  // before service authentication configs and admin.txt were written), so
+  // `arrstack update` can never start Bazarr+ or Arr services unauthenticated.
+  if (state.install_in_progress === true && !state.install_completed_at) {
+    throw new Error(
+      `Initial installation in ${installDir} did not complete. Finish setup before updating with: arrstack install --install-dir ${shellQuote(installDir)}`,
+    );
+  }
+
   const logPath = join(installDir, "update.log");
   const fd = openRegularFileWriteNoFollow(installDir, logPath, {
     truncate: false,
@@ -199,19 +208,25 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     try {
       const renderStart = d.now();
       logAndEcho("[update] rendering docker-compose.yml + Caddyfile from current templates");
-      reconciled = await regenerateInstallerConfig(installDir, state, logAndEcho, () => {
-        caddyfileWritten = true;
-        // Persist caddy_recreate_pending BEFORE creating or replacing Caddyfile
-        // so a crash during build/pull/up (or a previously deleted host Caddyfile
-        // with Caddy still running) still force-recreates caddy on the next update.
-        if (!persistedState.caddy_recreate_pending) {
-          saveState({
-            ...persistedState,
-            caddy_recreate_pending: true,
-            last_updated_at: new Date(d.now()).toISOString(),
-          });
-        }
-      });
+      reconciled = await regenerateInstallerConfig(
+        installDir,
+        state,
+        logAndEcho,
+        d.execFn,
+        () => {
+          caddyfileWritten = true;
+          // Persist caddy_recreate_pending BEFORE creating or replacing Caddyfile
+          // so a crash during build/pull/up (or a previously deleted host Caddyfile
+          // with Caddy still running) still force-recreates caddy on the next update.
+          if (!persistedState.caddy_recreate_pending) {
+            saveState({
+              ...persistedState,
+              caddy_recreate_pending: true,
+              last_updated_at: new Date(d.now()).toISOString(),
+            });
+          }
+        },
+      );
       phaseTimes["render-config"] = d.now() - renderStart;
 
       // Tighten Bazarr config.yaml permissions if an older install left it world-readable,
@@ -608,6 +623,7 @@ async function regenerateInstallerConfig(
   installDir: string,
   state: State,
   log: (line: string) => void,
+  execFn: ExecFn,
   beforeWriteCaddyfile?: () => void,
 ): Promise<ReturnType<typeof reconcileServices>> {
   // Reconcile retired services and sidecars (deunhealth, bazarr-docker-proxy)
@@ -688,7 +704,19 @@ async function regenerateInstallerConfig(
       reconciled.state.services_enabled.includes("caddy") ||
       state.services_enabled.includes("caddy")
     ) {
-      beforeWriteCaddyfile?.();
+      let needsRecreate = prevCaddyContent !== null;
+      if (!needsRecreate) {
+        // When Caddyfile was absent on disk, check whether a Caddy container
+        // already exists (fail-safe: recreate if Docker cannot confirm absence).
+        const psCaddy = await execFn(
+          ["docker", "compose", "-f", composePath, "ps", "-aq", "caddy"],
+          { timeoutMs: 15_000 },
+        );
+        needsRecreate = !psCaddy.ok || psCaddy.stdout.trim().length > 0;
+      }
+      if (needsRecreate) {
+        beforeWriteCaddyfile?.();
+      }
     }
     atomicWriteFileExclusive(caddyfilePath, caddyContent, {
       mode: 0o644,

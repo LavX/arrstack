@@ -365,18 +365,62 @@ describe("chmodRegularFileNoFollow, readRegularFileNoFollow, and chownDirNoFollo
         chmodSync(roDir, 0o700);
       }
 
-      // 6. When running as root (process.getuid() === 0), fchownSync failures propagate instead of being swallowed
+      const unsearchableDir = join(dir, "no-exec-parent");
+      mkdirSync(unsearchableDir);
+      chmodSync(unsearchableDir, 0o600);
+      try {
+        let searchErr: any;
+        try {
+          openRegularFileWriteNoFollow(dir, join(unsearchableDir, "blocked.log"), {
+            truncate: true,
+            mode: 0o600,
+          });
+        } catch (e) {
+          searchErr = e;
+        }
+        expect(searchErr).toBeInstanceOf(Error);
+        expect(searchErr.message).toContain("Cannot open or create");
+        expect(searchErr.message).toContain(unsearchableDir);
+        expect(searchErr.message).toContain("blocked.log");
+        expect(searchErr.code).toBe("EACCES");
+        expect(searchErr.cause).toBeDefined();
+      } finally {
+        chmodSync(unsearchableDir, 0o700);
+      }
+
+      // 6. When running as root (process.getuid() === 0), fchownSync EPERM failures
+      // propagate in BOTH openRegularFileWriteNoFollow and atomicWriteFileExclusive.
       const origGetuid = process.getuid;
       process.getuid = () => 0;
       try {
-        expect(() =>
-          atomicWriteFileExclusive(join(dir, "root-chown-test.txt"), "hello", {
+        let openChownErr: any;
+        try {
+          const leakedFd = openRegularFileWriteNoFollow(dir, join(dir, "root-open-chown.log"), {
+            truncate: true,
+            mode: 0o600,
+            uid: 1,
+            gid: 1,
+          });
+          closeSync(leakedFd);
+        } catch (e) {
+          openChownErr = e;
+        }
+        expect(openChownErr).toBeInstanceOf(Error);
+        expect(openChownErr.code).toBe("EPERM");
+
+        let atomicChownErr: any;
+        try {
+          atomicWriteFileExclusive(join(dir, "root-atomic-chown.txt"), "hello", {
             mode: 0o600,
             uid: 1,
             gid: 1,
             rootDir: dir,
-          }),
-        ).toThrow();
+          });
+        } catch (e) {
+          atomicChownErr = e;
+        }
+        expect(atomicChownErr).toBeInstanceOf(Error);
+        expect(atomicChownErr.code).toBe("EPERM");
       } finally {
         process.getuid = origGetuid;
       }

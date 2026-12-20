@@ -1361,7 +1361,7 @@ test("runUpdate persists caddy_recreate_pending before replacing Caddyfile and p
   expect(afterThrow?.bazarr_legacy_translator_confirm_pending).toBe(true);
   expect(afterThrow?.caddy_recreate_pending).toBe(true);
 
-  // Case E: Missing Caddyfile on disk with Caddy enabled still persists
+  // Case E1: Missing Caddyfile on disk with an existing Caddy container persists
   // caddy_recreate_pending before build and force-recreates caddy so any
   // running container bound to a deleted inode mounts the recreated file.
   const missingCaddyDir = makeInstallDir(true, false);
@@ -1384,6 +1384,9 @@ test("runUpdate persists caddy_recreate_pending before replacing Caddyfile and p
       if (argv.includes("config") && argv.includes("--format")) {
         return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
       }
+      if (argv.includes("ps") && argv.includes("-aq") && argv.includes("caddy")) {
+        return { ok: true, code: 0, stdout: "caddy-container-123\n", stderr: "" };
+      }
       if (argv.includes("--force-recreate") && argv.includes("caddy")) {
         missingRecreates += 1;
       }
@@ -1394,6 +1397,34 @@ test("runUpdate persists caddy_recreate_pending before replacing Caddyfile and p
   expect(missingPendingBeforeBuild).toBe(true);
   expect(missingRecreates).toBe(1);
   expect(readState(missingCaddyDir)?.caddy_recreate_pending).toBeUndefined();
+
+  // Case E2: Missing Caddyfile on disk when NO Caddy container exists skips
+  // redundant force-recreate after `up -d` creates Caddy with the new file.
+  const noCaddyContainerDir = makeInstallDir(true, false);
+  writeState(noCaddyContainerDir, {
+    ...VALID_STATE,
+    install_dir: noCaddyContainerDir,
+    services_enabled: ["caddy", "sonarr"],
+  });
+  let noContainerRecreates = 0;
+  const { deps: noContainerDeps } = makeDeps({
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      if (argv.includes("ps") && argv.includes("-aq") && argv.includes("caddy")) {
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      }
+      if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+        noContainerRecreates += 1;
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await silently(() => runUpdate(noCaddyContainerDir, noContainerDeps));
+  expect(noContainerRecreates).toBe(0);
+  expect(readState(noCaddyContainerDir)?.caddy_recreate_pending).toBeUndefined();
 
   // Case F: Stale caddy_recreate_pending is cleared without invoking
   // --force-recreate when caddy is disabled.

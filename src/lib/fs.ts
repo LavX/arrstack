@@ -552,16 +552,19 @@ export function openRegularFileWriteNoFollow(
         );
       }
       if (code === "EACCES" || code === "EPERM") {
-        let targetExists = true;
+        let targetState: "exists" | "missing" | "unknown" = "exists";
         try {
           lstatSync(targetOpPath);
         } catch (statErr: any) {
-          if (statErr?.code === "ENOENT") targetExists = false;
+          targetState = statErr?.code === "ENOENT" ? "missing" : "unknown";
         }
         const parentPath = dirname(fullPath);
-        const msg = targetExists
-          ? `Cannot open ${fullPath} for writing (${code}). Check file permissions or immutability; if a previous run used sudo, fix ownership with: sudo chown $(id -u):$(id -g) ${shellQuote(fullPath)}`
-          : `Cannot create ${fullPath} (${code}). Check write permissions on ${parentPath}; if a previous run used sudo, fix directory ownership with: sudo chown $(id -u):$(id -g) ${shellQuote(parentPath)}`;
+        const msg =
+          targetState === "exists"
+            ? `Cannot open ${fullPath} for writing (${code}). Check file permissions or immutability; if a previous run used sudo, fix ownership with: sudo chown $(id -u):$(id -g) ${shellQuote(fullPath)}`
+            : targetState === "missing"
+              ? `Cannot create ${fullPath} (${code}). Check write permissions on ${parentPath}; if a previous run used sudo, fix directory ownership with: sudo chown $(id -u):$(id -g) ${shellQuote(parentPath)}`
+              : `Cannot open or create ${fullPath} (${code}). Check permissions on ${parentPath} and ${fullPath}; if a previous run used sudo, fix ownership with: sudo chown $(id -u):$(id -g) ${shellQuote(parentPath)} ${shellQuote(fullPath)}`;
         const wrapped = new Error(msg, { cause: err }) as NodeJS.ErrnoException;
         wrapped.code = code;
         throw wrapped;

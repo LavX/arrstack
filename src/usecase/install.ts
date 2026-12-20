@@ -653,25 +653,41 @@ export async function runInstall(
     });
     if (prevCaddyfile !== content) {
       if (state.services_enabled.includes("caddy")) {
-        caddyRecreatePending = true;
-        const freshBazarrHistory =
-          diskState === null &&
-          state.services_enabled.includes("bazarr") &&
-          !hadExplicitProviderHistory &&
-          !hadExistingBazarrDb &&
-          !effectiveState.install_completed_at;
-        const baseForPending = diskState ?? {
-          ...effectiveState,
-          ...(freshBazarrHistory ? { bazarr_providers_provisioned: [] } : {}),
-          api_keys: apiKeys,
-          secrets,
-        };
-        writeState(installDir, {
-          ...baseForPending,
-          install_started_at: installStartedAt,
-          install_in_progress: true,
-          caddy_recreate_pending: true,
-        });
+        // Only mark caddy_recreate_pending when replacing an existing Caddyfile
+        // or when a Caddy container already exists (e.g. host Caddyfile deleted
+        // while Caddy stayed running). A brand-new install with no existing
+        // Caddy container should not restart Caddy immediately after `up -d`
+        // (which can interrupt a first DNS-01 ACME certificate request).
+        let caddyContainerExists = false;
+        if (prevCaddyfile === null) {
+          const composeFileForCaddyCheck = join(installDir, "docker-compose.yml");
+          const psCaddy = await d.execFn(
+            ["docker", "compose", "-f", composeFileForCaddyCheck, "ps", "-aq", "caddy"],
+            { timeoutMs: 15_000 },
+          );
+          caddyContainerExists = psCaddy.ok && psCaddy.stdout.trim().length > 0;
+        }
+        if (prevCaddyfile !== null || caddyContainerExists) {
+          caddyRecreatePending = true;
+          const freshBazarrHistory =
+            diskState === null &&
+            state.services_enabled.includes("bazarr") &&
+            !hadExplicitProviderHistory &&
+            !hadExistingBazarrDb &&
+            !effectiveState.install_completed_at;
+          const baseForPending = diskState ?? {
+            ...effectiveState,
+            ...(freshBazarrHistory ? { bazarr_providers_provisioned: [] } : {}),
+            api_keys: apiKeys,
+            secrets,
+          };
+          writeState(installDir, {
+            ...baseForPending,
+            install_started_at: installStartedAt,
+            install_in_progress: true,
+            caddy_recreate_pending: true,
+          });
+        }
       }
       atomicWriteFileExclusive(caddyfilePath, content, {
         mode: 0o644,

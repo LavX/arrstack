@@ -2087,11 +2087,51 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       expect(disabledRecreateCalls).toBe(0);
       expect(readState(dir)?.caddy_recreate_pending).toBeUndefined();
 
-      // Fresh install with missing state.json and bazarr + caddy initializes
-      // bazarr_providers_provisioned: [] already in Step 6's pending-recreate write.
+      // Brand-new install with no prior Caddyfile and no existing Caddy container
+      // must NOT needlessly force-recreate caddy right after `up -d`.
+      const brandNewDir = mkdtempSync(join(tmpdir(), "arrstack-brandnew-caddy-"));
+      const brandNewStorage = mkdtempSync(join(tmpdir(), "arrstack-brandnew-data-"));
+      dirsToClean.push(brandNewDir, brandNewStorage);
+      let brandNewRecreateCalls = 0;
+      await runInstall(
+        {
+          ...baseState,
+          install_dir: brandNewDir,
+          storage_root: brandNewStorage,
+          services_enabled: ["caddy"],
+        },
+        "AdminPass123!",
+        () => {},
+        {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            if (argv.includes("ps") && argv.includes("-aq") && argv.includes("caddy")) {
+              return { ok: true, code: 0, stdout: "", stderr: "" };
+            }
+            if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+              brandNewRecreateCalls += 1;
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        },
+      );
+      expect(brandNewRecreateCalls).toBe(0);
+      expect(readState(brandNewDir)?.caddy_recreate_pending).toBeUndefined();
+
+      // Fresh install with missing state.json and an existing Caddyfile (or running
+      // Caddy container) initializes bazarr_providers_provisioned: [] in Step 6.
+      // If interrupted right after Step 6b (before Step 7 writes Bazarr auth config
+      // and before Step 8b writes admin.txt), `runUpdate` MUST refuse to deploy
+      // with ZERO Docker calls so Bazarr+ is never started unauthenticated.
       const freshBazarrDir = mkdtempSync(join(tmpdir(), "arrstack-fresh-bazarr-step6-"));
       const freshBazarrStorage = mkdtempSync(join(tmpdir(), "arrstack-fresh-bazarr-data-"));
       dirsToClean.push(freshBazarrDir, freshBazarrStorage);
+      writeFileSync(join(freshBazarrDir, "Caddyfile"), "# pre-existing caddyfile\n");
       let step6Provisioned: string[] | undefined;
       let step6CaddyPending: boolean | undefined;
       await expect(
@@ -2109,16 +2149,44 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
               step6Provisioned = s?.bazarr_providers_provisioned;
               step6CaddyPending = s?.caddy_recreate_pending;
             }
+            if (update.step === "Render Caddy Dockerfile" && update.status === "done") {
+              throw new Error("simulated crash immediately after Step 6b");
+            }
           },
           {
             getHostIpFn: async () => "127.0.0.1",
             waitForHealthFn: async () => {},
-            execFn: async () => ({ ok: false, code: 1, stdout: "", stderr: "stop before up" }),
+            execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
           },
         ),
-      ).rejects.toThrow();
+      ).rejects.toThrow(/simulated crash immediately after Step 6b/);
       expect(step6CaddyPending).toBe(true);
       expect(step6Provisioned).toEqual([]);
+      expect(existsSync(join(freshBazarrDir, "config", "bazarr", "config", "config.yaml"))).toBe(false);
+      expect(existsSync(join(freshBazarrDir, "admin.txt"))).toBe(false);
+
+      let updateDockerCalls = 0;
+      let updateCaptureCalls = 0;
+      let updateStreamCalls = 0;
+      await expect(
+        runUpdate(freshBazarrDir, {
+          captureImages: async () => {
+            updateCaptureCalls += 1;
+            return new Map();
+          },
+          runStreaming: async () => {
+            updateStreamCalls += 1;
+            return { ok: true, code: 0 };
+          },
+          execFn: async () => {
+            updateDockerCalls += 1;
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        }),
+      ).rejects.toThrow(/did not complete.*arrstack install/i);
+      expect(updateCaptureCalls).toBe(0);
+      expect(updateStreamCalls).toBe(0);
+      expect(updateDockerCalls).toBe(0);
     } finally {
       for (const d of dirsToClean) {
         rmSync(d, { recursive: true, force: true });

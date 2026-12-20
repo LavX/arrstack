@@ -19,7 +19,7 @@ When something is wrong enough that re-running the wizard is the fastest fix. Th
 Media under `storage_root` (default `~/arrstack/data/`) and `extra_paths` is preserved; the installer refuses to install or purge if any configured media path falls inside a purge target such as `<install-dir>/config/` or `<install-dir>/caddy/`. You delete media yourself, deliberately, with `rm`.
 
 **Partial purge and bind-mount notes:**
-- If Bazarr+ managed OCI cleanup was incomplete (for example, Docker was unreachable), `config/bazarr/provider_hub/oci_owner_id` is preserved in place so orphan cleanup can still be run later, and any root-owned unreadable entries (such as Caddy config files) are reported as partial-purge leftovers (`arrstack install --fresh` aborts on partial purges rather than launching the wizard over leftover files).
+- If Bazarr+ managed OCI cleanup was incomplete (for example, Docker was unreachable), `config/bazarr/provider_hub/oci_owner_id` is preserved in place so orphan cleanup can still be run later, and `arrstack install --fresh` aborts on partial purges (except benign root-owned Caddy `config/caddy/caddy/autosave.json` leftovers, which emit a warning and continue because Caddy rewrites `autosave.json` on startup).
 - Recursive purge checks `/proc/self/mountinfo` and Linux per-FD mount IDs and refuses to run or traverse across mount boundaries (including same-filesystem bind mounts) at or beneath `<install-dir>/config/` or `<install-dir>/caddy/`. Unmount any external bind-mounted config directories before running `--fresh` or `uninstall --purge`.
 
 ---

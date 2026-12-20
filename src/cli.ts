@@ -13,6 +13,7 @@ import { showPassword } from "./usecase/show-password.js";
 import { runUninstall } from "./usecase/uninstall.js";
 import { tailLogs } from "./usecase/logs.js";
 import {
+  classifyFreshPartialPurge,
   findMediaPurgeConflict,
   resetInstallDirForFresh,
   validateAbsoluteMediaPaths,
@@ -55,14 +56,15 @@ function resolveValidatedInstallDir(rawArg: string | undefined): string {
   // Validate the RAW CLI value BEFORE path.resolve() so empty strings (""),
   // leading/trailing spaces (" stack"), or forbidden path segments that
   // normalization would collapse ("bad:dir/../stack") never silently target CWD
-  // or bypass installDir validation.
-  const rawErr = validateInstallDirPath(raw);
+  // or bypass installDir validation. Explicit relative CLI args like "../stack"
+  // are allowed prior to path.resolve() and then checked as canonical absolute paths.
+  const rawErr = validateInstallDirPath(raw, { allowDotDot: true });
   if (rawErr) {
     console.error(`\nError: ${rawErr}\n`);
     process.exit(1);
   }
   const resolved = resolve(raw);
-  const resolvedErr = validateInstallDirPath(resolved);
+  const resolvedErr = validateInstallDirPath(resolved, { requireAbsolute: true });
   if (resolvedErr) {
     console.error(`\nError: ${resolvedErr}\n`);
     process.exit(1);
@@ -87,9 +89,22 @@ program
   .option("--yes", "skip the wizard and finish an existing install non-interactively (requires --resume)")
   .option("--install-dir <path>", "installation directory (default: ~/arrstack)")
   .action(async (opts) => {
+    const nonInteractive = Boolean(program.opts().nonInteractive);
     const flagError = validateInstallFlags(opts);
     if (flagError) {
       console.error(`\n${flagError}\n`);
+      process.exit(1);
+    }
+    if (nonInteractive && opts.fresh) {
+      console.error(
+        "\nError: --fresh requires the interactive wizard and cannot be combined with --non-interactive.\n",
+      );
+      process.exit(1);
+    }
+    if (nonInteractive && !opts.resume) {
+      console.error(
+        "\nError: --non-interactive install requires --resume (use 'arrstack install --resume --yes' or 'arrstack --non-interactive install --resume').\n",
+      );
       process.exit(1);
     }
 
@@ -97,15 +112,14 @@ program
     if (opts.fresh) {
       try {
         const purgeResult = await resetInstallDirForFresh(installDir);
-        if (purgeResult.partial) {
-          const details =
-            purgeResult.preserved.length > 0
-              ? purgeResult.preserved.join(", ")
-              : "one or more previous install files";
-          const hint = purgeResult.ownerIdPreserved
-            ? "Bazarr+ OCI cleanup was incomplete (oci_owner_id preserved) and/or leftover files could not be removed. Resolve them before re-running 'arrstack install --fresh'."
-            : "Leftover unreadable files or mount boundaries prevented a clean purge. Remove or unmount them before re-running 'arrstack install --fresh'.";
-          console.error(`\nError: Fresh install aborted after partial purge (${details}). ${hint}\n`);
+        const disposition = classifyFreshPartialPurge(purgeResult, installDir);
+        if (disposition.action === "warn_caddy_only") {
+          console.warn(
+            `\nWarning: Root-owned Caddy autosave files remained under ${disposition.caddyDir} (Caddy rewrites autosave.json on startup). ` +
+              `To remove them manually first: sudo rm -rf --one-file-system -- ${shellQuote(disposition.caddyDir)}\n`,
+          );
+        } else if (disposition.action === "abort") {
+          console.error(`\nError: ${disposition.message}\n`);
           process.exit(1);
         }
       } catch (err: any) {
@@ -117,7 +131,7 @@ program
     // resume/reconfigure over an existing install.
     if (!opts.fresh) guardAdminTxtReadable(installDir);
 
-    if (opts.yes) {
+    if (opts.yes || (nonInteractive && opts.resume)) {
       try {
         const result = await runResume(installDir);
         console.log("\nInstall complete.");
@@ -266,7 +280,9 @@ program
         console.error(`Invalid state.json: ${issues}`);
         process.exit(1);
       }
-      const installDirErr = validateInstallDirPath(result.data.install_dir);
+      const installDirErr = validateInstallDirPath(result.data.install_dir, {
+        requireAbsolute: true,
+      });
       if (installDirErr) {
         console.error(`Invalid state.json: ${installDirErr}`);
         process.exit(1);
@@ -291,6 +307,12 @@ program
 
 // If no subcommand provided (just `arrstack`), launch the TUI
 program.action(async () => {
+  if (program.opts().nonInteractive) {
+    console.error(
+      "\nError: Default 'arrstack' command launches the interactive wizard; pass 'arrstack install --resume --yes' or omit --non-interactive.\n",
+    );
+    process.exit(1);
+  }
   const installDir = resolveValidatedInstallDir(undefined);
   guardAdminTxtReadable(installDir);
   let existing: ReturnType<typeof readStateOrExplain> = null;

@@ -31,6 +31,7 @@ Your media library is irreplaceable to you. Your configs took an hour of tuning 
   [[ -n "$SRC_FILE" ]] || { echo "Refusing rsync --delete: no files found under $SRC" >&2; exit 1; }
   for sub in tv movies music; do
     if [[ -d "$DST/$sub" ]] && [[ -n "$(find "$DST/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)" ]]; then
+      [[ -d "$SRC/$sub" ]] || { echo "Refusing rsync --delete: $SRC/$sub is missing (unmounted?)" >&2; exit 1; }
       SUB_FILE=$(find "$SRC/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)
       [[ -n "$SUB_FILE" ]] || { echo "Refusing rsync --delete: $SRC/$sub has no files (unmounted?)" >&2; exit 1; }
     fi
@@ -135,6 +136,7 @@ DEST=/mnt/backup/arrstack-configs
 ARCHIVE="$DEST/arrstack-configs-$(date +%F).tar.gz"
 
 test -f "$SRC_HOME/arrstack/state.json"
+mountpoint -q /mnt/backup
 mkdir -p "$DEST"
 chmod 700 "$DEST"
 
@@ -190,6 +192,10 @@ Always verify the backup mount, every separate source mount, and per-library fil
   # Verify every backed-up library subdir still has files in SRC before allowing deletions
   for sub in tv movies music; do
     if [[ -d "$DST/$sub" ]] && [[ -n "$(find "$DST/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)" ]]; then
+      [[ -d "$SRC/$sub" ]] || {
+        echo "Refusing rsync --delete: $SRC/$sub is missing (unmounted library mount?)" >&2
+        exit 1
+      }
       SUB_FILE=$(find "$SRC/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)
       [[ -n "$SUB_FILE" ]] || {
         echo "Refusing rsync --delete: $SRC/$sub has no files (unmounted library mount?)" >&2
@@ -204,7 +210,7 @@ Always verify the backup mount, every separate source mount, and per-library fil
 )
 ```
 
-`-H` preserves hardlinks. Drop it if your backup target is a different filesystem type that does not support them (for example, SMB).
+`-H` preserves hardlinks. Drop it if your backup target is a different filesystem type that does not support them (for example, SMB). If `rsync` exits `25` after an intentional large cleanup or season upgrade (>50 deletions), preview the pending deletions with `rsync -aAXHn --delete "$SRC/" "$DST/"` and then run once with a higher `--max-delete` cap.
 
 ### Off-site: rclone to an S3-compatible bucket
 
@@ -372,12 +378,23 @@ Prereqs on the new host: Docker, Compose v2, `jq`, `rsync`, and your config + me
   mkdir -p "$HOME/arrstack"
   sudo tar -xzf "$ARCHIVE" -C "$HOME"
 
-  # 5. Align ownership and atomically update puid/pgid/install_dir (and default ~/arrstack/data
-  #    storage_root if the username changed on the new host) BEFORE reading state.json as your user
+  # 5. Align ownership ONLY on the restored installer files and config/ (leaving any pre-existing
+  #    ~/arrstack/data media untouched), verify no nested mounts sit under config/, and atomically
+  #    update puid/pgid/install_dir (and default ~/arrstack/data storage_root if the username changed)
   NEW_UID=$(id -u)
   NEW_GID=$(id -g)
   NEW_DIR="$HOME/arrstack"
-  sudo chown -R "${NEW_UID}:${NEW_GID}" "$NEW_DIR"
+  REAL_CONFIG=$(realpath "$NEW_DIR/config")
+  CONFIG_MOUNTS=$(findmnt -J -l -o TARGET | jq -r --arg p "$REAL_CONFIG/" '.. | objects | .target? // empty | select(startswith($p) or . == ($p | rtrimstr("/")))')
+  if [[ -n "$CONFIG_MOUNTS" ]]; then
+    echo "Refusing recursive chown: mount(s) found under $REAL_CONFIG" >&2
+    exit 1
+  fi
+  sudo chown "${NEW_UID}:${NEW_GID}" "$NEW_DIR" "$NEW_DIR/state.json" "$NEW_DIR/admin.txt"
+  if [[ -f "$NEW_DIR/FIRST-RUN.md" ]]; then
+    sudo chown "${NEW_UID}:${NEW_GID}" "$NEW_DIR/FIRST-RUN.md"
+  fi
+  sudo chown -R --no-dereference "${NEW_UID}:${NEW_GID}" "$NEW_DIR/config"
   EXPECTED_STORAGE=$(jq -er --arg dir "$NEW_DIR" '
     if .storage_root == (.install_dir + "/data") then ($dir + "/data") else .storage_root end
   ' "$NEW_DIR/state.json")
@@ -462,7 +479,7 @@ Once Sonarr is healthy, you can remove the old `sonarr.broken.*` directory (or m
 | `uninstall`         | Preserves                            | Preserves                                                     | Preserves                  | Stop running, remove Compose and Bazarr+ OCI containers/networks, keep everything on disk |
 | `uninstall --purge` | **Deletes** `state.json` & `admin.txt` | **Deletes** `~/arrstack/config/` (plus Compose/Caddy/env files and Bazarr+ OCI cache volumes) | Preserves                  | Wipe stack configs and service databases while keeping media |
 
-Both `--fresh` and `uninstall --purge` stop containers first, clean up Bazarr+ managed OCI resources, and recursively purge installer-owned files in `~/arrstack` (including `state.json`, `admin.txt`, and all service databases under `~/arrstack/config/`). If OCI cleanup was incomplete, `config/bazarr/provider_hub/oci_owner_id` is preserved in place as a partial purge so remaining OCI resources can still be removed, and `--fresh` aborts rather than launching the wizard over a partial purge. Recursive purge checks `/proc/self/mountinfo` and Linux per-FD mount IDs and refuses to traverse mount boundaries (including same-filesystem bind mounts) at or beneath `~/arrstack/config/` or `~/arrstack/caddy/`; unmount any external mounts before purging. Your media under `storage_root` (default `~/arrstack/data/`) and `extra_paths` is preserved, and the installer refuses to install or purge if any configured media path falls inside a purge target such as `~/arrstack/config/` or `~/arrstack/caddy/`.
+Both `--fresh` and `uninstall --purge` stop containers first, clean up Bazarr+ managed OCI resources, and recursively purge installer-owned files in `~/arrstack` (including `state.json`, `admin.txt`, and all service databases under `~/arrstack/config/`). If OCI cleanup was incomplete, `config/bazarr/provider_hub/oci_owner_id` is preserved in place as a partial purge so remaining OCI resources can still be removed, and `--fresh` aborts on partial purges (except benign root-owned Caddy `config/caddy/caddy/autosave.json` leftovers, which emit a warning because Caddy rewrites `autosave.json` on startup). Recursive purge checks `/proc/self/mountinfo` and Linux per-FD mount IDs and refuses to traverse mount boundaries (including same-filesystem bind mounts) at or beneath `~/arrstack/config/` or `~/arrstack/caddy/`; unmount any external mounts before purging. Your media under `storage_root` (default `~/arrstack/data/`) and `extra_paths` is preserved, and the installer refuses to install or purge if any configured media path falls inside a purge target such as `~/arrstack/config/` or `~/arrstack/caddy/`.
 
 ## Testing your backup
 

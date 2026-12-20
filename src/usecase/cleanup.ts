@@ -89,12 +89,24 @@ function expandTildePath(p: string): string {
   return p;
 }
 
+const PARENT_TRAVERSAL_RE = /(?:^|[\\/])\.\.(?:[\\/]|$)/;
+
+export function hasParentTraversalSegment(p: string): boolean {
+  return PARENT_TRAVERSAL_RE.test(p);
+}
+
 /**
  * Validate `installDir` against characters that break Docker Compose volume
  * specs or trigger unintended Compose variable interpolation (`$`, `:`,
- * Unicode control characters, or blank/whitespace-padded strings).
+ * Unicode control characters, blank/whitespace-padded strings, and explicit
+ * `..` traversal segments). Pass `{ requireAbsolute: true }` for persisted
+ * `state.json` values; pass `{ allowDotDot: true }` only for raw CLI inputs
+ * immediately prior to `path.resolve()`.
  */
-export function validateInstallDirPath(installDir: unknown): string | null {
+export function validateInstallDirPath(
+  installDir: unknown,
+  opts: { requireAbsolute?: boolean; allowDotDot?: boolean } = {},
+): string | null {
   if (typeof installDir !== "string" || installDir.length === 0 || !installDir.trim()) {
     return `Install directory path cannot be empty or whitespace-only.`;
   }
@@ -110,13 +122,20 @@ export function validateInstallDirPath(installDir: unknown): string | null {
   if (installDir.includes(":")) {
     return `Install directory path '${installDir}' must not contain ':' (Docker cannot bind-mount host paths containing colons).`;
   }
+  if (!opts.allowDotDot && hasParentTraversalSegment(installDir)) {
+    return `Install directory path '${installDir}' must not contain '..' path segments.`;
+  }
+  if (opts.requireAbsolute && !isAbsolute(installDir)) {
+    return `Install directory path '${installDir}' must be an absolute path.`;
+  }
   return null;
 }
 
 /**
  * Validate that all configured media paths (`storage_root` and `extra_paths`)
  * are nonblank, untrimmed-clean, control-char-free, colon-free, non-interpolated
- * (no `$`), explicit absolute paths (not relative `./...` and not unexpanded `~`).
+ * (no `$`), free of `..` traversal segments, and explicit absolute paths (not
+ * relative `./...` and not unexpanded `~`).
  */
 export function validateAbsoluteMediaPaths(
   mediaPaths: ReadonlyArray<string | undefined | null>,
@@ -144,6 +163,11 @@ export function validateAbsoluteMediaPaths(
       return (
         `Configured media path '${rawPath}' must not contain ':' (Docker cannot bind-mount host paths containing colons). ` +
         `Run 'arrstack install' and pick a path without ':', or edit state.json.`
+      );
+    }
+    if (hasParentTraversalSegment(rawPath)) {
+      return (
+        `Configured media path '${rawPath}' must not contain '..' traversal segments (use the canonical absolute path without '..').`
       );
     }
     if (!isAbsolute(rawPath)) {
@@ -176,6 +200,9 @@ export function findMediaPurgeConflict(
   installDir: string,
   mediaPaths: ReadonlyArray<string | undefined | null>,
 ): string | null {
+  if (hasParentTraversalSegment(installDir)) {
+    return `Install directory path '${installDir}' contains '..' traversal segments and cannot be verified safe for purge.`;
+  }
   const absInstallDir = resolve(installDir);
   const purgeTargets: Array<{ entry: string; lexical: string; canonical: string }> = [];
   for (const entry of PURGE_ENTRIES) {
@@ -245,6 +272,13 @@ export function findMediaPurgeConflict(
       return (
         `Configured media path '${rawPath}' contains ':' (Docker cannot bind-mount host paths containing colons). ` +
         `Run 'arrstack install' and pick a path without ':', or edit state.json.`
+      );
+    }
+    if (hasParentTraversalSegment(rawPath)) {
+      return (
+        `Configured media path '${rawPath}' contains '..' traversal segments; ` +
+        `media paths cannot be verified safe from purge before symlink resolution. ` +
+        `Set storage_root/extra_paths to the canonical absolute path without '..' in state.json.`
       );
     }
     const expanded = expandTildePath(rawPath);
@@ -389,9 +423,17 @@ export interface PurgeOptions {
   getFdMountId?: (fd: number, logicalPath: string) => number | null;
 }
 
+export type PreservedReason = "oci_owner" | "mount_boundary" | "permission" | "other";
+
+export interface PreservedEntry {
+  path: string;
+  reason: PreservedReason;
+}
+
 export interface PurgeDetailedResult {
   removed: string[];
   preserved: string[];
+  preservedReasons: PreservedEntry[];
   partial: boolean;
 }
 
@@ -424,17 +466,6 @@ function pathExistsNoFollow(p: string): boolean {
   }
 }
 
-/**
- * Recursively remove contents of an already-opened directory descriptor `dirFd`,
- * keeping ancestor descriptors open throughout traversal and executing every
- * child `lstat`, `open(O_DIRECTORY | O_NOFOLLOW)`, `readdir`, `unlink`, and
- * `rmdir` via `/proc/self/fd/<dirFd>/<child>`.
- *
- * When `keepSegments` is non-null, preserves the entry matching `keepSegments`
- * and its ancestor directories in place (works even if the preserved file is
- * mode 000 or owned by root) and never follows a symlink along the preserved
- * chain. Returns `true` if any descendant was preserved (kept or unremovable).
- */
 function decodeMountinfoPath(raw: string): string {
   return raw.replace(/\\([0-7]{3})/g, (_, oct: string) =>
     String.fromCharCode(parseInt(oct, 8)),
@@ -443,7 +474,8 @@ function decodeMountinfoPath(raw: string): string {
 
 /**
  * Inspect Linux `/proc/self/mountinfo` to detect any mounted filesystem or
- * same-filesystem bind mount at or beneath any purge target in `installDir`.
+ * same-filesystem bind mount at or beneath any purge target in `installDir`
+ * (including randomized `STATE_TMP_FILE_RE` immediate children).
  * Returns a human-readable refusal message when a mount intersects a purge
  * target (or when mount info cannot be verified on Linux), or `null` if safe.
  */
@@ -490,6 +522,17 @@ export function findMountedPurgeConflict(
         );
       }
     }
+    for (const root of rootVariants) {
+      if (mountPoint.startsWith(`${root}/`)) {
+        const rel = mountPoint.slice(root.length + 1);
+        if (!rel.includes("/") && STATE_TMP_FILE_RE.test(rel)) {
+          return (
+            `mounted path '${mountPoint}' matches a purgeable state temporary file. ` +
+            `Unmount external mounts before running '--fresh' or 'uninstall --purge'.`
+          );
+        }
+      }
+    }
   }
   return null;
 }
@@ -510,19 +553,47 @@ interface MountGuardContext {
   getFdMountId: (fd: number, logicalPath: string) => number | null;
 }
 
+function classifyFsErrorReason(err: any): PreservedReason {
+  const code = err?.code;
+  return code === "EACCES" || code === "EPERM" ? "permission" : "other";
+}
+
+function recordPreserved(
+  preserved: string[],
+  preservedReasons: PreservedEntry[],
+  logicalPath: string,
+  reason: PreservedReason,
+): void {
+  preserved.push(logicalPath);
+  preservedReasons.push({ path: logicalPath, reason });
+}
+
+/**
+ * Recursively remove contents of an already-opened directory descriptor `dirFd`,
+ * keeping ancestor descriptors open throughout traversal and executing every
+ * child `lstat`, `open(O_DIRECTORY | O_NOFOLLOW)`, `readdir`, `unlink`, and
+ * `rmdir` via `/proc/self/fd/<dirFd>/<child>`.
+ *
+ * When `keepSegments` is non-null, preserves the entry matching `keepSegments`
+ * and its ancestor directories in place (works even if the preserved file is
+ * mode 000 or owned by root) and never follows a symlink along the preserved
+ * chain. Returns `true` if any descendant was preserved (kept, crossed a mount
+ * boundary, or unremovable).
+ */
 function removeDirContentsPinned(
   dirFd: number,
   logicalDirPath: string,
   keepSegments: readonly string[] | null,
   preserved: string[],
+  preservedReasons: PreservedEntry[],
   mountGuard: MountGuardContext,
   onBeforeRemoveChild?: (logicalPath: string) => void,
 ): boolean {
   let entries: string[];
   try {
     entries = readdirSync(`/proc/self/fd/${dirFd}`);
-  } catch {
-    preserved.push(logicalDirPath);
+  } catch (err: any) {
+    recordPreserved(preserved, preservedReasons, logicalDirPath, classifyFsErrorReason(err));
     return true;
   }
 
@@ -539,6 +610,7 @@ function removeDirContentsPinned(
         join(logicalDirPath, child),
         childKeep,
         preserved,
+        preservedReasons,
         mountGuard,
         onBeforeRemoveChild,
       )
@@ -564,6 +636,7 @@ function removeEntryPinned(
   logicalPath: string,
   keepSegments: readonly string[] | null,
   preserved: string[],
+  preservedReasons: PreservedEntry[],
   mountGuard: MountGuardContext,
   onBeforeRemoveChild?: (logicalPath: string) => void,
 ): boolean {
@@ -571,7 +644,7 @@ function removeEntryPinned(
   const childOpPath = `/proc/self/fd/${parentFd}/${name}`;
 
   if (keepSegments !== null && keepSegments.length === 0) {
-    preserved.push(logicalPath);
+    recordPreserved(preserved, preservedReasons, logicalPath, "oci_owner");
     return true;
   }
 
@@ -580,7 +653,7 @@ function removeEntryPinned(
     st = lstatSync(childOpPath);
   } catch (err: any) {
     if (err && err.code === "ENOENT") return false;
-    preserved.push(logicalPath);
+    recordPreserved(preserved, preservedReasons, logicalPath, classifyFsErrorReason(err));
     return true;
   }
 
@@ -588,7 +661,7 @@ function removeEntryPinned(
   if (st.isSymbolicLink() || !st.isDirectory()) {
     if (keepSegments !== null) {
       // Never traverse or remove a symlink/non-directory on the preserved chain.
-      preserved.push(logicalPath);
+      recordPreserved(preserved, preservedReasons, logicalPath, "oci_owner");
       return true;
     }
     try {
@@ -596,7 +669,7 @@ function removeEntryPinned(
       return false;
     } catch (err: any) {
       if (err && err.code === "ENOENT") return false;
-      preserved.push(logicalPath);
+      recordPreserved(preserved, preservedReasons, logicalPath, classifyFsErrorReason(err));
       return true;
     }
   }
@@ -617,9 +690,11 @@ function removeEntryPinned(
         return false;
       } catch (uErr: any) {
         if (uErr && uErr.code === "ENOENT") return false;
+        recordPreserved(preserved, preservedReasons, logicalPath, classifyFsErrorReason(uErr));
+        return true;
       }
     }
-    preserved.push(logicalPath);
+    recordPreserved(preserved, preservedReasons, logicalPath, classifyFsErrorReason(err));
     return true;
   }
 
@@ -630,8 +705,8 @@ function removeEntryPinned(
     let childDev: number;
     try {
       childDev = fstatSync(dirFd).dev;
-    } catch {
-      preserved.push(logicalPath);
+    } catch (err: any) {
+      recordPreserved(preserved, preservedReasons, logicalPath, classifyFsErrorReason(err));
       return true;
     }
     const childMountId = mountGuard.getFdMountId(dirFd, logicalPath);
@@ -640,7 +715,7 @@ function removeEntryPinned(
       (mountGuard.rootMountId !== null &&
         (childMountId === null || childMountId !== mountGuard.rootMountId))
     ) {
-      preserved.push(logicalPath);
+      recordPreserved(preserved, preservedReasons, logicalPath, "mount_boundary");
       return true;
     }
 
@@ -649,6 +724,7 @@ function removeEntryPinned(
       logicalPath,
       keepSegments,
       preserved,
+      preservedReasons,
       mountGuard,
       onBeforeRemoveChild,
     );
@@ -665,7 +741,7 @@ function removeEntryPinned(
     return false;
   } catch (err: any) {
     if (err && err.code === "ENOENT") return false;
-    preserved.push(logicalPath);
+    recordPreserved(preserved, preservedReasons, logicalPath, classifyFsErrorReason(err));
     return true;
   }
 }
@@ -778,6 +854,7 @@ export async function purgeInstallDirDetailed(
 
   const removed: string[] = [];
   const preserved: string[] = [];
+  const preservedReasons: PreservedEntry[] = [];
   let partial = false;
 
   let ownedRootFd: number | null = null;
@@ -790,12 +867,17 @@ export async function purgeInstallDirDetailed(
   } else {
     const root = openRootDirPinned(absInstallDir);
     if (root.status === "missing") {
-      return { removed, preserved, partial };
+      return { removed, preserved, preservedReasons, partial };
     }
     if (root.status === "unpinnable") {
       // Refuse unpinned absolute-path deletions when the install root cannot be
       // pinned to a directory FD; report a partial purge instead.
-      return { removed, preserved: [installDir], partial: true };
+      return {
+        removed,
+        preserved: [installDir],
+        preservedReasons: [{ path: absInstallDir, reason: "other" }],
+        partial: true,
+      };
     }
     ownedRootFd = root.fd;
     rootFd = root.fd;
@@ -842,6 +924,7 @@ export async function purgeInstallDirDetailed(
         absTarget,
         keepSegs,
         preserved,
+        preservedReasons,
         mountGuard,
         opts.onBeforeRemoveChild,
       );
@@ -868,12 +951,12 @@ export async function purgeInstallDirDetailed(
           } catch (stErr: any) {
             if (stErr && stErr.code === "ENOENT") continue;
             partial = true;
-            preserved.push(absTarget);
+            recordPreserved(preserved, preservedReasons, absTarget, classifyFsErrorReason(stErr));
             continue;
           }
           if (st.isSymbolicLink() || !st.isFile()) {
             partial = true;
-            preserved.push(absTarget);
+            recordPreserved(preserved, preservedReasons, absTarget, "other");
             continue;
           }
           try {
@@ -882,13 +965,13 @@ export async function purgeInstallDirDetailed(
           } catch (uErr: any) {
             if (uErr && uErr.code === "ENOENT") continue;
             partial = true;
-            preserved.push(absTarget);
+            recordPreserved(preserved, preservedReasons, absTarget, classifyFsErrorReason(uErr));
           }
         }
       } catch (err: any) {
         if (!err || err.code !== "ENOENT") {
           partial = true;
-          preserved.push(installDir);
+          recordPreserved(preserved, preservedReasons, absInstallDir, classifyFsErrorReason(err));
         }
       }
     } else {
@@ -896,13 +979,13 @@ export async function purgeInstallDirDetailed(
       // were purged safely through the pinned FD, but randomized temp files could
       // not be enumerated, so report a partial purge with installDir preserved.
       partial = true;
-      preserved.push(installDir);
+      recordPreserved(preserved, preservedReasons, absInstallDir, "permission");
     }
   } finally {
     safeCloseFd(ownedRootFd);
   }
 
-  return { removed, preserved, partial };
+  return { removed, preserved, preservedReasons, partial };
 }
 
 export async function purgeInstallDir(
@@ -1180,8 +1263,62 @@ export interface FreshResetResult {
   ociCleanup: OciCleanupResult;
   removed: string[];
   preserved: string[];
+  preservedReasons: PreservedEntry[];
   partial: boolean;
   ownerIdPreserved: boolean;
+}
+
+export type FreshPartialPurgeDisposition =
+  | { action: "continue" }
+  | { action: "warn_caddy_only"; paths: string[]; caddyDir: string }
+  | { action: "abort"; message: string };
+
+/**
+ * Decide whether `arrstack install --fresh` should continue or abort after a
+ * partial purge. Root-owned Caddy autosave leftovers under `config/caddy/caddy/`
+ * are benign (Caddy rewrites `autosave.json` on startup) and emit a warning;
+ * mount boundaries, preserved `oci_owner_id`, or any leftover outside
+ * `config/caddy/caddy/` abort before launching the wizard.
+ */
+export function classifyFreshPartialPurge(
+  result: Pick<FreshResetResult, "partial" | "preserved" | "preservedReasons" | "ownerIdPreserved">,
+  installDir: string,
+): FreshPartialPurgeDisposition {
+  if (!result.partial) return { action: "continue" };
+
+  const absInstallDir = resolve(installDir);
+  const caddyAutosaveDir = join(absInstallDir, "config", "caddy", "caddy");
+
+  const isCaddyAutosavePermission = (entry: PreservedEntry): boolean =>
+    entry.reason === "permission" &&
+    (entry.path === caddyAutosaveDir || entry.path.startsWith(caddyAutosaveDir + sep));
+
+  if (
+    !result.ownerIdPreserved &&
+    result.preservedReasons.length > 0 &&
+    result.preservedReasons.every(isCaddyAutosavePermission)
+  ) {
+    return {
+      action: "warn_caddy_only",
+      paths: result.preservedReasons.map((e) => e.path),
+      caddyDir: caddyAutosaveDir,
+    };
+  }
+
+  const details =
+    result.preserved.length > 0
+      ? result.preserved.join(", ")
+      : "one or more previous install files";
+  const hasMount = result.preservedReasons.some((e) => e.reason === "mount_boundary");
+  const hint = result.ownerIdPreserved
+    ? `Bazarr+ OCI cleanup was incomplete (oci_owner_id preserved). Clean up remaining OCI resources, remove '${join(absInstallDir, "config")}', then run 'arrstack install'.`
+    : hasMount
+      ? `A mount boundary prevented a clean purge. Unmount external mounts under '${absInstallDir}', remove leftover config directories, then run 'arrstack install'.`
+      : `Leftover files prevented a clean purge. Remove them manually (for example: sudo rm -rf --one-file-system -- '${join(absInstallDir, "config")}') before running 'arrstack install'.`;
+  return {
+    action: "abort",
+    message: `Fresh install aborted after partial purge (${details}). ${hint}`,
+  };
 }
 
 /**
@@ -1231,6 +1368,7 @@ export async function resetInstallDirForFresh(
       },
       removed: [],
       preserved: [],
+      preservedReasons: [],
       partial: false,
       ownerIdPreserved: false,
     };
@@ -1339,6 +1477,7 @@ export async function resetInstallDirForFresh(
       ociCleanup,
       removed: purgeRes.removed,
       preserved: purgeRes.preserved,
+      preservedReasons: purgeRes.preservedReasons,
       partial: purgeRes.partial,
       ownerIdPreserved,
     };

@@ -243,9 +243,12 @@ test("validate-state rejects unsafe media paths, malformed JSON, symlinks, direc
     const validPath = join(dir, "state.json");
     writeFileSync(validPath, JSON.stringify(validState));
 
-    // Unsafe media paths (tilde, '$', ':', edge whitespace, nested inside config/) fail
+    // Unsafe install_dir / media paths (relative install_dir, '..', tilde, '$', ':', edge whitespace, nested inside config/) fail
     for (const badPatch of [
+      { install_dir: "relative/arrstack" },
+      { install_dir: "/home/user/../arrstack" },
       { storage_root: "~/arrstack/data" },
+      { storage_root: "/srv/link/../arrstack/config/media" },
       { storage_root: "/srv/$MEDIA/data" },
       { storage_root: "/srv/disk:1/data" },
       { storage_root: " /srv/media" },
@@ -295,19 +298,59 @@ test("validate-state rejects unsafe media paths, malformed JSON, symlinks, direc
   }
 });
 
-test("install --fresh aborts with exit 1 when purge is partial instead of launching the wizard", () => {
+test("install --fresh aborts on non-Caddy partial purge and --non-interactive rejects wizard invocations without deleting files", () => {
   const dir = mkdtempSync(join(tmpdir(), "arrstack-cli-partial-"));
-  const lockedSubdir = join(dir, "config", "locked");
+  const fakeBin = join(dir, "fake-bin");
+  const stackDir = join(dir, "stack");
+  const lockedSubdir = join(stackDir, "config", "locked");
   try {
+    mkdirSync(fakeBin, { recursive: true });
+    // Deterministic stub docker returning empty container inventory (exit 0), so
+    // the test never depends on host Docker daemon access.
+    const dockerStub = join(fakeBin, "docker");
+    writeFileSync(dockerStub, "#!/bin/sh\nexit 0\n");
+    chmodSync(dockerStub, 0o755);
+
     mkdirSync(lockedSubdir, { recursive: true });
     writeFileSync(join(lockedSubdir, "db.sqlite"), "keep");
-    chmodSync(lockedSubdir, 0o500);
 
-    // No docker-compose.yml and no state.json, so resetInstallDirForFresh skips Docker
-    // and attempts to purge config/ directly, hitting EACCES on locked/db.sqlite.
-    const res = runCli("install", "--fresh", "--install-dir", dir);
-    expect(res.exitCode).toBe(1);
-    expect(res.stderr).toContain("Fresh install aborted after partial purge");
+    const envWithStub = { ...process.env, PATH: `${fakeBin}:${process.env.PATH ?? ""}` };
+
+    // --non-interactive must fail closed on bare default command, install without --resume,
+    // and install --fresh BEFORE performing any destructive teardown.
+    const nonIntDefault = spawnSync(["bun", "run", cliPath, "--non-interactive"], {
+      cwd: repoRoot,
+      env: envWithStub,
+    });
+    expect(nonIntDefault.exitCode).toBe(1);
+    expect(nonIntDefault.stderr.toString()).toContain("--non-interactive");
+
+    const nonIntFresh = spawnSync(
+      ["bun", "run", cliPath, "--non-interactive", "install", "--fresh", "--install-dir", stackDir],
+      { cwd: repoRoot, env: envWithStub },
+    );
+    expect(nonIntFresh.exitCode).toBe(1);
+    expect(nonIntFresh.stderr.toString()).toContain("--fresh requires the interactive wizard");
+    expect(existsSync(join(lockedSubdir, "db.sqlite"))).toBe(true);
+
+    const nonIntInstall = spawnSync(
+      ["bun", "run", cliPath, "--non-interactive", "install", "--install-dir", stackDir],
+      { cwd: repoRoot, env: envWithStub },
+    );
+    expect(nonIntInstall.exitCode).toBe(1);
+    expect(nonIntInstall.stderr.toString()).toContain("--non-interactive install requires --resume");
+
+    // Permission-based partial purge check requires an unprivileged user (root bypasses chmod 0500).
+    if (typeof process.getuid === "function" && process.getuid() !== 0) {
+      chmodSync(lockedSubdir, 0o500);
+      const res = spawnSync(
+        ["bun", "run", cliPath, "install", "--fresh", "--install-dir", stackDir],
+        { cwd: repoRoot, env: envWithStub },
+      );
+      expect(res.exitCode).toBe(1);
+      expect(res.stderr.toString()).toContain("Fresh install aborted after partial purge");
+      expect(res.stderr.toString()).toContain("arrstack install");
+    }
   } finally {
     try {
       chmodSync(lockedSubdir, 0o700);

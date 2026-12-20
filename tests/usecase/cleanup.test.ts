@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import {
   assertNoForeignProjectContainers,
+  classifyFreshPartialPurge,
   ensureStackStopped,
   findMediaPurgeConflict,
   findMountedPurgeConflict,
@@ -1458,6 +1459,16 @@ test("findMountedPurgeConflict and purgeInstallDirDetailed refuse and stop at mo
   expect(findMountedPurgeConflict(stackDir, fakeMountInfo)).toContain("mounted path");
   expect(findMountedPurgeConflict(stackDir, "45 1 0:37 /root / rw - ext4 /dev/sda1 rw\n")).toBeNull();
 
+  // Also catches randomized state.json temporary-file mount points BEFORE deleting state.json
+  const tmpStateMount = join(stackDir, ".state.json.1234.0123456789abcdef.tmp").replace(/ /g, "\\040");
+  const fakeTmpMountInfo = `102 45 0:37 /ext ${tmpStateMount} rw,relatime - ext4 /dev/sda1 rw\n`;
+  writeFileSync(join(stackDir, "state.json"), '{"keep":true}');
+  expect(findMountedPurgeConflict(stackDir, fakeTmpMountInfo)).toContain("state temporary file");
+  await expect(
+    purgeInstallDirDetailed(stackDir, { mountInfoText: fakeTmpMountInfo }),
+  ).rejects.toThrow(/state temporary file/);
+  expect(existsSync(join(stackDir, "state.json"))).toBe(true);
+
   // purgeInstallDirDetailed aborts BEFORE deleting anything when mountinfo reports a nested mount
   await expect(
     purgeInstallDirDetailed(stackDir, { mountInfoText: fakeMountInfo }),
@@ -1474,8 +1485,63 @@ test("findMountedPurgeConflict and purgeInstallDirDetailed refuse and stop at mo
   });
   expect(res.partial).toBe(true);
   expect(res.preserved).toContain(mountedLogical);
+  expect(res.preservedReasons).toContainEqual({ path: mountedLogical, reason: "mount_boundary" });
   expect(existsSync(join(stackDir, "config", "normal.txt"))).toBe(false);
   expect(readFileSync(join(stackDir, "config", "mounted-sub", "keep.txt"), "utf-8")).toBe(
     "external-bind-data",
   );
+});
+
+test("findMediaPurgeConflict and validators reject '..' traversal segments before symlink normalization and classifyFreshPartialPurge allows only benign Caddy autosave leftovers", () => {
+  const root = makeTempDir("arrstack-dotdot-");
+  const stackDir = join(root, "arrstack");
+  const outside = join(root, "outside");
+  mkdirSync(join(stackDir, "config", "secret"), { recursive: true });
+  mkdirSync(outside, { recursive: true });
+  // Symlink outside/link -> stackDir/config/secret: lexical path.resolve(outside/link/..)
+  // would look like outside, whereas kernel resolution lands in stackDir/config!
+  symlinkSync(join(stackDir, "config", "secret"), join(outside, "link"));
+
+  const traversalMedia = `${outside}/link/../media`;
+  expect(validateAbsoluteMediaPaths([traversalMedia])).toContain("'..'");
+  expect(findMediaPurgeConflict(stackDir, [traversalMedia])).toContain("'..'");
+  expect(validateInstallDirPath("relative/dir", { requireAbsolute: true })).toContain("absolute path");
+  expect(validateInstallDirPath(`${outside}/link/../stack`)).toContain("'..'");
+
+  // Partial purge classification for --fresh:
+  const caddyFile = join(stackDir, "config", "caddy", "caddy", "autosave.json");
+  const caddyOnly = classifyFreshPartialPurge(
+    {
+      partial: true,
+      preserved: [caddyFile],
+      preservedReasons: [{ path: caddyFile, reason: "permission" }],
+      ownerIdPreserved: false,
+    },
+    stackDir,
+  );
+  expect(caddyOnly.action).toBe("warn_caddy_only");
+
+  // Mount boundary (even under config/caddy/caddy) MUST abort
+  const caddyMount = classifyFreshPartialPurge(
+    {
+      partial: true,
+      preserved: [caddyFile],
+      preservedReasons: [{ path: caddyFile, reason: "mount_boundary" }],
+      ownerIdPreserved: false,
+    },
+    stackDir,
+  );
+  expect(caddyMount.action).toBe("abort");
+
+  // Non-Caddy leftover or preserved oci_owner_id MUST abort
+  const dbLeftover = classifyFreshPartialPurge(
+    {
+      partial: true,
+      preserved: [join(stackDir, "config", "sonarr", "sonarr.db")],
+      preservedReasons: [{ path: join(stackDir, "config", "sonarr", "sonarr.db"), reason: "permission" }],
+      ownerIdPreserved: false,
+    },
+    stackDir,
+  );
+  expect(dbLeftover.action).toBe("abort");
 });

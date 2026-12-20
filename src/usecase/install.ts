@@ -584,6 +584,14 @@ export async function runInstall(
       const configDir = join(installDir, "config", svc.id);
       ensureDirNoFollow(installDir, configDir);
       chownDirNoFollow(installDir, configDir, state.puid, state.pgid);
+      if (svc.id === "caddy") {
+        // Caddy runs as root and writes autosave.json under /config/caddy/
+        // (host config/caddy/caddy/). Pre-creating and chowning it to PUID/PGID
+        // lets non-root users unlink autosave.json cleanly on --fresh/--purge.
+        const caddyAutosaveDir = join(configDir, "caddy");
+        ensureDirNoFollow(installDir, caddyAutosaveDir);
+        chownDirNoFollow(installDir, caddyAutosaveDir, state.puid, state.pgid);
+      }
     }
 
     const servarrIds = ["sonarr", "radarr", "prowlarr", "lidarr", "readarr"] as const;

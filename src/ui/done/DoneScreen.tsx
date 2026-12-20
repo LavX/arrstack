@@ -13,6 +13,7 @@ interface DoneScreenProps {
   }>;
   password: string;
   adminUser: string;
+  installDir?: string;
   publicAccess?: {
     mode: "duckdns" | "cloudflare";
     domain: string;
@@ -24,16 +25,18 @@ export function DoneScreen({
   urls,
   password,
   adminUser,
+  installDir,
   publicAccess,
 }: DoneScreenProps) {
   const bazarr = urls.find((u) => u.name === "Bazarr+" || u.name === "Bazarr");
+  const adminPath = installDir ? `${installDir}/admin.txt` : "~/arrstack/admin.txt";
   return (
     <Box flexDirection="column">
       <Text bold color={colors.primary}>arrstack is running.</Text>
 
       <Text> </Text>
 
-      <Text>Admin credentials (also saved to ~/arrstack/admin.txt):</Text>
+      <Text>Admin credentials (also saved to {adminPath}):</Text>
       <Text color={colors.accent}>{"  "}user: {adminUser}</Text>
       <Text color={colors.accent}>{"  "}pass: {password}</Text>
 

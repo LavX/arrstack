@@ -1,10 +1,10 @@
 import { join } from "node:path";
-import { readState } from "../state/store.js";
+import { readStateOrExplain } from "../state/store.js";
 import { exec } from "../lib/exec.js";
 import { purgeInstallDir } from "./cleanup.js";
 
 export async function runUninstall(installDir: string, purge: boolean): Promise<void> {
-  const state = readState(installDir);
+  const state = readStateOrExplain(installDir);
   if (!state) {
     throw new Error(`No state.json found in ${installDir}. Nothing to uninstall.`);
   }

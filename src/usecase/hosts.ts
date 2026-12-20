@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { spawn } from "bun";
-import { readState } from "../state/store.js";
+import { readStateOrExplain } from "../state/store.js";
 import { getServicesByIds } from "../catalog/index.js";
 import { getHostIp } from "./install.js";
 import type { State } from "../state/schema.js";
@@ -65,7 +65,7 @@ export function gatherArrstackNames(state: State): string[] {
 }
 
 export async function runHosts(installDir: string): Promise<void> {
-  const state = readState(installDir);
+  const state = readStateOrExplain(installDir);
   if (!state) {
     throw new Error(
       `No arrstack install found at ${installDir}. Run 'arrstack install' first.`

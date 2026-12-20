@@ -15,7 +15,7 @@ import { reconcileServices } from "../state/reconcile.js";
 import { exec } from "../lib/exec.js";
 import { getServicesByIds } from "../catalog/index.js";
 import type { Service } from "../catalog/schema.js";
-import type { State } from "../state/schema.js";
+import type { PendingHubJob, State } from "../state/schema.js";
 import { renderCaddyfile } from "../renderer/caddy.js";
 import { renderCompose } from "../renderer/compose.js";
 import { readExistingBazarrApiKey } from "../renderer/bazarr-config.js";
@@ -49,6 +49,7 @@ export interface UpdateDeps {
   legacyConfirmTimeoutMs: number;
   legacyConfirmIntervalMs: number;
   now: () => number;
+  writeStateFn?: typeof writeState;
 }
 
 interface UpdateSummary {
@@ -79,6 +80,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     legacyConfirmTimeoutMs: deps?.legacyConfirmTimeoutMs ?? 30_000,
     legacyConfirmIntervalMs: deps?.legacyConfirmIntervalMs ?? 2000,
     now: deps?.now ?? Date.now,
+    writeStateFn: deps?.writeStateFn ?? writeState,
   };
 
   const logPath = join(installDir, "update.log");
@@ -330,7 +332,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       const bazarrApiKey = activeState.api_keys["bazarr"] ?? "";
       const persistHubState = (
         provisioned: string[],
-        pendingJobs: Record<string, number | null>,
+        pendingJobs: Record<string, PendingHubJob>,
       ): void => {
         const prevList = activeState.bazarr_providers_provisioned ?? [];
         const prevJobs = activeState.bazarr_providers_pending_jobs ?? {};
@@ -341,17 +343,26 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
         const jobsChanged = JSON.stringify(pendingJobs) !== JSON.stringify(prevJobs);
         if (!listChanged && !jobsChanged) return;
         const { bazarr_providers_pending_jobs: _oldJobs, ...rest } = activeState;
-        activeState = {
+        const candidate: State = {
           ...rest,
           bazarr_providers_provisioned: provisioned,
           ...(Object.keys(pendingJobs).length > 0
             ? { bazarr_providers_pending_jobs: pendingJobs }
             : {}),
         };
-        writeState(installDir, {
-          ...activeState,
-          last_updated_at: new Date().toISOString(),
-        });
+        try {
+          (d.writeStateFn ?? writeState)(installDir, {
+            ...candidate,
+            last_updated_at: new Date().toISOString(),
+          });
+          // Only advance activeState AFTER disk persistence succeeds so a
+          // transient write failure is retried on the final persistHubState call.
+          activeState = candidate;
+        } catch (writeErr) {
+          logAndEcho(
+            `[update]   warning: could not persist Provider Hub state (${(writeErr as Error).message})`,
+          );
+        }
       };
 
       try {

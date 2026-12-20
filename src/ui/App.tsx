@@ -102,6 +102,7 @@ export function App({ existingState, installDir }: AppProps) {
           urls={installResult.urls}
           password={installResult.password}
           adminUser={installResult.adminUser}
+          installDir={installResult.installDir}
           publicAccess={installResult.publicAccess}
         />
       )}

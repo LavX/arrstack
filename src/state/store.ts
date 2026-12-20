@@ -22,11 +22,21 @@ export function readStateOrExplain(installDir: string): State | null {
   try {
     return readState(installDir);
   } catch (err: any) {
+    const code = err?.code;
+    if (code === "EACCES" || code === "EPERM") {
+      throw new Error(
+        `Cannot read ${statePath} (permission denied). The existing file was left untouched on disk.\n` +
+          `Fix ownership and re-run as your normal user (not sudo):\n` +
+          `  sudo chown $(id -u):$(id -g) ${statePath}`,
+      );
+    }
     const detail = err?.message ?? String(err);
     throw new Error(
       `Cannot load ${statePath} (${detail}). ` +
         `The existing file was left untouched on disk. ` +
-        `Repair or back up ${statePath}, or re-run with 'arrstack install --fresh --install-dir ${installDir}' to start clean.`,
+        `Back it up and reconfigure without losing service data: ` +
+        `mv "${statePath}" "${statePath}.bak" && arrstack install --install-dir "${installDir}" ` +
+        `(note: --fresh deletes config/ and all service databases).`,
     );
   }
 }

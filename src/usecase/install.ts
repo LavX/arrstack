@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 
-import type { State } from "../state/schema.js";
+import type { PendingHubJob, State } from "../state/schema.js";
 import { reconcileServices } from "../state/reconcile.js";
 import type { Logger } from "../lib/log.js";
 import { createLogger } from "../lib/log.js";
@@ -86,6 +86,7 @@ export interface InstallResult {
   urls: Array<{ name: string; url: string; localUrl?: string; description: string }>;
   password: string;
   adminUser: string;
+  installDir: string;
   // Populated only when remote_access.mode is duckdns or cloudflare. Drives
   // the "open 80/443 on router + firewall" block on the done screen so users
   // don't wonder why https://{svc}.{domain} loads locally but not from a
@@ -349,9 +350,10 @@ export async function runInstall(
   let bazarrProvidersProvisioned: string[] | undefined = effectiveState.bazarr_providers_provisioned
     ? [...effectiveState.bazarr_providers_provisioned]
     : undefined;
-  let bazarrProvidersPendingJobs: Record<string, number | null> = {
-    ...(effectiveState.bazarr_providers_pending_jobs ?? {}),
-  };
+  let bazarrProvidersPendingJobs: Record<string, PendingHubJob> = {};
+  for (const [k, v] of Object.entries(effectiveState.bazarr_providers_pending_jobs ?? {})) {
+    bazarrProvidersPendingJobs[k] = { ...v };
+  }
   const isLegacyPreHistoryBazarr = () =>
     Boolean(effectiveState.install_completed_at && bazarrConfigMerged);
 
@@ -422,6 +424,20 @@ export async function runInstall(
   });
 
   // Step 4: Write .env (mode 600)
+  // Mark existing installs as in-progress before rewriting any files on disk
+  // so a failure in Step 4b/Step 8 (after .env/compose changed) is still
+  // surfaced by `arrstack doctor`.
+  if (diskState !== null) {
+    try {
+      writeState(installDir, {
+        ...diskState,
+        install_started_at: installStartedAt,
+        install_in_progress: true,
+      });
+    } catch (err) {
+      log.warn("state-write", `could not mark reconfigure in-progress: ${(err as Error).message}`);
+    }
+  }
   await runStep("Write .env", onStep, log, async () => {
     const content = renderEnvFile({
       puid: state.puid,
@@ -1170,6 +1186,7 @@ export async function runInstall(
       secrets,
       install_started_at: installStartedAt,
       install_completed_at: completedAt,
+      install_in_progress: false,
       last_updated_at: completedAt,
     };
     writeState(installDir, finalState);
@@ -1220,6 +1237,7 @@ export async function runInstall(
     urls,
     password: adminPassword,
     adminUser: state.admin.username,
+    installDir,
     publicAccess,
   };
 }

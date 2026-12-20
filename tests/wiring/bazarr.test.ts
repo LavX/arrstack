@@ -511,14 +511,17 @@ describe("confirmLegacyTranslatorStopped", () => {
       return new Response("not found", { status: 404 });
     }) as any;
 
+    const logs: string[] = [];
     const res = await confirmLegacyTranslatorStopped({
       apiKey: "K",
       base: "http://bz.test",
       pollTimeoutMs: 500,
       pollIntervalMs: 5,
+      log: (m) => logs.push(m),
     });
     expect(res).toBe("confirmed");
     expect(polls).toBe(2);
+    expect(logs.some((m) => m.includes("Confirmed legacy"))).toBe(true);
   });
 
   test("does NOT return 'none' when a clean 200 empty read is followed by 503 errors through the deadline", async () => {

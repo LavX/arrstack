@@ -946,6 +946,21 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     writeState(installDir, completedState);
     expect(isInstallIncomplete(completedState)).toBe(false);
 
+    // Even an early failure BEFORE Step 8b (e.g. getHostIpFn failing during Step 4b)
+    // must have already persisted install_in_progress: true so doctor flags the interruption.
+    await expect(
+      runInstall(completedState, "AdminPass123!", () => {}, {
+        getHostIpFn: async () => {
+          throw new Error("simulated early host-ip failure");
+        },
+        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      }),
+    ).rejects.toThrow(/simulated early host-ip failure/);
+    expect(readState(installDir)?.install_in_progress).toBe(true);
+    expect(isInstallIncomplete(readState(installDir)!)).toBe(true);
+
+    // Reset back to completedState and also verify failure during docker compose pull.
+    writeState(installDir, completedState);
     await expect(
       runInstall(completedState, "AdminPass123!", () => {}, {
         getHostIpFn: async () => "127.0.0.1",
@@ -973,15 +988,26 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         install_in_progress: true,
       }),
     ).toBe(true);
+
+    // Conversely, explicit install_in_progress: false from Step 15 trusts completion
+    // even if the wall clock stepped backwards during the successful run!
+    expect(
+      isInstallIncomplete({
+        install_started_at: "2026-12-20T12:00:00.000Z",
+        install_completed_at: "2026-12-20T11:55:00.000Z",
+        install_in_progress: false,
+      }),
+    ).toBe(false);
   });
 
-  test("runInstall persists newly provisioned Hub provider ID immediately before downstream steps (survives qBittorrent failure)", async () => {
+  test("runInstall persists accepted HTTP 202 pending job before polling finishes and persists newly provisioned ID before downstream steps", async () => {
     const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
     const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
     dirs.push(installDir, storageDir);
 
     // Fresh install: Step 8b writes bazarr_providers_provisioned: [].
     const installedIds: string[] = [];
+    let pendingJobsObservedMidPoll: Record<string, { job_id: number | null; session?: string }> | undefined;
     globalThis.fetch = (async (url: any, init: any = {}) => {
       const u = String(url);
       if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
@@ -1013,10 +1039,14 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         return new Response(JSON.stringify({ job_id: 33 }), { status: 202 });
       }
       if (u.endsWith("/api/system/jobs?id=33")) {
-        return new Response(JSON.stringify({ data: [{ job_id: 33, status: "completed" }] }), { status: 200 });
+        // Read state.json from disk MID-POLL to prove accepted job 33 was persisted BEFORE polling finished!
+        pendingJobsObservedMidPoll = readState(installDir)?.bazarr_providers_pending_jobs;
+        return new Response(
+          JSON.stringify({ data: [{ job_id: 33, session: "sess-33", status: "completed" }] }),
+          { status: 200 },
+        );
       }
       if (u.includes("/api/v2/auth/login")) {
-        // Return "Fails." so configureQbit throws the specific qBittorrent login error immediately.
         return new Response("Fails.", { status: 200 });
       }
       return new Response("{}", { status: 200 });
@@ -1041,10 +1071,12 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       ),
     ).rejects.toThrow(/qBittorrent login failed/);
 
+    expect(pendingJobsObservedMidPoll).toEqual({ opensubtitles: { job_id: 33 } });
     // Step 15 never ran, yet immediate post-Hub persistence saved the newly installed ID!
     const saved = readState(installDir)!;
     expect(installedIds).toEqual(["opensubtitles"]);
     expect(saved.bazarr_providers_provisioned).toEqual(["opensubtitles"]);
+    expect(saved.bazarr_providers_pending_jobs).toBeUndefined();
     expect(saved.install_in_progress).toBe(true);
   });
 
@@ -1126,7 +1158,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
 
     expect(hubMutations).toBe(0);
     const saved = readState(installDir)!;
-    expect(saved.install_in_progress).toBeUndefined();
+    expect(saved.install_in_progress).toBe(false);
     expect(saved.bazarr_providers_provisioned).toEqual(["opensubtitles", "addic7ed"]);
     expect(saved.bazarr_legacy_translator_confirm_pending).toBe(true);
     expect(saved.bazarr_legacy_translator_removed_at).toBe("2026-12-20T13:59:00.000Z");

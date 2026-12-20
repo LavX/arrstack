@@ -15,7 +15,7 @@ import { purgeInstallDir } from "./usecase/cleanup.js";
 import { runHosts, revertHosts } from "./usecase/hosts.js";
 import { exec } from "./lib/exec.js";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 // A previous `sudo` install can leave admin.txt root-owned; a later non-sudo
 // run then can't read it, would generate a NEW admin password, rewrite
@@ -48,7 +48,7 @@ program
   .option("--yes", "skip the wizard and finish an existing install non-interactively (requires --resume)")
   .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
   .action(async (opts) => {
-    const installDir = opts.installDir ?? `${process.env.HOME}/arrstack`;
+    const installDir = resolve(opts.installDir ?? `${process.env.HOME}/arrstack`);
     if (opts.fresh) {
       const composeFile = join(installDir, "docker-compose.yml");
       if (existsSync(composeFile)) {
@@ -110,7 +110,7 @@ program
   .description("Check system requirements and diagnose issues")
   .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
   .action(async (opts) => {
-    await runDoctor(opts.installDir).catch((err) => {
+    await runDoctor(resolve(opts.installDir)).catch((err) => {
       console.error(`Error: ${err.message}`);
       process.exit(1);
     });
@@ -121,7 +121,7 @@ program
   .description("Update the arr media stack to the latest version")
   .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
   .action(async (opts) => {
-    await runUpdate(opts.installDir).catch((err) => {
+    await runUpdate(resolve(opts.installDir)).catch((err) => {
       console.error(`Error: ${err.message}`);
       process.exit(1);
     });
@@ -132,7 +132,7 @@ program
   .description("Show service passwords")
   .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
   .action(async (opts) => {
-    await showPassword(opts.installDir).catch((err) => {
+    await showPassword(resolve(opts.installDir)).catch((err) => {
       console.error(`Error: ${err.message}`);
       process.exit(1);
     });
@@ -144,7 +144,7 @@ program
   .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
   .option("--purge", "also remove config files (media data is always preserved)")
   .action(async (opts) => {
-    await runUninstall(opts.installDir, opts.purge ?? false).catch((err) => {
+    await runUninstall(resolve(opts.installDir), opts.purge ?? false).catch((err) => {
       console.error(`Error: ${err.message}`);
       process.exit(1);
     });
@@ -158,7 +158,7 @@ program
   .option("--revert", "remove the arrstack block from /etc/hosts instead of writing it")
   .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
   .action(async (opts) => {
-    const action = opts.revert ? revertHosts() : runHosts(opts.installDir);
+    const action = opts.revert ? revertHosts() : runHosts(resolve(opts.installDir));
     await action.catch((err) => {
       console.error(`Error: ${err.message}`);
       process.exit(1);
@@ -170,7 +170,7 @@ program
   .description("Show logs for a service")
   .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
   .action(async (service, opts) => {
-    await tailLogs(opts.installDir, service).catch((err) => {
+    await tailLogs(resolve(opts.installDir), service).catch((err) => {
       console.error(`Error: ${err.message}`);
       process.exit(1);
     });
@@ -178,7 +178,7 @@ program
 
 // If no subcommand provided (just `arrstack`), launch the TUI
 program.action(async () => {
-  const installDir = `${process.env.HOME}/arrstack`;
+  const installDir = resolve(`${process.env.HOME}/arrstack`);
   guardAdminTxtReadable(installDir);
   let existing: ReturnType<typeof readStateOrExplain> = null;
   try {

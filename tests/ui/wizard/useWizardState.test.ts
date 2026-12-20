@@ -414,12 +414,12 @@ describe("buildStateFromWizard", () => {
     expect(withoutBazarr.services_enabled).not.toContain("bazarr-docker-proxy");
   });
 
-  test("preserves bazarr_legacy_translator_confirm_pending, bazarr_legacy_translator_removed_at, bazarr_providers_provisioned, bazarr_providers_pending_jobs, install_completed_at, and install_dir across wizard reconfigure", () => {
+  test("preserves bazarr_legacy_translator_confirm_pending, bazarr_legacy_translator_removed_at, bazarr_providers_provisioned, bazarr_providers_pending_jobs, install_completed_at, and absolute install_dir across wizard reconfigure", () => {
     const existing = buildStateFromWizard(makeWizardState(), null, "/srv/alt");
     existing.bazarr_legacy_translator_confirm_pending = true;
     existing.bazarr_legacy_translator_removed_at = "2026-12-20T12:00:00.000Z";
     existing.bazarr_providers_provisioned = ["opensubtitles", "addic7ed"];
-    existing.bazarr_providers_pending_jobs = { yifysubtitles: 42 };
+    existing.bazarr_providers_pending_jobs = { yifysubtitles: { job_id: 42, session: "sess-1" } };
     existing.install_completed_at = "2026-12-19T00:00:00.000Z";
     existing.bazarr_managed_containers = true;
 
@@ -428,12 +428,15 @@ describe("buildStateFromWizard", () => {
     expect(rebuiltFromExisting.bazarr_legacy_translator_confirm_pending).toBe(true);
     expect(rebuiltFromExisting.bazarr_legacy_translator_removed_at).toBe("2026-12-20T12:00:00.000Z");
     expect(rebuiltFromExisting.bazarr_providers_provisioned).toEqual(["opensubtitles", "addic7ed"]);
-    expect(rebuiltFromExisting.bazarr_providers_pending_jobs).toEqual({ yifysubtitles: 42 });
+    expect(rebuiltFromExisting.bazarr_providers_pending_jobs).toEqual({
+      yifysubtitles: { job_id: 42, session: "sess-1" },
+    });
     expect(rebuiltFromExisting.install_completed_at).toBe("2026-12-19T00:00:00.000Z");
 
-    // Explicit CLI --install-dir overrides default ~/arrstack even for a fresh install.
-    const freshCustom = buildStateFromWizard(makeWizardState(), null, "/srv/custom-stack");
-    expect(freshCustom.install_dir).toBe("/srv/custom-stack");
+    // Relative CLI --install-dir resolves to an absolute path so compose mounts never break.
+    const freshRel = buildStateFromWizard(makeWizardState(), null, "./rel-stack");
+    expect(freshRel.install_dir.startsWith("/")).toBe(true);
+    expect(freshRel.install_dir.endsWith("/rel-stack")).toBe(true);
   });
 
   test("installer_version is a non-empty string", () => {

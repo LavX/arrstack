@@ -45,15 +45,16 @@ describe("cleanupBazarrManagedOci", () => {
 
     expect(inspectBazarrOciOwnerId(dir).status).toBe("malformed");
     const calls: Array<string | string[]> = [];
-    const logs: string[] = [];
     const execFn: ExecFn = async (cmd) => {
       calls.push(cmd);
       return { ok: true, code: 0, stdout: "", stderr: "" };
     };
 
-    const res = await cleanupBazarrManagedOci(dir, { execFn });
+    const logs: string[] = [];
+    const res = await cleanupBazarrManagedOci(dir, { execFn, log: (m) => logs.push(m) });
     expect(res.incomplete).toBe(true);
     expect(res.errors).toHaveLength(1);
+    expect(logs.some((m) => m.includes("OCI cleanup skipped"))).toBe(true);
     expect(calls).toHaveLength(0);
   });
 
@@ -102,7 +103,6 @@ describe("cleanupBazarrManagedOci", () => {
     mkdirSync(hubDir, { recursive: true });
     writeFileSync(join(hubDir, "oci_owner_id"), "owner99\n");
 
-    const logs: string[] = [];
     const execFn: ExecFn = async (cmd) => {
       const argv = Array.isArray(cmd) ? cmd : [cmd];
       if (argv[1] === "ps") {

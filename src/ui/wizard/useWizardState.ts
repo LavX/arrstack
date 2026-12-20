@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import os from "node:os";
 import { statfsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { detectGpus, type GpuInfo } from "../../platform/gpu.js";
 import { resolveRenderVideoGids } from "../../platform/groups.js";
 import { isDockerInstalled, isDockerRunning, isComposeV2 } from "../../platform/docker.js";
@@ -167,7 +168,7 @@ export function buildStateFromWizard(
   return {
     schema_version: 1,
     installer_version: VERSION,
-    install_dir: installDir ?? existing?.install_dir ?? `${process.env.HOME}/arrstack`,
+    install_dir: resolve(installDir ?? existing?.install_dir ?? `${process.env.HOME}/arrstack`),
     storage_root: ws.storageRoot,
     extra_paths: extraPaths,
     admin: { username: ws.adminUsername },
@@ -286,8 +287,9 @@ export function useWizardState(
   existingState?: Partial<State> | null,
   installDir?: string,
 ) {
-  const targetInstallDir =
-    installDir ?? existingState?.install_dir ?? `${process.env.HOME ?? "."}/arrstack`;
+  const targetInstallDir = resolve(
+    installDir ?? existingState?.install_dir ?? `${process.env.HOME ?? "."}/arrstack`,
+  );
   const timezone = detectTimezone();
   // Never default PUID/PGID to 0. Under sudo/as root, getuid()/getgid() return
   // 0, but LinuxServer.io images break when run as root ("usermod: user abc is

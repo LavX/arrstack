@@ -73,6 +73,9 @@ export function isInstallIncomplete(
 ): boolean {
   if (state.install_in_progress === true) return true;
   if (!state.install_completed_at) return true;
+  // When install_in_progress is explicitly false (set by final Step 15 write),
+  // trust it even if the wall clock stepped backwards during the install.
+  if (state.install_in_progress === false) return false;
   if (!state.install_started_at) return false;
   const startedMs = Date.parse(state.install_started_at);
   const completedMs = Date.parse(state.install_completed_at);
@@ -101,7 +104,7 @@ export async function runDoctor(installDir: string): Promise<void> {
     fail(
       "Install incomplete",
       reason,
-      "Run: arrstack install --resume to finish service wiring (arr logins, Jellyfin setup)",
+      `Run: arrstack install --resume --install-dir ${installDir} to finish service wiring (arr logins, Jellyfin setup)`,
     );
   }
 

@@ -496,6 +496,9 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verifie
   }
   expect(confirmedStale).toBe(false);
   expect(readState(staleDir)?.bazarr_legacy_translator_confirm_pending).toBeUndefined();
+  expect(readFileSync(join(staleDir, "update.log"), "utf-8")).toContain(
+    "sidecar not managed by this arrstack compose",
+  );
 
   // Case 3: first confirm attempt fails (HTTP 500) -> pending flag persists and second run confirms + clears it.
   const retryDir = makeInstallDir(true, false);
@@ -773,13 +776,25 @@ test("readState normalizes malformed bazarr_legacy_translator_removed_at to unde
   }
 });
 
-test("readStateOrExplain throws an actionable recovery message while leaving corrupt state.json untouched", () => {
+test("readStateOrExplain throws safe backup guidance leaving corrupt state.json untouched and migrates legacy numeric pending jobs", () => {
   const dir = makeInstallDir(true, false);
   const corruptContent = "{ not valid json";
   writeFileSync(join(dir, "state.json"), corruptContent);
 
-  expect(() => readStateOrExplain(dir)).toThrow(/left untouched on disk.*--fresh/);
+  expect(() => readStateOrExplain(dir)).toThrow(/left untouched on disk.*state\.json\.bak.*--fresh deletes config\//);
   expect(readFileSync(join(dir, "state.json"), "utf-8")).toBe(corruptContent);
+
+  // Legacy plain numeric bazarr_providers_pending_jobs entries migrate cleanly to { job_id }.
+  writeFileSync(
+    join(dir, "state.json"),
+    JSON.stringify({
+      ...VALID_STATE,
+      install_dir: dir,
+      bazarr_providers_pending_jobs: { opensubtitles: 77 },
+    }),
+  );
+  const migrated = readStateOrExplain(dir);
+  expect(migrated?.bazarr_providers_pending_jobs).toEqual({ opensubtitles: { job_id: 77 } });
 });
 
 test("runUpdate seeds arr admin credentials from admin.txt after a failed install", async () => {
@@ -857,4 +872,56 @@ test("runUpdate summary reports changed service images", async () => {
   expect(contents).toContain("sonarr:");
   expect(contents).toContain("oldoldoldold");
   expect(contents).toContain("newnewnewnew");
+});
+
+test("runUpdate logs a warning and retries Hub persistence when an in-progress state write fails", async () => {
+  const dir = makeInstallDir(true, false);
+  writeState(dir, {
+    ...VALID_STATE,
+    install_dir: dir,
+    services_enabled: ["sonarr", "bazarr", "flaresolverr"],
+    api_keys: { bazarr: "BZKEY" },
+    bazarr_providers_provisioned: [],
+  });
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: any) => {
+    const u = String(url);
+    if (u.endsWith("/provider-hub/catalog")) {
+      return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+    }
+    if (u.endsWith("/provider-hub/providers")) {
+      return new Response(
+        JSON.stringify({ data: [{ provider_id: "opensubtitles", state: "active", enabled: true }] }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith("/api/system/announcements")) {
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    }
+    return new Response("{}", { status: 200 });
+  }) as any;
+
+  let hubWriteAttempts = 0;
+  try {
+    const { deps } = makeDeps({
+      writeStateFn: (targetDir, nextState) => {
+        hubWriteAttempts += 1;
+        // Fail the first Hub persistence write (from onProgress) so activeState must NOT advance;
+        // the final persistHubState call must then see the pending diff and succeed!
+        if (hubWriteAttempts === 1) {
+          throw new Error("simulated transient EIO");
+        }
+        writeState(targetDir, nextState);
+      },
+    });
+    await silently(() => runUpdate(dir, deps));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  expect(hubWriteAttempts).toBe(2);
+  expect(readState(dir)?.bazarr_providers_provisioned).toEqual(["opensubtitles"]);
+  const logTxt = readFileSync(join(dir, "update.log"), "utf-8");
+  expect(logTxt).toContain("warning: could not persist Provider Hub state (simulated transient EIO)");
 });

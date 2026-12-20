@@ -1,4 +1,5 @@
 import { fetchWithRetry } from "../lib/retry.js";
+import type { PendingHubJob } from "../state/schema.js";
 import { waitForBazarrApiReady } from "./bazarr.js";
 
 // Bazarr+ 2.8+ loads subtitle providers from the Subtitle Hub (seeded from the
@@ -56,10 +57,12 @@ export interface ProviderHubOptions {
   // defaults were previously attempted (for upgrades from older installs) so
   // user-removed providers are not reinstalled. Pass [] for a brand-new Bazarr.
   previouslyProvisioned?: string[];
-  // Accepted HTTP 202 install jobs whose polling timed out on an earlier run.
-  pendingJobs?: Record<string, number | null>;
-  // Incremental persistence callback invoked when an async 202 job is accepted
-  // or resolved so a mid-run crash/timeout never loses job tracking.
+  // Accepted HTTP 202 install jobs whose polling timed out on an earlier run,
+  // keyed by Bazarr+ (session, job_id) so restarted job IDs are never confused
+  // with unrelated jobs in a new backend session.
+  pendingJobs?: Record<string, PendingHubJob>;
+  // Incremental persistence callback invoked when an async 202 job is accepted,
+  // learns its backend session, or resolves.
   onProgress?: (progress: ProviderHubResult) => void;
   // Admin credentials for Bazarr+ 2.8+ password confirmation required by
   // POST /api/provider-hub/installations (form or basic auth).
@@ -75,7 +78,14 @@ export interface ProviderHubOptions {
 
 export interface ProviderHubResult {
   provisioned: string[];
-  pendingJobs: Record<string, number | null>;
+  pendingJobs: Record<string, PendingHubJob>;
+}
+
+class ProviderInstallFailedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ProviderInstallFailedError";
+  }
 }
 
 interface CatalogEntry {
@@ -102,9 +112,16 @@ interface ProviderRow {
 
 interface SystemJobRow {
   job_id?: number;
+  session?: string;
+  job_name?: string;
   status?: string;
   error?: { reason?: string; message?: string } | string | null;
 }
+
+type JobLookupResult =
+  | { status: "found"; job: SystemJobRow }
+  | { status: "absent" }
+  | { status: "unavailable"; reason: string };
 
 type AuthMode = "form" | "basic";
 
@@ -277,12 +294,19 @@ export async function configureBazarrProviderHub(
         : [],
   );
   const provisioned = new Set<string>(previouslyProvisioned);
-  const pendingJobs: Record<string, number | null> = { ...(opts.pendingJobs ?? {}) };
+  const pendingJobs: Record<string, PendingHubJob> = {};
+  for (const [k, v] of Object.entries(opts.pendingJobs ?? {})) {
+    pendingJobs[k] = { ...v };
+  }
   const notifyProgress = (): void => {
+    const clonedJobs: Record<string, PendingHubJob> = {};
+    for (const [k, v] of Object.entries(pendingJobs)) {
+      clonedJobs[k] = { ...v };
+    }
     try {
       opts.onProgress?.({
         provisioned: [...provisioned],
-        pendingJobs: { ...pendingJobs },
+        pendingJobs: clonedJobs,
       });
     } catch {
       // Persistence errors are reported by the caller's callback.
@@ -294,36 +318,89 @@ export async function configureBazarrProviderHub(
       const rows = await listProviderRows(base, headers);
       const existing = rows.get(target.id);
 
-      // Reconcile any previously accepted async 202 job whose polling timed out.
-      if (!existing && Object.prototype.hasOwnProperty.call(pendingJobs, target.id)) {
-        const priorJobId = pendingJobs[target.id];
-        if (priorJobId !== null) {
-          const job = await fetchSystemJob(base, headers, priorJobId);
-          if (job && (job.status === "failed" || job.status === "cancelled")) {
-            delete pendingJobs[target.id];
-            notifyProgress();
-          } else if (job && (job.status === "pending" || job.status === "running")) {
-            log(`Provider Hub: ${target.id} install job ${priorJobId} is still ${job.status}; skipping`);
-            continue;
-          } else {
-            // Job completed (or evicted from in-memory queue after restart) and
-            // provider is now absent: preserve the user's removal choice.
-            delete pendingJobs[target.id];
-            provisioned.add(target.id);
-            notifyProgress();
+      // Reconcile any previously accepted async 202 job BEFORE retrying either
+      // an absent provider or a stale failed row. Keyed on (session, job_id)
+      // because Bazarr+ resets job_id counters to 1 on every backend restart.
+      if (
+        Object.prototype.hasOwnProperty.call(pendingJobs, target.id) &&
+        (!existing || existing.state === "failed")
+      ) {
+        const prior = pendingJobs[target.id];
+        if (prior.job_id !== null && prior.session) {
+          const lookup = await fetchSystemJob(base, headers, prior.job_id);
+          if (lookup.status === "unavailable") {
+            // Transient lookup error (HTTP 5xx, network, malformed): preserve
+            // the pending entry and skip this run rather than losing retries.
             log(
-              `Provider Hub: ${target.id} accepted job ${priorJobId} already resolved and provider is absent; not reinstalling`,
+              `Provider Hub: ${target.id} job ${prior.job_id} lookup unavailable (${lookup.reason}); preserving pending state`,
             );
             continue;
           }
+          if (lookup.status === "found") {
+            const sessionMatches =
+              typeof lookup.job.session === "string" && lookup.job.session === prior.session;
+            if (sessionMatches) {
+              if (lookup.job.status === "pending" || lookup.job.status === "running") {
+                log(
+                  `Provider Hub: ${target.id} install job ${prior.job_id} is still ${lookup.job.status}; skipping`,
+                );
+                continue;
+              }
+              if (lookup.job.status === "failed" || lookup.job.status === "cancelled") {
+                delete pendingJobs[target.id];
+                notifyProgress();
+              } else {
+                // Job completed in the same session.
+                delete pendingJobs[target.id];
+                if (!existing) {
+                  provisioned.add(target.id);
+                  notifyProgress();
+                  log(
+                    `Provider Hub: ${target.id} accepted job ${prior.job_id} completed and provider is absent; not reinstalling`,
+                  );
+                  continue;
+                }
+                notifyProgress();
+              }
+            } else {
+              // Session mismatch: Bazarr+ restarted and reused job_id for an
+              // unrelated job. Never act on the unrelated job's status.
+              delete pendingJobs[target.id];
+              if (!existing) {
+                provisioned.add(target.id);
+                notifyProgress();
+                log(
+                  `Provider Hub: ${target.id} prior job ${prior.job_id} belonged to an older Bazarr+ session and provider is absent; not reinstalling`,
+                );
+                continue;
+              }
+              notifyProgress();
+            }
+          } else {
+            // lookup.status === "absent" (HTTP 200 confirmed job evicted/gone).
+            delete pendingJobs[target.id];
+            if (!existing) {
+              provisioned.add(target.id);
+              notifyProgress();
+              log(
+                `Provider Hub: ${target.id} prior job ${prior.job_id} is no longer in queue and provider is absent; not reinstalling`,
+              );
+              continue;
+            }
+            notifyProgress();
+          }
         } else {
+          // Legacy numeric or unkeyed pending job (no session to match against).
           delete pendingJobs[target.id];
-          provisioned.add(target.id);
+          if (!existing) {
+            provisioned.add(target.id);
+            notifyProgress();
+            log(
+              `Provider Hub: ${target.id} had an unkeyed prior install and is absent; not reinstalling`,
+            );
+            continue;
+          }
           notifyProgress();
-          log(
-            `Provider Hub: ${target.id} had an unresolved prior install and is absent; not reinstalling`,
-          );
-          continue;
         }
       }
 
@@ -402,7 +479,7 @@ export async function configureBazarrProviderHub(
       const jobId = await extractJobId(res);
       // Persist accepted job BEFORE polling so a timeout or crash never loses
       // evidence that Bazarr+ accepted this installation asynchronously.
-      pendingJobs[target.id] = jobId ?? null;
+      pendingJobs[target.id] = { job_id: jobId ?? null };
       notifyProgress();
       try {
         await waitForInstalled(
@@ -413,10 +490,15 @@ export async function configureBazarrProviderHub(
           intervalMs,
           jobId,
           wasPreviouslyFailed,
+          (session) => {
+            if (pendingJobs[target.id] && pendingJobs[target.id].session !== session) {
+              pendingJobs[target.id] = { ...pendingJobs[target.id], session };
+              notifyProgress();
+            }
+          },
         );
       } catch (waitErr) {
-        const msg = (waitErr as Error).message ?? "";
-        if (msg.startsWith("install failed:")) {
+        if (waitErr instanceof ProviderInstallFailedError) {
           delete pendingJobs[target.id];
           notifyProgress();
         }
@@ -639,7 +721,7 @@ async function fetchSystemJob(
   base: string,
   headers: Record<string, string>,
   jobId: number,
-): Promise<SystemJobRow | null> {
+): Promise<JobLookupResult> {
   try {
     const r = await fetch(
       `${base}/api/system/jobs?id=${encodeURIComponent(String(jobId))}`,
@@ -648,12 +730,17 @@ async function fetchSystemJob(
         signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
       },
     );
-    if (!r.ok) return null;
-    const j = (await r.json()) as { data?: SystemJobRow[] };
-    if (!Array.isArray(j?.data)) return null;
-    return j.data.find((row) => row && row.job_id === jobId) ?? null;
-  } catch {
-    return null;
+    if (r.status !== 200) {
+      return { status: "unavailable", reason: `HTTP ${r.status}` };
+    }
+    const j = (await r.json()) as { data?: unknown };
+    if (!j || typeof j !== "object" || !Array.isArray(j.data)) {
+      return { status: "unavailable", reason: "malformed payload" };
+    }
+    const found = (j.data as SystemJobRow[]).find((row) => row && row.job_id === jobId);
+    return found ? { status: "found", job: found } : { status: "absent" };
+  } catch (err) {
+    return { status: "unavailable", reason: (err as Error).message ?? "network error" };
   }
 }
 
@@ -674,8 +761,10 @@ async function waitForInstalled(
   intervalMs: number,
   jobId?: number,
   wasPreviouslyFailed = false,
+  onJobSession?: (session: string) => void,
 ): Promise<void> {
   const start = Date.now();
+  let capturedSession: string | undefined;
   while (Date.now() - start < timeoutMs) {
     try {
       // Prefer tracking the queued job via /api/system/jobs when job_id was
@@ -683,24 +772,36 @@ async function waitForInstalled(
       // failure of the retry job, and surfaces early job failures fast even
       // before any provider row is created.
       if (jobId !== undefined) {
-        const job = await fetchSystemJob(base, headers, jobId);
-        if (job) {
-          if (job.status === "failed" || job.status === "cancelled") {
-            throw new Error(`install failed: ${formatJobError(job)}`);
+        const lookup = await fetchSystemJob(base, headers, jobId);
+        if (lookup.status === "found") {
+          const job = lookup.job;
+          const jobSession =
+            typeof job.session === "string" && job.session.trim() ? job.session.trim() : undefined;
+          if (!capturedSession && jobSession) {
+            capturedSession = jobSession;
+            onJobSession?.(capturedSession);
           }
-          if (job.status === "completed") {
-            const row = (await listProviderRows(base, headers)).get(id);
-            if (
-              row &&
-              (row.state === undefined || row.state === "active" || row.state === "staged")
-            ) {
-              return;
+          if (capturedSession && jobSession && jobSession !== capturedSession) {
+            // Bazarr+ restarted mid-poll and reused jobId for an unrelated job;
+            // ignore this foreign job row and check provider state directly.
+          } else {
+            if (job.status === "failed" || job.status === "cancelled") {
+              throw new ProviderInstallFailedError(`install failed: ${formatJobError(job)}`);
             }
+            if (job.status === "completed") {
+              const row = (await listProviderRows(base, headers)).get(id);
+              if (
+                row &&
+                (row.state === undefined || row.state === "active" || row.state === "staged")
+              ) {
+                return;
+              }
+            }
+            // Job is still queued or running; wait for the next poll without
+            // aborting on any stale pre-existing row state.
+            await new Promise((r) => setTimeout(r, intervalMs));
+            continue;
           }
-          // Job is still queued or running; wait for the next poll without
-          // aborting on any stale pre-existing row state.
-          await new Promise((r) => setTimeout(r, intervalMs));
-          continue;
         }
       }
 
@@ -710,13 +811,13 @@ async function waitForInstalled(
           return;
         }
         if (row.state === "failed" && !wasPreviouslyFailed) {
-          throw new Error(
-            row.last_error ? `install failed: ${row.last_error}` : "install job failed",
+          throw new ProviderInstallFailedError(
+            row.last_error ? `install failed: ${row.last_error}` : "install failed: provider entered failed state",
           );
         }
       }
     } catch (err) {
-      if ((err as Error).message.startsWith("install ")) throw err;
+      if (err instanceof ProviderInstallFailedError) throw err;
       // Transient error while the hub downloads the bundle / builds the venv.
     }
     await new Promise((r) => setTimeout(r, intervalMs));

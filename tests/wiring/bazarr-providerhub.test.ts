@@ -779,9 +779,10 @@ describe("configureBazarrProviderHub", () => {
     expect(res.pendingJobs).toEqual({});
   });
 
-  test("tracks accepted HTTP 202 install jobs that time out and reconciles completed vs failed on next update", async () => {
-    // 1. Fresh install: POST /installations returns 202 { job_id: 55 }, polling times out while running.
+  test("tracks session-keyed HTTP 202 jobs across timeout, running/stale-failed, 503 unavailable, restarted-session reuse, completed, and failed", async () => {
     let jobStatus: "running" | "completed" | "failed" = "running";
+    let jobSession = "sess-A";
+    let jobsHttpStatus = 200;
     let installPostCount = 0;
     const rows = new Map<string, { state: string; enabled: boolean }>(
       IDS.slice(1).map((id) => [id, { state: "active", enabled: true }]),
@@ -803,29 +804,34 @@ describe("configureBazarrProviderHub", () => {
         return new Response(JSON.stringify({ job_id: 55 }), { status: 202 });
       }
       if (u.endsWith("/api/system/jobs?id=55")) {
+        if (jobsHttpStatus !== 200) {
+          return new Response("temporarily unavailable", { status: jobsHttpStatus });
+        }
         return new Response(
-          JSON.stringify({ data: [{ job_id: 55, status: jobStatus }] }),
+          JSON.stringify({ data: [{ job_id: 55, session: jobSession, status: jobStatus }] }),
           { status: 200 },
         );
       }
       return new Response("{}", { status: 200 });
     }) as any;
 
+    // 1. Fresh install: 202 accepted, polling captures session "sess-A" and times out while running.
+    const progressSnapshots: Array<Record<string, { job_id: number | null; session?: string }>> = [];
     const first = await configureBazarrProviderHub({
       apiKey: "K",
       mode: "install",
       base: "http://bz.test",
       pollTimeoutMs: 25,
       pollIntervalMs: 5,
+      onProgress: (p) => progressSnapshots.push(p.pendingJobs),
     });
     expect(installPostCount).toBe(1);
-    expect(first.pendingJobs).toEqual({ opensubtitles: 55 });
+    expect(first.pendingJobs).toEqual({ opensubtitles: { job_id: 55, session: "sess-A" } });
+    expect(progressSnapshots.some((s) => s.opensubtitles?.job_id === 55)).toBe(true);
     expect(first.provisioned).not.toContain("opensubtitles");
 
-    // 2. Job 55 finished asynchronously in Bazarr+, then user removed opensubtitles (row absent).
-    //    Next update checks /api/system/jobs?id=55 -> sees completed -> promotes to provisioned, ZERO POSTs!
-    jobStatus = "completed";
-    const second = await configureBazarrProviderHub({
+    // 2. Rerun while job 55 is STILL running in "sess-A" (absent row) -> ZERO new POSTs, pending preserved.
+    const stillRunning = await configureBazarrProviderHub({
       apiKey: "K",
       mode: "update",
       previouslyProvisioned: first.provisioned,
@@ -835,22 +841,85 @@ describe("configureBazarrProviderHub", () => {
       pollIntervalMs: 5,
     });
     expect(installPostCount).toBe(1);
-    expect(second.provisioned).toContain("opensubtitles");
-    expect(second.pendingJobs).toEqual({});
+    expect(stillRunning.pendingJobs).toEqual({ opensubtitles: { job_id: 55, session: "sess-A" } });
 
-    // 3. Conversely, if the timed-out job had FAILED, update clears pendingJobs and retries install!
-    jobStatus = "failed";
-    const third = await configureBazarrProviderHub({
+    // 3. Stale failed+enabled row present while job 55 is still running in "sess-A" -> ZERO new POSTs!
+    rows.set("opensubtitles", { state: "failed", enabled: true });
+    const staleFailed = await configureBazarrProviderHub({
       apiKey: "K",
       mode: "update",
       previouslyProvisioned: first.provisioned,
-      pendingJobs: { opensubtitles: 55 },
+      pendingJobs: first.pendingJobs,
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(installPostCount).toBe(1);
+    expect(staleFailed.pendingJobs).toEqual({ opensubtitles: { job_id: 55, session: "sess-A" } });
+    rows.delete("opensubtitles");
+
+    // 4. Transient HTTP 503 on job lookup -> preserves pendingJobs and does NOT mark provisioned!
+    jobsHttpStatus = 503;
+    const unavailable = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: first.provisioned,
+      pendingJobs: first.pendingJobs,
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(installPostCount).toBe(1);
+    expect(unavailable.pendingJobs).toEqual({ opensubtitles: { job_id: 55, session: "sess-A" } });
+    expect(unavailable.provisioned).not.toContain("opensubtitles");
+    jobsHttpStatus = 200;
+
+    // 5. Bazarr+ restarted (new session "sess-B") and reused job_id 55 for an unrelated FAILED job:
+    //    must NOT reinstall the absent removed provider!
+    jobSession = "sess-B";
+    jobStatus = "failed";
+    const reusedSession = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: first.provisioned,
+      pendingJobs: first.pendingJobs,
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(installPostCount).toBe(1);
+    expect(reusedSession.provisioned).toContain("opensubtitles");
+    expect(reusedSession.pendingJobs).toEqual({});
+
+    // 6. Same session "sess-A" reporting completed + absent row -> promotes to provisioned, ZERO POSTs.
+    jobSession = "sess-A";
+    jobStatus = "completed";
+    const completed = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: first.provisioned,
+      pendingJobs: first.pendingJobs,
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(installPostCount).toBe(1);
+    expect(completed.provisioned).toContain("opensubtitles");
+    expect(completed.pendingJobs).toEqual({});
+
+    // 7. Same session "sess-A" reporting failed -> clears pendingJobs and retries install!
+    jobStatus = "failed";
+    const retried = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: first.provisioned,
+      pendingJobs: first.pendingJobs,
       base: "http://bz.test",
       pollTimeoutMs: 25,
       pollIntervalMs: 5,
     });
     expect(installPostCount).toBe(2);
-    expect(third.pendingJobs).toEqual({});
+    expect(retried.pendingJobs).toEqual({});
   });
 
   test("falls back to { manifest } payload for older catalogs lacking source/version", async () => {

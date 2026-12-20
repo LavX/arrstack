@@ -2,6 +2,15 @@ import { z } from "zod";
 
 export const StrictIsoDatetime = z.string().datetime({ offset: true });
 
+export const PendingHubJobSchema = z.preprocess(
+  (v) => (typeof v === "number" && Number.isInteger(v) ? { job_id: v } : v),
+  z.object({
+    job_id: z.number().int().nullable(),
+    session: z.string().optional(),
+  }),
+);
+export type PendingHubJob = z.infer<typeof PendingHubJobSchema>;
+
 export const StateSchema = z.object({
   schema_version: z.literal(1),
   installer_version: z.string(),
@@ -86,7 +95,7 @@ export const StateSchema = z.object({
   // reaching a terminal state; reconciled on the next update/reconfigure via
   // GET /api/system/jobs?id=<jobId> so completed-then-removed providers are
   // never reinstalled while failed jobs can still be retried.
-  bazarr_providers_pending_jobs: z.record(z.string(), z.number().int().nullable()).optional(),
+  bazarr_providers_pending_jobs: z.record(z.string(), PendingHubJobSchema).optional(),
   api_keys: z.record(z.string(), z.string()),
   // Long-lived generated secrets that are NOT service API keys but must still
   // survive reconfigure/resume. Rotating the Flask secret would invalidate all

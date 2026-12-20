@@ -51,7 +51,10 @@ export interface ProviderHubOptions {
   // previously provisioned providers whose installation row Bazarr+ deleted
   // after removal completed).
   mode?: "install" | "update";
-  // Default provider IDs previously provisioned for this install.
+  // Default provider IDs previously provisioned for this install. When omitted
+  // (undefined) in mode "update", conservatively assumes the 5 historical
+  // defaults were previously attempted (for upgrades from older installs) so
+  // user-removed providers are not reinstalled. Pass [] for a brand-new Bazarr.
   previouslyProvisioned?: string[];
   // Admin credentials for Bazarr+ 2.8+ password confirmation required by
   // POST /api/provider-hub/installations (form or basic auth).
@@ -289,13 +292,13 @@ export async function configureBazarrProviderHub(
         continue;
       }
 
-      // In update mode, do not attempt unattended retries of a failed provider
-      // that is explicitly disabled: Bazarr+ treats failed installations
-      // without an active version as fresh and auto-enables eligible providers.
-      if (mode === "update" && existing?.state === "failed" && existing.enabled === false) {
+      // In update mode, only retry a failed provider when it is explicitly
+      // enabled (enabled === true). If disabled or missing enabled state,
+      // skip unattended retry so Bazarr+ cannot auto-enable it on reinstall.
+      if (mode === "update" && existing?.state === "failed" && existing.enabled !== true) {
         provisioned.add(target.id);
         log(
-          `Provider Hub: ${target.id} is failed and disabled; preserving disabled state without unattended retry`,
+          `Provider Hub: ${target.id} is failed and not explicitly enabled; skipping unattended retry`,
         );
         continue;
       }
@@ -338,8 +341,6 @@ export async function configureBazarrProviderHub(
       }
 
       const wasPreviouslyFailed = existing?.state === "failed";
-      const preserveDisabled =
-        mode === "update" && existing !== undefined && existing.enabled === false;
       const res = await postInstallWithConfirm(installBody);
       if (!res.ok) throw new Error(`install returned ${res.status}`);
       const jobId = await extractJobId(res);
@@ -353,11 +354,6 @@ export async function configureBazarrProviderHub(
         wasPreviouslyFailed,
       );
       provisioned.add(target.id);
-
-      if (preserveDisabled) {
-        log(`Provider Hub: ${target.id} reinstalled (preserved disabled state)`);
-        continue;
-      }
 
       const patch = await fetch(`${base}/api/provider-hub/providers/${target.id}`, {
         method: "PATCH",

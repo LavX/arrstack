@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
+  canClearLegacyConfirmOnNone,
   captureOwnedLegacyTranslatorContainers,
   resolveComposeProjectName,
   verifyLegacyTranslatorContainersRemoved,
@@ -117,5 +118,44 @@ describe("legacy translator container ownership verification", () => {
     );
 
     expect(await verifyLegacyTranslatorContainersRemoved(dir, [], goneExec)).toBe(false);
+  });
+
+  test("canClearLegacyConfirmOnNone enforces 330s boundary, StartedAt >= removedAt, and fails closed without a valid timestamp", async () => {
+    dir = mkdtempSync(join(tmpdir(), "arrstack-legacy-"));
+    const removedAtIso = "2026-12-20T12:00:00.000Z";
+    const removedAtMs = Date.parse(removedAtIso);
+
+    // Missing or unparsable timestamp fails closed (never clears immediately).
+    let inspectCalls = 0;
+    const trackingExec: LegacyExecFn = async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      inspectCalls += 1;
+      if (argv.includes("ps") && argv.includes("bazarr")) {
+        return { ok: true, code: 0, stdout: "bz-cid\n", stderr: "" };
+      }
+      return { ok: true, code: 0, stdout: "2026-12-20T11:55:00.000Z\n", stderr: "" };
+    };
+    expect(await canClearLegacyConfirmOnNone(dir, undefined, removedAtMs + 600_000, trackingExec)).toBe(false);
+    expect(await canClearLegacyConfirmOnNone(dir, "not-a-date", removedAtMs + 600_000, trackingExec)).toBe(false);
+    expect(inspectCalls).toBe(0);
+
+    // 329,999 ms elapsed with StartedAt before removal -> keeps pending.
+    expect(await canClearLegacyConfirmOnNone(dir, removedAtIso, removedAtMs + 329_999, trackingExec)).toBe(false);
+    expect(inspectCalls).toBe(2);
+
+    // 330,000 ms elapsed -> clears WITHOUT invoking docker inspect!
+    inspectCalls = 0;
+    expect(await canClearLegacyConfirmOnNone(dir, removedAtIso, removedAtMs + 330_000, trackingExec)).toBe(true);
+    expect(inspectCalls).toBe(0);
+
+    // StartedAt >= removedAt before 330s -> clears.
+    const newerExec: LegacyExecFn = async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("ps") && argv.includes("bazarr")) {
+        return { ok: true, code: 0, stdout: "bz-cid\n", stderr: "" };
+      }
+      return { ok: true, code: 0, stdout: "2026-12-20T12:00:01.000Z\n", stderr: "" };
+    };
+    expect(await canClearLegacyConfirmOnNone(dir, removedAtIso, removedAtMs + 10_000, newerExec)).toBe(true);
   });
 });

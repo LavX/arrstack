@@ -262,8 +262,9 @@ describe("configureBazarrLanguages", () => {
     }
   });
 
-  test("fails closed with ZERO settings POSTs on malformed language entries (missing boolean enabled or empty code2)", async () => {
+  test("fails closed with ZERO settings POSTs on empty or malformed language entries (empty [], missing boolean enabled, or empty code2)", async () => {
     const badPayloads: unknown[] = [
+      [],
       [{ code2: "ja" }],
       [{ code2: "ja", enabled: "yes" }],
       [{ code2: "", enabled: true }],
@@ -287,9 +288,13 @@ describe("configureBazarrLanguages", () => {
         return new Response("not found", { status: 404 });
       }) as any;
 
-      await expect(
-        configureBazarrLanguages({ apiKey: "K", languages: ["en"], base: "http://bz.test" }),
-      ).rejects.toThrow(/Malformed language entry/);
+      let caught: unknown;
+      try {
+        await configureBazarrLanguages({ apiKey: "K", languages: ["en"], base: "http://bz.test" });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(BazarrSettingsReadValidationError);
       expect(settingsPostCount).toBe(0);
     }
   });
@@ -421,7 +426,7 @@ describe("confirmLegacyTranslatorStopped", () => {
       if (u.endsWith("/api/system/announcements")) {
         return new Response(
           JSON.stringify({
-            data: [{ action: "confirm_legacy_translator_stopped", action_token: TOKEN }],
+            data: [{ text: "AI paused", action: "confirm_legacy_translator_stopped", action_token: TOKEN }],
           }),
           { status: 200 },
         );
@@ -441,7 +446,7 @@ describe("confirmLegacyTranslatorStopped", () => {
         polls += 1;
         const data =
           polls >= 2
-            ? [{ action: "confirm_legacy_translator_stopped", action_token: TOKEN }]
+            ? [{ text: "AI paused", action: "confirm_legacy_translator_stopped", action_token: TOKEN }]
             : [];
         return new Response(JSON.stringify({ data }), { status: 200 });
       }
@@ -498,7 +503,7 @@ describe("confirmLegacyTranslatorStopped", () => {
         if (polls === 1) return new Response("booting", { status: 503 });
         return new Response(
           JSON.stringify({
-            data: [{ action: "confirm_legacy_translator_stopped", action_token: TOKEN }],
+            data: [{ text: "AI paused", action: "confirm_legacy_translator_stopped", action_token: TOKEN }],
           }),
           { status: 200 },
         );
@@ -540,14 +545,25 @@ describe("confirmLegacyTranslatorStopped", () => {
     expect(calls).toBeGreaterThanOrEqual(2);
   });
 
-  test("treats malformed confirm_legacy_translator_stopped announcements (missing or non-hex token) as read errors instead of returning 'none'", async () => {
-    for (const badRow of [
-      { action: "confirm_legacy_translator_stopped" },
-      { action: "confirm_legacy_translator_stopped", action_token: "not-a-valid-32-char-hex-token!!!" },
-      null,
-    ]) {
+  test("treats malformed announcement rows (empty {}, bad action type, missing/non-hex token, mixed valid+bad) as read errors instead of returning 'none'", async () => {
+    const validNotice = {
+      text: "AI translation is paused",
+      action: "confirm_legacy_translator_stopped",
+      action_token: TOKEN,
+    };
+    const badPayloads: unknown[][] = [
+      [{}],
+      [{ action: 123 }],
+      [{ text: "Notice", action: 123 }],
+      [{ text: "AI paused", action: "confirm_legacy_translator_stopped" }],
+      [{ text: "AI paused", action: "confirm_legacy_translator_stopped", action_token: "not-a-valid-32-char-hex-token!!!" }],
+      [null],
+      // Mixed payload: a valid confirmation notice followed by a malformed object MUST still reject!
+      [validNotice, {}],
+    ];
+    for (const rows of badPayloads) {
       globalThis.fetch = (async () =>
-        new Response(JSON.stringify({ data: [badRow] }), { status: 200 })) as any;
+        new Response(JSON.stringify({ data: rows }), { status: 200 })) as any;
 
       await expect(
         confirmLegacyTranslatorStopped({
@@ -556,7 +572,7 @@ describe("confirmLegacyTranslatorStopped", () => {
           pollTimeoutMs: 40,
           pollIntervalMs: 5,
         }),
-      ).rejects.toThrow(/invalid action_token|malformed announcement row/);
+      ).rejects.toThrow(/invalid action_token|malformed announcement row|without valid text|invalid action type/);
     }
   });
 
@@ -566,7 +582,7 @@ describe("confirmLegacyTranslatorStopped", () => {
       if (u.endsWith("/api/system/announcements")) {
         return new Response(
           JSON.stringify({
-            data: [{ action: "confirm_legacy_translator_stopped", action_token: TOKEN }],
+            data: [{ text: "AI paused", action: "confirm_legacy_translator_stopped", action_token: TOKEN }],
           }),
           { status: 200 },
         );

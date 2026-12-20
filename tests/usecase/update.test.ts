@@ -425,7 +425,7 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verifie
     if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
     if (u.endsWith("/api/system/announcements")) {
       return new Response(
-        JSON.stringify({ data: [{ action: "confirm_legacy_translator_stopped", action_token: token }] }),
+        JSON.stringify({ data: [{ text: "AI translation is paused", action: "confirm_legacy_translator_stopped", action_token: token }] }),
         { status: 200 },
       );
     }
@@ -480,7 +480,7 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verifie
     if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
     if (u.endsWith("/api/system/announcements")) {
       return new Response(
-        JSON.stringify({ data: [{ action: "confirm_legacy_translator_stopped", action_token: token }] }),
+        JSON.stringify({ data: [{ text: "AI translation is paused", action: "confirm_legacy_translator_stopped", action_token: token }] }),
         { status: 200 },
       );
     }
@@ -516,7 +516,7 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verifie
     if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
     if (u.endsWith("/api/system/announcements")) {
       return new Response(
-        JSON.stringify({ data: [{ action: "confirm_legacy_translator_stopped", action_token: token }] }),
+        JSON.stringify({ data: [{ text: "AI translation is paused", action: "confirm_legacy_translator_stopped", action_token: token }] }),
         { status: 200 },
       );
     }
@@ -657,6 +657,49 @@ test("runUpdate clears pending flag on 'none' only when Bazarr StartedAt is afte
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("runUpdate persists verified legacy removal evidence even when docker compose up fails partially after removing the orphan", async () => {
+  const dir = makeInstallDir(true, false);
+  writeFileSync(join(dir, "docker-compose.yml"), "# prior-compose\n");
+  writeState(dir, {
+    ...VALID_STATE,
+    install_dir: dir,
+    services_enabled: ["sonarr", "bazarr", "ai-subtitle-translator"],
+    api_keys: { bazarr: "BZKEY" },
+  });
+
+  const fixedNow = Date.parse("2026-12-20T12:00:00.000Z");
+  let upAttempted = false;
+  const { deps } = makeDeps({
+    now: () => fixedNow,
+    runStreaming: async (argv) => {
+      if (argv.includes("up")) {
+        upAttempted = true;
+        return { ok: false, code: 1 };
+      }
+      return { ok: true, code: 0 };
+    },
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      // Before `up`, the owned legacy container existed; during `up`, Compose removed it before failing.
+      if (argv[1] === "ps" && argv.includes("label=com.docker.compose.service=ai-subtitle-translator") && !upAttempted) {
+        return { ok: true, code: 0, stdout: `orphan-1\tarrstack\tai-subtitle-translator\t${dir}\n`, stderr: "" };
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  await expect(silently(() => runUpdate(dir, deps))).rejects.toThrow(/docker compose up failed/);
+  // Compose rolled back and services_enabled stayed un-migrated, YET verified removal evidence persisted!
+  expect(readFileSync(join(dir, "docker-compose.yml"), "utf-8")).toBe("# prior-compose\n");
+  const st = readState(dir)!;
+  expect(st.services_enabled).toContain("ai-subtitle-translator");
+  expect(st.bazarr_legacy_translator_confirm_pending).toBe(true);
+  expect(st.bazarr_legacy_translator_removed_at).toBe("2026-12-20T12:00:00.000Z");
 });
 
 test("runUpdate seeds arr admin credentials from admin.txt after a failed install", async () => {

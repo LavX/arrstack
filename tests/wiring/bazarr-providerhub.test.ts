@@ -533,44 +533,48 @@ describe("configureBazarrProviderHub", () => {
     expect(warnings.some((w) => w.includes("checksum mismatch"))).toBe(true);
   });
 
-  test("update mode skips unattended retry of a failed disabled provider with ZERO POST or PATCH calls", async () => {
-    let mutations = 0;
-    const providerStates = new Map<string, { state: string; enabled: boolean }>(
-      IDS.slice(1).map((id) => [id, { state: "active", enabled: true }]),
-    );
-    providerStates.set("opensubtitles", { state: "failed", enabled: false });
+  test("update mode skips unattended retry of a failed provider when disabled OR missing enabled flag (ZERO POST/PATCH calls)", async () => {
+    for (const failedRow of [
+      { state: "failed", enabled: false },
+      { state: "failed" },
+    ]) {
+      let mutations = 0;
+      const providerStates = new Map<string, { state: string; enabled?: boolean }>(
+        IDS.slice(1).map((id) => [id, { state: "active", enabled: true }]),
+      );
+      providerStates.set("opensubtitles", failedRow);
 
-    globalThis.fetch = (async (url: any, init: any = {}) => {
-      const u = String(url);
-      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
-      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
-      if (u.endsWith("/provider-hub/providers")) {
-        return new Response(
-          JSON.stringify({
-            data: [...providerStates.entries()].map(([provider_id, v]) => ({ provider_id, ...v })),
-          }),
-          { status: 200 },
-        );
-      }
-      if (init.method === "POST" || init.method === "PATCH") {
-        mutations += 1;
+      globalThis.fetch = (async (url: any, init: any = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+        if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
+        if (u.endsWith("/provider-hub/providers")) {
+          return new Response(
+            JSON.stringify({
+              data: [...providerStates.entries()].map(([provider_id, v]) => ({ provider_id, ...v })),
+            }),
+            { status: 200 },
+          );
+        }
+        if (init.method === "POST" || init.method === "PATCH") {
+          mutations += 1;
+          return new Response("{}", { status: 200 });
+        }
         return new Response("{}", { status: 200 });
-      }
-      return new Response("{}", { status: 200 });
-    }) as any;
+      }) as any;
 
-    const res = await configureBazarrProviderHub({
-      apiKey: "K",
-      mode: "update",
-      previouslyProvisioned: IDS,
-      base: "http://bz.test",
-      pollTimeoutMs: 1000,
-      pollIntervalMs: 5,
-    });
+      const res = await configureBazarrProviderHub({
+        apiKey: "K",
+        mode: "update",
+        previouslyProvisioned: IDS,
+        base: "http://bz.test",
+        pollTimeoutMs: 1000,
+        pollIntervalMs: 5,
+      });
 
-    expect(mutations).toBe(0);
-    expect(res.provisioned).toContain("opensubtitles");
-    expect(providerStates.get("opensubtitles")).toEqual({ state: "failed", enabled: false });
+      expect(mutations).toBe(0);
+      expect(res.provisioned).toContain("opensubtitles");
+    }
   });
 
   test("update mode without prior provisioning history preserves absent defaults (legacy migration baseline) with ZERO mutations", async () => {

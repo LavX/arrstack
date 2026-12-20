@@ -191,6 +191,24 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       );
       phaseTimes["up"] = d.now() - upStart;
       if (!up.ok) {
+        // Even on partial `up` failure, Compose may have already removed the
+        // owned ai-subtitle-translator orphan before another service failed.
+        // Persist verified removal evidence onto the pre-update state before
+        // rolling back compose/Caddyfile so automatic confirmation is not lost.
+        if (preLegacy.ok && preLegacy.containerIds.length > 0) {
+          const removedBeforeFail = await verifyLegacyTranslatorContainersRemoved(
+            installDir,
+            preLegacy.containerIds,
+            d.execFn,
+          );
+          if (removedBeforeFail) {
+            writeState(installDir, {
+              ...state,
+              bazarr_legacy_translator_confirm_pending: true,
+              bazarr_legacy_translator_removed_at: upStartedAtIso,
+            });
+          }
+        }
         throw new Error(`docker compose up failed (exit ${up.code})`);
       }
       deployed = true;
@@ -247,6 +265,14 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     let legacyRemovedAtIso = removedOwnedLegacy
       ? upStartedAtIso
       : activeState.bazarr_legacy_translator_removed_at;
+    // Never fail open on a persisted pending flag lacking a removal timestamp:
+    // stamp a conservative observation time so the normal grace period applies.
+    if (
+      legacyConfirmPending &&
+      (!legacyRemovedAtIso || !Number.isFinite(Date.parse(legacyRemovedAtIso)))
+    ) {
+      legacyRemovedAtIso = new Date(d.now()).toISOString();
+    }
     if (
       legacyConfirmPending &&
       (!activeState.bazarr_legacy_translator_confirm_pending ||
@@ -255,7 +281,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       activeState = {
         ...activeState,
         bazarr_legacy_translator_confirm_pending: true,
-        ...(legacyRemovedAtIso ? { bazarr_legacy_translator_removed_at: legacyRemovedAtIso } : {}),
+        bazarr_legacy_translator_removed_at: legacyRemovedAtIso,
       };
       stateNeedsWrite = true;
     }

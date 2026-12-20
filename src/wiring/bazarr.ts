@@ -292,6 +292,11 @@ async function fetchExistingEnabledLanguages(
       "Unexpected response from /api/system/languages (expected array); aborting settings update.",
     );
   }
+  if (body.length === 0) {
+    throw new BazarrSettingsReadValidationError(
+      "Unexpected empty language inventory from /api/system/languages; aborting settings update.",
+    );
+  }
   const codes: string[] = [];
   for (const row of body) {
     if (!row || typeof row !== "object" || Array.isArray(row)) {
@@ -474,21 +479,36 @@ export async function findLegacyTranslatorNotice(
   if (!body || !Array.isArray(body.data)) {
     throw new Error("GET /api/system/announcements returned an invalid payload");
   }
+  // Validate every announcement row across the entire payload before returning
+  // either a confirmation notice or null, so malformed objects never look empty.
+  let found: { token: string; text: string } | null = null;
   for (const raw of body.data) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       throw new Error("GET /api/system/announcements returned a malformed announcement row");
     }
-    const row = raw as AnnouncementRow;
+    const row = raw as Record<string, unknown>;
+    if (typeof row.text !== "string" || row.text.trim().length === 0) {
+      throw new Error("GET /api/system/announcements returned a row without valid text");
+    }
+    if (
+      row.action !== undefined &&
+      row.action !== null &&
+      (typeof row.action !== "string" || row.action.trim().length === 0)
+    ) {
+      throw new Error("GET /api/system/announcements returned a row with invalid action type");
+    }
     if (row.action === "confirm_legacy_translator_stopped") {
       if (typeof row.action_token !== "string" || !ACTION_TOKEN_HEX_RE.test(row.action_token)) {
         throw new Error(
           "GET /api/system/announcements returned confirm_legacy_translator_stopped with invalid action_token",
         );
       }
-      return { token: row.action_token, text: typeof row.text === "string" ? row.text : "" };
+      if (!found) {
+        found = { token: row.action_token, text: row.text };
+      }
     }
   }
-  return null;
+  return found;
 }
 
 // When upgrading a pre-2.8 arrstack install whose legacy ai-subtitle-translator

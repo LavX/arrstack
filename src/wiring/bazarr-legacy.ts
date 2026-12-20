@@ -190,9 +190,9 @@ export async function canClearLegacyConfirmOnNone(
   nowMs: number,
   execFn: LegacyExecFn = exec,
 ): Promise<boolean> {
-  if (!removedAtIso) return true;
+  if (!removedAtIso) return false;
   const removedAtMs = Date.parse(removedAtIso);
-  if (!Number.isFinite(removedAtMs)) return true;
+  if (!Number.isFinite(removedAtMs)) return false;
   if (nowMs - removedAtMs >= LEGACY_DRAIN_WATCH_CLEAR_MS) return true;
   const startedAtMs = await getBazarrContainerStartedAtMs(installDir, execFn);
   return startedAtMs !== null && startedAtMs >= removedAtMs;

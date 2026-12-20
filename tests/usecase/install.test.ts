@@ -265,7 +265,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       }
       if (u.endsWith("/api/system/announcements")) {
         const data = opts.token
-          ? [{ action: "confirm_legacy_translator_stopped", action_token: opts.token }]
+          ? [{ text: "AI translation is paused", action: "confirm_legacy_translator_stopped", action_token: opts.token }]
           : [];
         return new Response(JSON.stringify({ data }), { status: 200 });
       }
@@ -475,7 +475,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         return new Response(
           JSON.stringify({
             data: confirmAttempt < 2
-              ? [{ action: "confirm_legacy_translator_stopped", action_token: token }]
+              ? [{ text: "AI translation is paused", action: "confirm_legacy_translator_stopped", action_token: token }]
               : [],
           }),
           { status: 200 },
@@ -556,16 +556,112 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     expect(confirmAttempt).toBe(2);
     expect(readState(installDir)?.bazarr_legacy_translator_confirm_pending).toBeUndefined();
 
-    // Run 3: pending flag set with clean "none" window -> clears flag without getting stuck.
+    // Run 3: pending flag set WITHOUT removed_at stamps a conservative observation
+    // timestamp and does NOT fail open when StartedAt is earlier than observation.
+    const fixedNow3 = Date.parse("2026-12-20T13:00:00.000Z");
     const stateWithPending: State = {
       ...readState(installDir)!,
       bazarr_legacy_translator_confirm_pending: true,
     };
     await runInstall(stateWithPending, "AdminPass123!", () => {}, {
       ...deps,
-      execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      now: () => fixedNow3,
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("ps") && argv.includes("bazarr")) {
+          return { ok: true, code: 0, stdout: "bz-cid\n", stderr: "" };
+        }
+        if (argv[1] === "inspect") {
+          return { ok: true, code: 0, stdout: "2026-12-20T12:50:00.000Z\n", stderr: "" };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    expect(readState(installDir)?.bazarr_legacy_translator_confirm_pending).toBe(true);
+    expect(readState(installDir)?.bazarr_legacy_translator_removed_at).toBe("2026-12-20T13:00:00.000Z");
+
+    // Run 4: Bazarr StartedAt is AFTER removed_at -> clean "none" clears BOTH pending and removed_at.
+    await runInstall(readState(installDir)!, "AdminPass123!", () => {}, {
+      ...deps,
+      now: () => fixedNow3 + 10_000,
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("ps") && argv.includes("bazarr")) {
+          return { ok: true, code: 0, stdout: "bz-cid\n", stderr: "" };
+        }
+        if (argv[1] === "inspect") {
+          return { ok: true, code: 0, stdout: "2026-12-20T13:00:05.000Z\n", stderr: "" };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
     });
     expect(readState(installDir)?.bazarr_legacy_translator_confirm_pending).toBeUndefined();
+    expect(readState(installDir)?.bazarr_legacy_translator_removed_at).toBeUndefined();
+  });
+
+  test("runInstall enables a brand-new Bazarr on reconfigure without inheriting the 5-provider legacy baseline", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
+    dirs.push(installDir, storageDir);
+
+    // No prior Bazarr config.yaml (brand-new Bazarr turned on during reconfigure of finished install).
+    const installedIds: string[] = [];
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) return new Response(JSON.stringify([]), { status: 200 });
+      if (u.includes("/api/system/languages")) return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
+      if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) {
+        return new Response(
+          JSON.stringify({
+            entries: [
+              { source: "official", provider_id: "opensubtitles", version: "1.0.0", trusted: true },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({
+            data: installedIds.map((id) => ({ provider_id: id, state: "active", enabled: true })),
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+        const parsed = JSON.parse(String(init.body));
+        installedIds.push(parsed.provider_id);
+        return new Response(JSON.stringify({ job_id: 1 }), { status: 202 });
+      }
+      if (u.endsWith("/api/system/jobs?id=1")) {
+        return new Response(JSON.stringify({ data: [{ job_id: 1, status: "completed" }] }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    await runInstall(
+      makeState(installDir, storageDir, {
+        install_completed_at: "2026-12-19T00:00:00.000Z",
+        bazarr_providers_provisioned: undefined,
+      }),
+      "AdminPass123!",
+      () => {},
+      {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      },
+    );
+
+    // Brand-new Bazarr provisioned opensubtitles instead of skipping it under the legacy baseline.
+    expect(installedIds).toEqual(["opensubtitles"]);
+    expect(readState(installDir)?.bazarr_providers_provisioned).toEqual(["opensubtitles"]);
   });
 
   test("runInstall still rejects loudly on HTTP 401 in Bazarr language step (does not swallow auth errors)", async () => {

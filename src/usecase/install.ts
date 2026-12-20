@@ -686,10 +686,10 @@ export async function runInstall(
       ["docker", "compose", "-f", composeFile, "up", "-d", "--remove-orphans"],
       { timeoutMs: 120_000 }
     );
-    if (!result.ok) {
-      throw new Error(`docker compose up failed: ${result.stderr}`);
-    }
 
+    // Check captured legacy container removal even when `up` fails partially:
+    // Compose removes orphans before starting/recreating other services, so a
+    // downstream failure must not discard verified removal evidence.
     if (preLegacy.ok && preLegacy.containerIds.length > 0) {
       const removedOwnedLegacy = await verifyLegacyTranslatorContainersRemoved(
         installDir,
@@ -711,6 +711,10 @@ export async function runInstall(
           install_started_at: installStartedAt,
         });
       }
+    }
+
+    if (!result.ok) {
+      throw new Error(`docker compose up failed: ${result.stderr}`);
     }
 
     // If an existing Bazarr+ config.yaml was merged (e.g. admin password or
@@ -821,6 +825,22 @@ export async function runInstall(
 
     await runStep("Confirming Bazarr legacy translator migration", onStep, log, async () => {
       if (legacyConfirmPending && apiKeys["bazarr"]) {
+        // If pending state lacked a removal timestamp, stamp a conservative
+        // observation timestamp so clearing on "none" never fails open.
+        if (!legacyRemovedAtIso || !Number.isFinite(Date.parse(legacyRemovedAtIso))) {
+          legacyRemovedAtIso = new Date(d.now()).toISOString();
+          writeState(installDir, {
+            ...state,
+            bazarr_legacy_translator_confirm_pending: true,
+            bazarr_legacy_translator_removed_at: legacyRemovedAtIso,
+            ...(bazarrProvidersProvisioned
+              ? { bazarr_providers_provisioned: bazarrProvidersProvisioned }
+              : {}),
+            api_keys: apiKeys,
+            secrets,
+            install_started_at: installStartedAt,
+          });
+        }
         try {
           const confirmRes = await confirmLegacyTranslatorStopped({
             apiKey: apiKeys["bazarr"],
@@ -880,12 +900,19 @@ export async function runInstall(
   if (has("bazarr")) {
     const hubMode =
       Boolean(state.install_completed_at) || bazarrConfigMerged ? "update" : "install";
+    // Apply the legacy 5-provider baseline ONLY when upgrading a pre-existing
+    // Bazarr instance (install_completed_at + existing config.yaml merged);
+    // brand-new Bazarr instances enabled on reconfigure or resumed installs
+    // start with [] so missing defaults can still be provisioned.
+    const previouslyProvisioned =
+      bazarrProvidersProvisioned ??
+      (state.install_completed_at && bazarrConfigMerged ? undefined : []);
     await runStep("Installing Bazarr subtitle providers (Provider Hub)", onStep, log, async () => {
       try {
         const hubRes = await configureBazarrProviderHub({
           apiKey: apiKeys["bazarr"] ?? "",
           mode: hubMode,
-          previouslyProvisioned: bazarrProvidersProvisioned,
+          previouslyProvisioned,
           username: state.admin.username,
           password: adminPassword,
           log: (m) => log.info("provider-hub", m),

@@ -561,8 +561,24 @@ describe("configureBazarrProviderHub", () => {
     expect(providerStates.get("opensubtitles")).toEqual({ state: "active", enabled: false });
   });
 
-  test("fails closed with ZERO install or enable requests when GET /provider-hub/providers returns malformed inventory", async () => {
-    for (const badBody of [{}, { data: "nope" }, { data: [{ state: "active" }] }]) {
+  test("fails closed with ZERO install or enable requests when GET /provider-hub/providers returns malformed or contradictory inventory", async () => {
+    const badBodies: unknown[] = [
+      {},
+      { data: "nope" },
+      { data: [{ state: "active" }] },
+      // Contradictory duplicate IDs (removed followed by failed) must be rejected.
+      {
+        data: [
+          { provider_id: "opensubtitles", state: "removed", enabled: false },
+          { provider_id: "opensubtitles", state: "failed", enabled: false },
+        ],
+      },
+      // Invalid state value.
+      { data: [{ provider_id: "opensubtitles", state: "corrupted", enabled: true }] },
+      // Non-boolean enabled value.
+      { data: [{ provider_id: "opensubtitles", state: "active", enabled: "false" }] },
+    ];
+    for (const badBody of badBodies) {
       let mutations = 0;
       globalThis.fetch = (async (url: any, init: any = {}) => {
         const u = String(url);
@@ -580,7 +596,7 @@ describe("configureBazarrProviderHub", () => {
 
       await expect(
         configureBazarrProviderHub({ apiKey: "K", mode: "update", base: "http://bz.test" }),
-      ).rejects.toThrow(/malformed|provider_id/);
+      ).rejects.toThrow(/malformed|provider_id|duplicate|invalid state|non-boolean/);
       expect(mutations).toBe(0);
     }
   });

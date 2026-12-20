@@ -163,6 +163,43 @@ describe("bazarr config.yaml", () => {
     expect(merged).toContain("secrets_encryption_key: fernet-xyz");
   });
 
+  test("decrypts Bazarr+ 2.8+ Fernet enc:v1: auth.apikey using general.secrets_encryption_key", () => {
+    // Generated with Python cryptography.fernet.Fernet using Bazarr+'s exact KDF:
+    // master = "test-master-key-for-bazarr-283", plaintext = "user-rotated-api-key-9876543210".
+    const fernetToken =
+      "enc:v1:gAAAAABrJ9ltT3o92aJaZZGmYy3LlkC2EXw1ax78e7CKVBNos8Rx8IXgpHskrnESgygna_2Cto3UCmLcASv17UkNTKIOwdgNBXAaA389N_0dZMlw041nxPk=";
+    const yaml = [
+      "auth:",
+      `  apikey: ${fernetToken}`,
+      "general:",
+      "  secrets_encryption_key: test-master-key-for-bazarr-283",
+      "",
+    ].join("\n");
+    expect(readExistingBazarrApiKey(yaml)).toBe("user-rotated-api-key-9876543210");
+
+    // Wrong master key -> undefined (never returns raw ciphertext).
+    const wrongMaster = yaml.replace(
+      "test-master-key-for-bazarr-283",
+      "different-master-key",
+    );
+    expect(readExistingBazarrApiKey(wrongMaster)).toBeUndefined();
+
+    // Tampered token (both real HMAC byte flip and non-canonical padding bit) -> undefined.
+    const tampered = yaml.replace("41nxPk=", "41nxAk=");
+    expect(readExistingBazarrApiKey(tampered)).toBeUndefined();
+    const tamperedPad = yaml.replace("41nxPk=", "41nxPl=");
+    expect(readExistingBazarrApiKey(tamperedPad)).toBeUndefined();
+
+    // Legacy URLSafeSerializer payload -> undefined.
+    const legacy = [
+      "auth:",
+      "  apikey: enc:v1:eyJzZWNyZXQiOiJmb28ifQ.deadbeef",
+      "general:",
+      "  secrets_encryption_key: test-master-key-for-bazarr-283",
+    ].join("\n");
+    expect(readExistingBazarrApiKey(legacy)).toBeUndefined();
+  });
+
   test("drops the legacy 2.7 ai-subtitle-translator sidecar block (in-process in 2.8+)", () => {
     const output = renderBazarrConfig(opts);
     expect(output).not.toContain("ai-subtitle-translator");

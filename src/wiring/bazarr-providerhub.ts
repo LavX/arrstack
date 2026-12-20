@@ -270,13 +270,24 @@ export async function configureBazarrProviderHub(opts: ProviderHubOptions): Prom
         continue;
       }
 
-      // Treat "active", "staged" (pending-restart update), or legacy undefined
-      // state as already installed.
+      // Treat "active", "staged" (pending-restart update), "draining", or legacy
+      // undefined state as already installed.
       const alreadyInstalled =
         existing !== undefined &&
         (existing.state === undefined ||
           existing.state === "active" ||
-          existing.state === "staged");
+          existing.state === "staged" ||
+          existing.state === "draining");
+
+      if (
+        existing &&
+        (existing.state === "pending" ||
+          existing.state === "installing" ||
+          existing.state === "running")
+      ) {
+        log(`Provider Hub: ${target.id} is already installing (${existing.state}); skipping`);
+        continue;
+      }
 
       if (alreadyInstalled) {
         // In update/reconfigure mode, never re-enable user-disabled providers
@@ -485,6 +496,18 @@ async function establishConfirmedSession(
   return extraHeaders;
 }
 
+const VALID_PROVIDER_STATES = new Set([
+  "active",
+  "staged",
+  "failed",
+  "removed",
+  "installing",
+  "pending",
+  "running",
+  "draining",
+  "retired",
+]);
+
 async function listProviderRows(
   base: string,
   headers: Record<string, string>,
@@ -512,6 +535,18 @@ async function listProviderRows(
           : "";
     if (!id) {
       throw new Error("list providers returned entry without provider_id");
+    }
+    if (map.has(id)) {
+      throw new Error(`list providers returned duplicate provider_id '${id}'`);
+    }
+    if (
+      row.state !== undefined &&
+      (typeof row.state !== "string" || !VALID_PROVIDER_STATES.has(row.state))
+    ) {
+      throw new Error(`list providers returned invalid state for '${id}'`);
+    }
+    if (row.enabled !== undefined && typeof row.enabled !== "boolean") {
+      throw new Error(`list providers returned non-boolean enabled flag for '${id}'`);
     }
     map.set(id, row);
   }

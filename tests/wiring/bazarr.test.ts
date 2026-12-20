@@ -2,6 +2,7 @@ import { describe, expect, test, afterEach } from "bun:test";
 import {
   configureBazarrLanguages,
   confirmLegacyTranslatorStopped,
+  waitForBazarrApiReady,
 } from "../../src/wiring/bazarr.js";
 
 describe("configureBazarrLanguages", () => {
@@ -241,6 +242,21 @@ describe("configureBazarrLanguages", () => {
       expect(settingsPostCount).toBe(0);
     }
   });
+
+  test("waitForBazarrApiReady fails fast after 3 consecutive HTTP 401 rejections instead of burning full timeout", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      return new Response("Unauthorized", { status: 401 });
+    }) as any;
+
+    const start = Date.now();
+    await expect(
+      waitForBazarrApiReady("http://bz.test", "WRONG", 30_000, 10),
+    ).rejects.toThrow(/3 consecutive HTTP 401/);
+    expect(calls).toBe(3);
+    expect(Date.now() - start).toBeLessThan(1000);
+  });
 });
 
 describe("confirmLegacyTranslatorStopped", () => {
@@ -369,5 +385,70 @@ describe("confirmLegacyTranslatorStopped", () => {
     expect(result).toBe("none");
     expect(calls).toBeLessThanOrEqual(2);
     expect(elapsed).toBeLessThan(200);
+  });
+
+  test("retries transient 503 during polling and succeeds once Bazarr+ responds", async () => {
+    let polls = 0;
+    globalThis.fetch = (async (url: any) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/announcements")) {
+        polls += 1;
+        if (polls === 1) return new Response("booting", { status: 503 });
+        return new Response(
+          JSON.stringify({
+            data: [{ action: "confirm_legacy_translator_stopped", action_token: TOKEN }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/api/system/announcements/legacy-translator-stopped")) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as any;
+
+    const res = await confirmLegacyTranslatorStopped({
+      apiKey: "K",
+      base: "http://bz.test",
+      pollTimeoutMs: 500,
+      pollIntervalMs: 5,
+    });
+    expect(res).toBe("confirmed");
+    expect(polls).toBe(2);
+  });
+
+  test("enforces the total deadline through the confirmation POST (aborts delayed POST)", async () => {
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/announcements")) {
+        return new Response(
+          JSON.stringify({
+            data: [{ action: "confirm_legacy_translator_stopped", action_token: TOKEN }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/api/system/announcements/legacy-translator-stopped")) {
+        return await new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => resolve(new Response(null, { status: 204 })), 500);
+          init.signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            reject(init.signal.reason ?? new Error("aborted"));
+          });
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as any;
+
+    const start = Date.now();
+    await expect(
+      confirmLegacyTranslatorStopped({
+        apiKey: "K",
+        base: "http://bz.test",
+        pollTimeoutMs: 40,
+        pollIntervalMs: 5,
+      }),
+    ).rejects.toThrow();
+    expect(Date.now() - start).toBeLessThan(250);
   });
 });

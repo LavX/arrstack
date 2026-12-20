@@ -1,8 +1,9 @@
 import { test, expect, afterEach } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import { runUpdate, type UpdateDeps } from "../../src/usecase/update.js";
+import { normalizeComposeProjectName } from "../../src/wiring/bazarr-legacy.js";
 import { writeState, readState } from "../../src/state/store.js";
 import type { State } from "../../src/state/schema.js";
 
@@ -368,6 +369,43 @@ test("runUpdate captures a user-rotated plaintext Bazarr API key before deploy e
   expect(readState(dir)?.api_keys["bazarr"]).toBe("rotated-live-key");
 });
 
+test("runUpdate decrypts a Fernet-encrypted UI-rotated Bazarr API key from config.yaml", async () => {
+  const dir = makeInstallDir(true, false);
+  const bzCfgDir = join(dir, "config", "bazarr", "config");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(bzCfgDir, { recursive: true });
+  const fernetToken =
+    "enc:v1:gAAAAABrJ9ltT3o92aJaZZGmYy3LlkC2EXw1ax78e7CKVBNos8Rx8IXgpHskrnESgygna_2Cto3UCmLcASv17UkNTKIOwdgNBXAaA389N_0dZMlw041nxPk=";
+  writeFileSync(
+    join(bzCfgDir, "config.yaml"),
+    `auth:\n  apikey: ${fernetToken}\ngeneral:\n  secrets_encryption_key: test-master-key-for-bazarr-283\n`,
+  );
+  writeState(dir, {
+    ...VALID_STATE,
+    install_dir: dir,
+    services_enabled: ["bazarr", "flaresolverr"],
+    api_keys: { bazarr: "stale-state-key" },
+  });
+  let seenKey = "";
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: any, init: any = {}) => {
+    const u = String(url);
+    seenKey = init?.headers?.["X-API-KEY"] ?? seenKey;
+    if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+    if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  }) as any;
+  try {
+    const { deps } = makeDeps();
+    await silently(() => runUpdate(dir, deps));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  expect(seenKey).toBe("user-rotated-api-key-9876543210");
+  expect(readState(dir)?.api_keys["bazarr"]).toBe("user-rotated-api-key-9876543210");
+});
+
 test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verified container ownership and persists retry pending flag", async () => {
   const token = "abcdef0123456789abcdef0123456789";
 
@@ -407,10 +445,11 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verifie
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
         if (argv[1] === "ps" && argv.includes("label=com.docker.compose.service=ai-subtitle-translator") && !upRan) {
+          const proj = normalizeComposeProjectName(basename(ownedDir));
           return {
             ok: true,
             code: 0,
-            stdout: `ctr-legacy-1\tarrstack\tai-subtitle-translator\t${ownedDir}\n`,
+            stdout: `ctr-legacy-1\t${proj}\tai-subtitle-translator\t${ownedDir}\n`,
             stderr: "",
           };
         }
@@ -497,10 +536,11 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verifie
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
         if (argv[1] === "ps" && argv.includes("label=com.docker.compose.service=ai-subtitle-translator") && !retryUpRan) {
+          const proj = normalizeComposeProjectName(basename(retryDir));
           return {
             ok: true,
             code: 0,
-            stdout: `ctr-retry-1\tarrstack\tai-subtitle-translator\t${retryDir}\n`,
+            stdout: `ctr-retry-1\t${proj}\tai-subtitle-translator\t${retryDir}\n`,
             stderr: "",
           };
         }

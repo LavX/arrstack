@@ -254,6 +254,22 @@ async function waitBrieflyForBazarrPing(timeoutMs: number): Promise<void> {
   }
 }
 
+async function probeStoredBazarrApiKey(
+  apiKey: string,
+): Promise<"valid" | "rejected" | "unreachable"> {
+  try {
+    const res = await fetch("http://localhost:6767/api/system/status", {
+      headers: { "X-API-KEY": apiKey },
+      signal: AbortSignal.timeout(2000),
+    });
+    if (res.status === 200) return "valid";
+    if (res.status === 401 || res.status === 403) return "rejected";
+    return "unreachable";
+  } catch {
+    return "unreachable";
+  }
+}
+
 export async function runInstall(
   rawState: State,
   adminPassword: string,
@@ -276,7 +292,6 @@ export async function runInstall(
   let bazarrConfigMerged = false;
   let bazarrConfigMergedAtMs = 0;
   let legacyConfirmPending = Boolean(state.bazarr_legacy_translator_confirm_pending);
-  let removedOwnedLegacy = false;
 
   mkdirSync(installDir, { recursive: true });
   const log = createLogger(logPath);
@@ -472,22 +487,39 @@ export async function runInstall(
         existingBazarrYaml !== undefined && hasEncryptedBazarrApiKey(existingBazarrYaml);
       let forceApiKey = false;
       if (existingBazarrApiKey) {
-        // Prefer an existing plaintext auth.apikey in config.yaml over a
-        // potentially stale key in state.json (e.g. rotated by the user).
+        // Prefer the live key from config.yaml (plaintext or decrypted Fernet
+        // enc:v1:...) over a potentially stale key in state.json so a key
+        // rotated in the Bazarr+ UI is adopted, never overwritten.
         apiKeys["bazarr"] = existingBazarrApiKey;
       } else if (existingKeyEncrypted) {
-        // Bazarr+ 2.8+ encrypts auth.apikey as enc:v1:... on first boot, so we
-        // cannot verify whether it was rotated in the UI. Write the installer's
-        // known key (or mint one if missing) so post-deploy wiring stays
-        // authenticated; Bazarr+ reloads and re-encrypts it on restart.
+        // config.yaml holds ciphertext that could not be decrypted locally
+        // (e.g. legacy URLSafeSerializer or missing secrets_encryption_key).
+        // Never resurrect a potentially revoked stored key: validate it against
+        // the running API first, and only mint a brand-new key if rejected or
+        // absent.
         if (!apiKeys["bazarr"]) {
           apiKeys["bazarr"] = generateApiKey();
+          forceApiKey = true;
+          log.info(
+            "bazarr-config",
+            "minted fresh Bazarr API key to replace undecryptable ciphertext (state had no stored key)",
+          );
+        } else {
+          const probe = await probeStoredBazarrApiKey(apiKeys["bazarr"]);
+          if (probe === "rejected") {
+            apiKeys["bazarr"] = generateApiKey();
+            forceApiKey = true;
+            log.warn(
+              "bazarr-config",
+              "stored Bazarr API key was rejected by the running API while config.yaml ciphertext could not be decrypted; minted a fresh replacement key instead of restoring the rejected key",
+            );
+          } else if (probe === "unreachable") {
+            log.warn(
+              "bazarr-config",
+              "preserving undecryptable encrypted auth.apikey in config.yaml because Bazarr+ is not reachable to verify the stored key",
+            );
+          }
         }
-        forceApiKey = true;
-        log.info(
-          "bazarr-config",
-          "synchronized encrypted auth.apikey in config.yaml with installer key (any UI-rotated key is reset to the installer key)",
-        );
       } else if (!apiKeys["bazarr"]) {
         apiKeys["bazarr"] = generateApiKey();
         forceApiKey = existingBazarrYaml !== undefined;
@@ -651,7 +683,7 @@ export async function runInstall(
     }
 
     if (preLegacy.ok && preLegacy.containerIds.length > 0) {
-      removedOwnedLegacy = await verifyLegacyTranslatorContainersRemoved(
+      const removedOwnedLegacy = await verifyLegacyTranslatorContainersRemoved(
         installDir,
         preLegacy.containerIds,
         d.execFn,
@@ -765,25 +797,42 @@ export async function runInstall(
   // so the activeProfileId=1 and activeDirectory exist on the arr side).
   // Moved to run after Sonarr/Radarr configuration below.
 
-  // Step 12b2: Bazarr languages + default profile. When this compose project
-  // owned and just removed ai-subtitle-translator, also poll briefly and
-  // confirm the legacy-translator-stopped notice so AI translation resumes.
+  // Step 12b2: Bazarr languages + default profile. Kept non-fatal on strict
+  // read-validation rejects so zero POSTs are made without aborting the rest
+  // of the install or skipping legacy confirmation below.
   if (has("bazarr")) {
     await runStep("Configuring Bazarr languages and profile", onStep, log, async () => {
-      await configureBazarrLanguages({
-        apiKey: apiKeys["bazarr"] ?? "",
-        languages: state.subtitle_languages,
-      });
+      try {
+        await configureBazarrLanguages({
+          apiKey: apiKeys["bazarr"] ?? "",
+          languages: state.subtitle_languages,
+        });
+      } catch (err) {
+        log.warn(
+          "bazarr-languages",
+          `skipped language/profile update (existing settings untouched): ${(err as Error).message}`,
+        );
+      }
+    });
+
+    await runStep("Confirming Bazarr legacy translator migration", onStep, log, async () => {
       if (legacyConfirmPending && apiKeys["bazarr"]) {
         try {
           const confirmRes = await confirmLegacyTranslatorStopped({
             apiKey: apiKeys["bazarr"],
-            pollTimeoutMs: removedOwnedLegacy ? d.legacyConfirmTimeoutMs : 0,
+            pollTimeoutMs: d.legacyConfirmTimeoutMs,
             pollIntervalMs: d.legacyConfirmIntervalMs,
             log: (m) => log.info("bazarr-migration", m),
           });
-          if (confirmRes === "confirmed") {
+          if (confirmRes === "confirmed" || confirmRes === "none") {
             legacyConfirmPending = false;
+            const { bazarr_legacy_translator_confirm_pending: _cleared, ...restState } = state;
+            writeState(installDir, {
+              ...restState,
+              api_keys: apiKeys,
+              secrets,
+              install_started_at: installStartedAt,
+            });
           }
         } catch (err) {
           log.warn("bazarr-migration", `legacy translator confirm skipped: ${(err as Error).message}`);

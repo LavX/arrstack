@@ -76,6 +76,7 @@ export async function waitForBazarrApiReady(
 ): Promise<void> {
   const start = Date.now();
   let lastStatus = 0;
+  let consecutiveAuthRejections = 0;
   while (Date.now() - start < timeoutMs) {
     try {
       const r = await fetch(`${base}/api/system/status`, {
@@ -84,8 +85,20 @@ export async function waitForBazarrApiReady(
       });
       if (r.ok) return;
       lastStatus = r.status;
-    } catch {
-      /* retry */
+      if (r.status === 401 || r.status === 403) {
+        consecutiveAuthRejections += 1;
+        if (consecutiveAuthRejections >= 3) {
+          throw new Error(
+            `Bazarr API rejected the configured key (${consecutiveAuthRejections} consecutive HTTP ${r.status} responses). ` +
+              `Check that the api key matches installDir/config/bazarr/config/config.yaml.`,
+          );
+        }
+      } else {
+        consecutiveAuthRejections = 0;
+      }
+    } catch (err) {
+      if (consecutiveAuthRejections >= 3) throw err;
+      consecutiveAuthRejections = 0;
     }
     await new Promise((r) => setTimeout(r, intervalMs));
   }
@@ -391,25 +404,51 @@ export async function confirmLegacyTranslatorStopped(
   const pollIntervalMs = opts.pollIntervalMs ?? 2000;
 
   let notice: { token: string; text: string } | null = null;
-  if (pollTimeoutMs <= 0) {
+  const deadline = pollTimeoutMs > 0 ? Date.now() + pollTimeoutMs : null;
+
+  if (deadline === null) {
     notice = await findLegacyTranslatorNotice(base, opts.apiKey, REQ_TIMEOUT_MS);
   } else {
-    const deadline = Date.now() + pollTimeoutMs;
+    let lastError: Error | null = null;
+    let sawCleanEmpty = false;
     while (!notice) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
-      notice = await findLegacyTranslatorNotice(
-        base,
-        opts.apiKey,
-        Math.min(REQ_TIMEOUT_MS, remaining),
-      );
-      if (notice) break;
+      try {
+        notice = await findLegacyTranslatorNotice(
+          base,
+          opts.apiKey,
+          Math.min(REQ_TIMEOUT_MS, remaining),
+        );
+        if (notice) break;
+        sawCleanEmpty = true;
+        lastError = null;
+      } catch (err) {
+        const e = err instanceof Error ? err : new Error(String(err));
+        // Fail fast on authentication errors rather than spinning until deadline.
+        if (/\bHTTP (401|403)\b/.test(e.message)) {
+          throw e;
+        }
+        lastError = e;
+      }
       const sleepMs = Math.min(pollIntervalMs, deadline - Date.now());
       if (sleepMs <= 0) break;
       await new Promise((r) => setTimeout(r, sleepMs));
     }
+    if (!notice && lastError && !sawCleanEmpty) {
+      throw lastError;
+    }
   }
   if (!notice) return "none";
+
+  let postTimeoutMs = REQ_TIMEOUT_MS;
+  if (deadline !== null) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error("Bazarr legacy-translator confirmation exceeded its total deadline before POST");
+    }
+    postTimeoutMs = Math.min(REQ_TIMEOUT_MS, remaining);
+  }
 
   const form = new URLSearchParams({ notice: notice.token });
   const res = await fetch(`${base}/api/system/announcements/legacy-translator-stopped`, {
@@ -419,7 +458,7 @@ export async function confirmLegacyTranslatorStopped(
       "Content-Type": "application/x-www-form-urlencoded",
     },
     body: form.toString(),
-    signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
+    signal: AbortSignal.timeout(Math.max(1, postTimeoutMs)),
   });
 
   if (res.status === 204 || res.ok) {

@@ -298,11 +298,11 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
         try {
           const confirmRes = await confirmLegacyTranslatorStopped({
             apiKey: bazarrApiKey,
-            pollTimeoutMs: removedOwnedLegacy ? d.legacyConfirmTimeoutMs : 0,
+            pollTimeoutMs: d.legacyConfirmTimeoutMs,
             pollIntervalMs: d.legacyConfirmIntervalMs,
             log: (m) => logAndEcho(`[update]   ${m}`),
           });
-          if (confirmRes === "confirmed") {
+          if (confirmRes === "confirmed" || confirmRes === "none") {
             const { bazarr_legacy_translator_confirm_pending: _cleared, ...rest } = activeState;
             activeState = rest;
             legacyConfirmPending = false;

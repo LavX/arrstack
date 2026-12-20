@@ -1,3 +1,4 @@
+import { createDecipheriv, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import YAML from "yaml";
 import { renderFile } from "./engine.js";
 
@@ -15,8 +16,8 @@ export interface BazarrConfigOptions {
 }
 
 export interface MergeBazarrConfigOptions {
-  // Force-write auth.apikey (used when state.json lacks the plaintext key and
-  // config.yaml only holds an enc:v1:... ciphertext we cannot send as X-API-KEY).
+  // Force-write auth.apikey (used only when an undecryptable ciphertext must be
+  // replaced with a newly minted key, never to resurrect a revoked key).
   forceApiKey?: boolean;
   // Sync auth.username and auth.password when auth is enabled (non-null) so an
   // admin password rotation during reconfigure keeps Bazarr+ in sync with
@@ -27,9 +28,64 @@ export interface MergeBazarrConfigOptions {
 // Bazarr+ 2.8+ encrypts stored secrets in config.yaml with a versioned prefix
 // (e.g. "enc:v1:..."). Those ciphertexts cannot be used directly as X-API-KEY.
 const ENCRYPTED_SECRET_RE = /^enc:v\d+:/;
+const FERNET_PREFIX = "enc:v1:";
+const URLSAFE_B64_RE = /^[A-Za-z0-9_-]+=*$/;
 
 export function isEncryptedBazarrSecret(value: unknown): boolean {
   return typeof value === "string" && ENCRYPTED_SECRET_RE.test(value.trim());
+}
+
+// Decrypt a Bazarr+ 2.8+ Fernet secret ("enc:v1:<urlsafe-b64 token>") using
+// general.secrets_encryption_key, matching bazarr/secret_store/crypto.py:
+//   derived_key = sha256(master_key.utf8)
+//   signing_key = derived_key[0:16]
+//   encryption_key = derived_key[16:32]
+//   token = version(0x80, 1B) || timestamp(8B) || iv(16B) || aes128cbc_ct(>=16B) || hmac_sha256(32B)
+// Returns undefined on any verification/decryption failure (tampered token,
+// wrong master key, or legacy URLSafeSerializer payload).
+export function decryptBazarrFernetSecret(
+  value: string,
+  masterKey: string,
+): string | undefined {
+  const trimmed = value.trim();
+  if (!trimmed.startsWith(FERNET_PREFIX) || !masterKey) return undefined;
+  const tokenText = trimmed.slice(FERNET_PREFIX.length);
+  if (!tokenText || !URLSAFE_B64_RE.test(tokenText)) return undefined;
+
+  try {
+    const stdB64 = tokenText.replace(/-/g, "+").replace(/_/g, "/");
+    if (stdB64.length % 4 === 1) return undefined;
+    const padded = stdB64 + "=".repeat((4 - (stdB64.length % 4)) % 4);
+    const raw = Buffer.from(padded, "base64");
+    if (raw.toString("base64") !== padded) return undefined;
+    // Minimum Fernet token: 1 (ver) + 8 (ts) + 16 (iv) + 16 (1 AES block) + 32 (HMAC) = 73 bytes.
+    if (raw.length < 73 || raw[0] !== 0x80) return undefined;
+
+    const ciphertextLen = raw.length - 25 - 32;
+    if (ciphertextLen <= 0 || ciphertextLen % 16 !== 0) return undefined;
+
+    const derived = createHash("sha256").update(masterKey, "utf-8").digest();
+    const signingKey = derived.subarray(0, 16);
+    const encryptionKey = derived.subarray(16, 32);
+
+    const signedPart = raw.subarray(0, raw.length - 32);
+    const mac = raw.subarray(raw.length - 32);
+    const expectedMac = createHmac("sha256", signingKey).update(signedPart).digest();
+    if (mac.length !== expectedMac.length || !timingSafeEqual(mac, expectedMac)) {
+      return undefined;
+    }
+
+    const iv = raw.subarray(9, 25);
+    const ciphertext = raw.subarray(25, raw.length - 32);
+    const decipher = createDecipheriv("aes-128-cbc", encryptionKey, iv);
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()])
+      .toString("utf-8")
+      .trim();
+    if (!plaintext || isEncryptedBazarrSecret(plaintext)) return undefined;
+    return plaintext;
+  } catch {
+    return undefined;
+  }
 }
 
 export function renderBazarrConfig(opts: BazarrConfigOptions): string {
@@ -42,17 +98,27 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
-// Read plaintext auth.apikey from an existing Bazarr+ config.yaml.
-// Ignores Bazarr+ 2.8+ encrypted ciphertext (enc:v1:...) so ciphertext is never
-// adopted as an HTTP X-API-KEY header.
+// Read auth.apikey from an existing Bazarr+ config.yaml. Supports both
+// plaintext keys and Bazarr+ 2.8+ Fernet-encrypted keys ("enc:v1:...") when
+// general.secrets_encryption_key is present. Never returns raw ciphertext.
 export function readExistingBazarrApiKey(existingYaml: string): string | undefined {
   try {
-    const parsed = YAML.parse(existingYaml) as { auth?: { apikey?: unknown } } | null;
+    const parsed = YAML.parse(existingYaml) as {
+      auth?: { apikey?: unknown };
+      general?: { secrets_encryption_key?: unknown };
+    } | null;
     const key = parsed?.auth?.apikey;
     if (typeof key !== "string") return undefined;
     const trimmed = key.trim();
-    if (!trimmed || isEncryptedBazarrSecret(trimmed)) return undefined;
-    return trimmed;
+    if (!trimmed) return undefined;
+    if (!isEncryptedBazarrSecret(trimmed)) {
+      return trimmed;
+    }
+    const masterKey = parsed?.general?.secrets_encryption_key;
+    if (typeof masterKey !== "string" || !masterKey.trim()) {
+      return undefined;
+    }
+    return decryptBazarrFernetSecret(trimmed, masterKey);
   } catch {
     return undefined;
   }

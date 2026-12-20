@@ -1,6 +1,6 @@
 import { describe, test, expect, afterEach } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   getHostIp,
@@ -11,6 +11,7 @@ import {
   type StepUpdate,
 } from "../../src/usecase/install.js";
 import { readState } from "../../src/state/store.js";
+import { normalizeComposeProjectName } from "../../src/wiring/bazarr-legacy.js";
 import type { State } from "../../src/state/schema.js";
 
 // Import the unexported runStep via a local re-implementation for isolation
@@ -287,22 +288,24 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     }) as any;
   }
 
-  test("reconfigure syncs encrypted auth.apikey, uses update hub mode, skips restart when container started after merge, and runs OCI cleanup", async () => {
+  test("reconfigure decrypts Fernet-encrypted UI-rotated auth.apikey (preserving it), uses update hub mode, skips restart when container started after merge, and runs OCI cleanup", async () => {
     const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
     const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
     dirs.push(installDir, storageDir);
 
-    // Existing 2.8+ config.yaml with encrypted auth.apikey and secrets_encryption_key.
+    // Existing 2.8+ config.yaml with a real Fernet-encrypted UI-rotated auth.apikey.
+    const fernetToken =
+      "enc:v1:gAAAAABrJ9ltT3o92aJaZZGmYy3LlkC2EXw1ax78e7CKVBNos8Rx8IXgpHskrnESgygna_2Cto3UCmLcASv17UkNTKIOwdgNBXAaA389N_0dZMlw041nxPk=";
     const bzCfgDir = join(installDir, "config", "bazarr", "config");
     mkdirSync(bzCfgDir, { recursive: true });
     writeFileSync(
       join(bzCfgDir, "config.yaml"),
       [
         "auth:",
-        "  apikey: enc:v1:ui-rotated-ciphertext",
+        `  apikey: ${fernetToken}`,
         "  type: form",
         "general:",
-        "  secrets_encryption_key: keep-fernet-key",
+        "  secrets_encryption_key: test-master-key-for-bazarr-283",
         "",
       ].join("\n"),
       { mode: 0o644 },
@@ -357,12 +360,14 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       deps,
     );
 
-    // Installer key was forced into config.yaml (overriding enc:v1: ciphertext) while preserving fernet key.
+    // UI-rotated Fernet key was decrypted, adopted into state.json, and NOT overwritten in config.yaml.
     const cfgTxt = readFileSync(join(bzCfgDir, "config.yaml"), "utf-8");
-    expect(cfgTxt).toContain("apikey: state-bazarr-key");
-    expect(cfgTxt).toContain("secrets_encryption_key: keep-fernet-key");
+    expect(cfgTxt).toContain(fernetToken);
+    expect(cfgTxt).not.toContain("state-bazarr-key");
+    expect(cfgTxt).toContain("secrets_encryption_key: test-master-key-for-bazarr-283");
     expect(statSync(join(bzCfgDir, "config.yaml")).mode & 0o777).toBe(0o600);
-    expect(seenStatusKey).toBe("state-bazarr-key");
+    expect(seenStatusKey).toBe("user-rotated-api-key-9876543210");
+    expect(readState(installDir)?.api_keys["bazarr"]).toBe("user-rotated-api-key-9876543210");
 
     // Reconfigure used mode="update", so disabled opensubtitles was NOT patched.
     expect(patchCount).toBe(0);
@@ -374,7 +379,64 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     expect(dockerCalls.some((c) => c.join(" ") === "docker rm -f oci-ctr-1")).toBe(true);
   });
 
-  test("reconfigure restarts bazarr when container started BEFORE merge, mints key when missing, and confirms verified legacy container removal", async () => {
+  test("reconfigure never resurrects a rejected stored key when ciphertext cannot be decrypted (mints fresh key instead)", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
+    dirs.push(installDir, storageDir);
+
+    const bzCfgDir = join(installDir, "config", "bazarr", "config");
+    mkdirSync(bzCfgDir, { recursive: true });
+    writeFileSync(
+      join(bzCfgDir, "config.yaml"),
+      "auth:\n  apikey: enc:v1:undecryptable-legacy-token\n  type: form\n",
+      { mode: 0o600 },
+    );
+
+    let firstProbe = true;
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) {
+        // Pre-merge probe rejects the revoked stored key with 401; post-restart accepts the newly minted key.
+        if (firstProbe && init?.headers?.["X-API-KEY"] === "revoked-old-key") {
+          firstProbe = false;
+          return new Response("Unauthorized", { status: 401 });
+        }
+        return new Response("{}", { status: 200 });
+      }
+      if (u.endsWith("/api/system/languages/profiles")) return new Response(JSON.stringify([]), { status: 200 });
+      if (u.includes("/api/system/languages")) return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
+      if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      if (u.endsWith("/api/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+      if (u.endsWith("/api/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    const deps: Partial<InstallDeps> = {
+      getHostIpFn: async () => "127.0.0.1",
+      waitForHealthFn: async () => {},
+      legacyConfirmTimeoutMs: 20,
+      legacyConfirmIntervalMs: 5,
+      bazarrPingWaitMs: 20,
+      execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+    };
+
+    await runInstall(
+      makeState(installDir, storageDir, { api_keys: { bazarr: "revoked-old-key" } }),
+      "AdminPass123!",
+      () => {},
+      deps,
+    );
+
+    const finalKey = readState(installDir)?.api_keys["bazarr"];
+    expect(finalKey).toMatch(/^[0-9a-f]{32}$/);
+    expect(finalKey).not.toBe("revoked-old-key");
+    const cfgTxt = readFileSync(join(bzCfgDir, "config.yaml"), "utf-8");
+    expect(cfgTxt).toContain(`apikey: ${finalKey}`);
+    expect(cfgTxt).not.toContain("revoked-old-key");
+  });
+
+  test("reconfigure restarts bazarr when StartedAt is unreadable (after ping), keeps pending flag on confirm failure, and clears on retry or clean none", async () => {
     const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
     const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
     dirs.push(installDir, storageDir);
@@ -388,22 +450,57 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     );
 
     const token = "11112222333344445555666677778888";
-    let confirmedBody = "";
-    mockBazarrFetch({
-      token,
-      onConfirm: (b) => { confirmedBody = b; },
-    });
+    let pingHits = 0;
+    let confirmAttempt = 0;
+    let languageReadBad = true;
+    globalThis.fetch = (async (url: any) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/ping")) {
+        pingHits += 1;
+        return new Response("pong", { status: 200 });
+      }
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) {
+        // First run returns malformed profile to prove language error does NOT abort install or skip confirm!
+        return languageReadBad
+          ? new Response(JSON.stringify([{ profileId: 1, name: "Bad", items: null }]), { status: 200 })
+          : new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (u.includes("/api/system/languages")) {
+        return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      }
+      if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
+      if (u.endsWith("/api/system/announcements")) {
+        return new Response(
+          JSON.stringify({
+            data: confirmAttempt < 2
+              ? [{ action: "confirm_legacy_translator_stopped", action_token: token }]
+              : [],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/api/system/announcements/legacy-translator-stopped")) {
+        confirmAttempt += 1;
+        // First attempt gets 409 (still active) -> pending flag must remain true!
+        return confirmAttempt === 1
+          ? new Response("still active", { status: 409 })
+          : new Response(null, { status: 204 });
+      }
+      if (u.endsWith("/api/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+      if (u.endsWith("/api/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      return new Response("{}", { status: 200 });
+    }) as any;
 
     const dockerCalls: string[][] = [];
     let upRan = false;
-    const fixedNow = Date.parse("2026-12-20T12:00:00.000Z");
+    const expectedProj = normalizeComposeProjectName(basename(installDir));
     const deps: Partial<InstallDeps> = {
-      now: () => fixedNow,
       getHostIpFn: async () => "127.0.0.1",
       waitForHealthFn: async () => {},
-      legacyConfirmTimeoutMs: 20,
+      legacyConfirmTimeoutMs: 25,
       legacyConfirmIntervalMs: 5,
-      bazarrPingWaitMs: 20,
+      bazarrPingWaitMs: 50,
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
         dockerCalls.push(argv);
@@ -415,7 +512,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           return {
             ok: true,
             code: 0,
-            stdout: `old-sidecar\tarrstack\tai-subtitle-translator\t${installDir}\n`,
+            stdout: `old-sidecar\t${expectedProj}\tai-subtitle-translator\t${installDir}\n`,
             stderr: "",
           };
         }
@@ -423,13 +520,14 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           return { ok: true, code: 0, stdout: "bazarr-cid-old\n", stderr: "" };
         }
         if (argv[1] === "inspect") {
-          // Container started BEFORE merge -> must restart bazarr.
-          return { ok: true, code: 0, stdout: "2026-12-20T11:55:00.000Z\n", stderr: "" };
+          // Unreadable StartedAt -> must ping first, then restart.
+          return { ok: false, code: 1, stdout: "", stderr: "inspect failed" };
         }
         return { ok: true, code: 0, stdout: "", stderr: "" };
       },
     };
 
+    // Run 1: language read fails (non-fatal), confirm returns 409 -> pending flag persisted.
     await runInstall(
       makeState(installDir, storageDir, {
         services_enabled: ["bazarr", "ai-subtitle-translator"],
@@ -440,18 +538,30 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       deps,
     );
 
-    // Minted fresh key written into both config.yaml and state.json.
-    const finalState = readState(installDir);
-    expect(finalState?.api_keys["bazarr"]).toMatch(/^[0-9a-f]{32}$/);
-    expect(readFileSync(join(bzCfgDir, "config.yaml"), "utf-8")).toContain(
-      `apikey: ${finalState!.api_keys["bazarr"]}`,
-    );
-
-    // Container was running from before merge -> restarted.
+    expect(pingHits).toBeGreaterThanOrEqual(1);
     expect(dockerCalls.some((c) => c.includes("restart") && c.includes("bazarr"))).toBe(true);
+    const stateAfterRun1 = readState(installDir)!;
+    expect(stateAfterRun1.bazarr_legacy_translator_confirm_pending).toBe(true);
+    expect(confirmAttempt).toBe(1);
 
-    // Owned legacy container was removed -> confirmed and pending flag cleared.
-    expect(confirmedBody).toBe(`notice=${token}`);
-    expect(finalState?.bazarr_legacy_translator_confirm_pending).toBeUndefined();
+    // Run 2: retry with persisted pending flag -> confirms and clears flag!
+    languageReadBad = false;
+    await runInstall(stateAfterRun1, "AdminPass123!", () => {}, {
+      ...deps,
+      execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+    });
+    expect(confirmAttempt).toBe(2);
+    expect(readState(installDir)?.bazarr_legacy_translator_confirm_pending).toBeUndefined();
+
+    // Run 3: pending flag set with clean "none" window -> clears flag without getting stuck.
+    const stateWithPending: State = {
+      ...readState(installDir)!,
+      bazarr_legacy_translator_confirm_pending: true,
+    };
+    await runInstall(stateWithPending, "AdminPass123!", () => {}, {
+      ...deps,
+      execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+    });
+    expect(readState(installDir)?.bazarr_legacy_translator_confirm_pending).toBeUndefined();
   });
 });

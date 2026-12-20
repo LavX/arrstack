@@ -414,6 +414,13 @@ describe("buildStateFromWizard", () => {
     expect(withoutBazarr.services_enabled).not.toContain("bazarr-docker-proxy");
   });
 
+  test("preserves bazarr_legacy_translator_confirm_pending across wizard reconfigure", () => {
+    const existing = buildStateFromWizard(makeWizardState());
+    existing.bazarr_legacy_translator_confirm_pending = true;
+    const rebuilt = buildStateFromWizard(makeWizardState(), existing);
+    expect(rebuilt.bazarr_legacy_translator_confirm_pending).toBe(true);
+  });
+
   test("installer_version is a non-empty string", () => {
     const state = buildStateFromWizard(makeWizardState());
     expect(typeof state.installer_version).toBe("string");

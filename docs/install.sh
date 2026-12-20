@@ -56,12 +56,16 @@ else
   printf "Installed to /usr/local/bin/arrstack\n"
 fi
 
-# When run as `curl ... | bash`, stdin is the curl pipe, not a TTY, so Ink
-# (React for the terminal) can't enter raw mode and bails. Re-attach stdin
-# to the controlling terminal if one exists; otherwise just print next
-# steps so the user can launch the wizard themselves.
-if [ -r /dev/tty ]; then
-  exec arrstack "$@" </dev/tty
+# If the caller passed explicit CLI arguments (for example `--version` during
+# restore bootstrap), execute them directly without opening /dev/tty.
+# Otherwise, when run as `curl ... | bash`, stdin is the curl pipe, not a TTY,
+# so Ink (React for the terminal) can't enter raw mode; re-attach stdin only
+# when /dev/tty can actually be opened (avoiding `[ -r /dev/tty ]` false
+# positives in headless environments with no controlling terminal).
+if [[ $# -gt 0 ]]; then
+  exec arrstack "$@"
+elif (exec </dev/tty) 2>/dev/null; then
+  exec arrstack </dev/tty
 fi
 printf "Installed. Run 'arrstack' to launch the wizard.\n"
 }

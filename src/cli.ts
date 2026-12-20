@@ -5,6 +5,7 @@ import { render } from "ink";
 import React from "react";
 import { App } from "./ui/App.js";
 import { readStateOrExplain, adminTxtGuardMessage } from "./state/store.js";
+import { StateSchema } from "./state/schema.js";
 import { runDoctor } from "./usecase/doctor.js";
 import { runUpdate } from "./usecase/update.js";
 import { runResume } from "./usecase/resume.js";
@@ -19,6 +20,7 @@ import {
 import { runHosts, revertHosts } from "./usecase/hosts.js";
 import { shellQuote } from "./lib/shell.js";
 import { isAbsolute, join, resolve } from "node:path";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readFileSync } from "node:fs";
 
 // A previous `sudo` install can leave admin.txt root-owned; a later non-sudo
 // run then can't read it, would generate a NEW admin password, rewrite
@@ -217,6 +219,45 @@ program
       console.error(`Error: ${err.message}`);
       process.exit(1);
     });
+  });
+
+program
+  .command("validate-state <path>")
+  .description("Validate a state.json file (or '-' for stdin) against the installer schema")
+  .action(async (targetPath: string) => {
+    try {
+      let raw: string;
+      if (targetPath === "-") {
+        raw = await Bun.stdin.text();
+      } else {
+        const flags =
+          fsConstants.O_RDONLY |
+          (fsConstants.O_NONBLOCK ?? 0) |
+          (fsConstants.O_NOFOLLOW ?? 0);
+        const fd = openSync(targetPath, flags);
+        try {
+          if (!fstatSync(fd).isFile()) {
+            throw new Error(`'${targetPath}' is not a regular file`);
+          }
+          raw = readFileSync(fd, "utf-8");
+        } finally {
+          closeSync(fd);
+        }
+      }
+      const parsed = JSON.parse(raw);
+      const result = StateSchema.safeParse(parsed);
+      if (!result.success) {
+        const issues = result.error.issues
+          .map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`)
+          .join("; ");
+        console.error(`Invalid state.json: ${issues}`);
+        process.exit(1);
+      }
+      console.log("OK");
+    } catch (err: any) {
+      console.error(`Invalid state.json: ${err?.message ?? String(err)}`);
+      process.exit(1);
+    }
   });
 
 // If no subcommand provided (just `arrstack`), launch the TUI

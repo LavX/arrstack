@@ -118,6 +118,25 @@ The installer never deletes your media directory for you. If you want to wipe th
     exit 1
   fi
 
+  # 1b. Refuse if any configured extra_path or nested mount (including same-filesystem bind mounts)
+  #     lives inside $REAL_STORAGE, so additional drives and nested mounts are never deleted unexpectedly
+  EXTRA_PATHS=$(jq -r '.extra_paths[]?' < "$INSTALL_DIR/state.json")
+  while IFS= read -r extra; do
+    [[ -z "$extra" ]] && continue
+    [[ "$extra" = /* ]] || { echo "Refusing relative extra_path: $extra" >&2; exit 1; }
+    REAL_EXTRA=$(realpath "$extra")
+    if [[ "$REAL_EXTRA" = "$REAL_STORAGE" || "$REAL_EXTRA" = "$REAL_STORAGE"/* ]]; then
+      echo "Refusing full wipe: extra_path $REAL_EXTRA is nested inside $REAL_STORAGE" >&2
+      exit 1
+    fi
+  done <<< "$EXTRA_PATHS"
+  NESTED_MOUNTS=$(findmnt -rn -o TARGET | awk -v p="$REAL_STORAGE/" 'index($0, p) == 1')
+  if [[ -n "$NESTED_MOUNTS" ]]; then
+    echo "Refusing full wipe: nested mount(s) found under $REAL_STORAGE:" >&2
+    printf '%s\n' "$NESTED_MOUNTS" >&2
+    exit 1
+  fi
+
   # 2. Require an interactive terminal and explicit confirmation of the exact resolved media path
   [[ -t 0 ]] || { echo "Refusing non-interactive deletion." >&2; exit 1; }
   read -r -p "Type DELETE to permanently wipe $REAL_STORAGE and purge $INSTALL_DIR: " CONFIRM </dev/tty
@@ -133,8 +152,14 @@ The installer never deletes your media directory for you. If you want to wipe th
     exit 1
   fi
 
-  # 5. Delete the verified primary media root (--one-file-system avoids crossing into nested mounts)
-  rm -rf --one-file-system -- "${REAL_STORAGE:?}"
+  # 5. Delete the verified primary media root (if $REAL_STORAGE is itself a mount point, clear
+  #    its contents instead of attempting to remove the mount point directory; nested mounts
+  #    were already rejected in step 1b)
+  if mountpoint -q -- "$REAL_STORAGE"; then
+    find "$REAL_STORAGE" -mindepth 1 -maxdepth 1 -xdev -exec rm -rf --one-file-system -- {} +
+  else
+    rm -rf --one-file-system -- "${REAL_STORAGE:?}"
+  fi
 
   # 6. Remove the now-empty install directory if nothing custom remains inside it
   rmdir "$INSTALL_DIR" 2>/dev/null || true

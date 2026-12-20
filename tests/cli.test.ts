@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { spawnSync } from "bun";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -156,6 +156,75 @@ test("CLI fails cleanly when HOME is unset or relative without --install-dir, wh
   }
 });
 
+test("validate-state validates JSON files and stdin ('-') against StateSchema and rejects invalid/symlink inputs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "arrstack-cli-validate-"));
+  try {
+    const validState = {
+      schema_version: 1,
+      installer_version: "1.2.3",
+      install_dir: "/home/user/arrstack",
+      storage_root: "/home/user/arrstack/data",
+      extra_paths: [],
+      admin: { username: "admin" },
+      services_enabled: ["sonarr", "bazarr"],
+      gpu: { vendor: "none" },
+      remote_access: { mode: "none" },
+      local_dns: { enabled: true, tld: "local", install_dnsmasq: true },
+      vpn: { enabled: false },
+      timezone: "UTC",
+      puid: 1000,
+      pgid: 1000,
+      subtitle_languages: ["en"],
+      api_keys: { bazarr: "abc123" },
+      secrets: {},
+    };
+    const validPath = join(dir, "state.json");
+    writeFileSync(validPath, JSON.stringify(validState));
+
+    // Valid file passes
+    const fileOk = runCli("validate-state", validPath);
+    expect(fileOk.exitCode).toBe(0);
+    expect(fileOk.stdout.trim()).toBe("OK");
+
+    // Valid stdin ('-') passes
+    const stdinOk = spawnSync(["bun", "run", cliPath, "validate-state", "-"], {
+      cwd: repoRoot,
+      stdin: Buffer.from(JSON.stringify(validState)),
+    });
+    expect(stdinOk.exitCode).toBe(0);
+
+    // Subtle StateSchema mismatches (non-string service/api_key values, missing fields) fail
+    const badElements = spawnSync(["bun", "run", cliPath, "validate-state", "-"], {
+      cwd: repoRoot,
+      stdin: Buffer.from(
+        JSON.stringify({
+          ...validState,
+          services_enabled: [null],
+          api_keys: { bazarr: false },
+        }),
+      ),
+    });
+    expect(badElements.exitCode).toBe(1);
+    expect(badElements.stderr.toString()).toContain("Invalid state.json");
+
+    // Incomplete state fails
+    const incomplete = spawnSync(["bun", "run", cliPath, "validate-state", "-"], {
+      cwd: repoRoot,
+      stdin: Buffer.from(JSON.stringify({ storage_root: "/mnt/media" })),
+    });
+    expect(incomplete.exitCode).toBe(1);
+
+    // Symlink target is rejected (O_NOFOLLOW)
+    const linkPath = join(dir, "link-state.json");
+    symlinkSync(validPath, linkPath);
+    const linkRes = runCli("validate-state", linkPath);
+    expect(linkRes.exitCode).toBe(1);
+    expect(linkRes.stderr).toContain("Invalid state.json");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("--help lists all subcommands", () => {
   const { stdout } = runCli("--help");
   expect(stdout).toContain("install");
@@ -164,4 +233,5 @@ test("--help lists all subcommands", () => {
   expect(stdout).toContain("show-password");
   expect(stdout).toContain("uninstall");
   expect(stdout).toContain("logs");
+  expect(stdout).toContain("validate-state");
 });

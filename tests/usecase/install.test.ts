@@ -1528,9 +1528,9 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     expect(rendered).toContain("apikey: BZKEY123");
     expect(rendered).toContain("username: admin");
 
-    // Nonempty malformed YAML must still throw instead of silently overwriting.
-    writeFileSync(cfgPath, "- not-a-mapping\n");
-    expect(() =>
+    // Whitespace/comment-only YAML is also treated as fresh, while explicit `null` and sequences still throw.
+    writeFileSync(cfgPath, "   \n# initialized empty config\n");
+    expect(
       writeBazarrConfigFile(
         cfgPath,
         {
@@ -1546,7 +1546,28 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         {},
         installDir,
       ),
-    ).toThrow(/not a YAML mapping/);
+    ).toBe("created");
+
+    for (const invalidYaml of ["- not-a-mapping\n", "null\n"]) {
+      writeFileSync(cfgPath, invalidYaml);
+      expect(() =>
+        writeBazarrConfigFile(
+          cfgPath,
+          {
+            username: "admin",
+            passwordHash: "hash123",
+            bazarrApiKey: "BZKEY123",
+            flaskSecretKey: "FLASK123",
+            sonarrApiKey: "SONARR123",
+            radarrApiKey: "RADARR123",
+          },
+          1000,
+          1000,
+          {},
+          installDir,
+        ),
+      ).toThrow(/not a YAML mapping/);
+    }
 
     // End-to-end runInstall also succeeds when an interrupted Bazarr init left a 0-byte config.yaml.
     writeFileSync(cfgPath, "");
@@ -1576,5 +1597,88 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       },
     );
     expect(readFileSync(cfgPath, "utf-8")).toContain("username: admin");
+    expect(readFileSync(cfgPath, "utf-8")).toContain("openrouter_provider_routing: smartfast");
+  });
+
+  test("zero-byte config.yaml with existing db/bazarr.db preserves legacy provider history (ZERO Hub POST/PATCH) and restarts predating Bazarr container", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-zero-legacy-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-zero-legacy-store-"));
+    dirs.push(installDir, storageDir);
+
+    mkdirSync(join(installDir, "config", "bazarr", "config"), { recursive: true });
+    mkdirSync(join(installDir, "config", "bazarr", "db"), { recursive: true });
+    writeFileSync(join(installDir, "config", "bazarr", "config", "config.yaml"), "");
+    writeFileSync(join(installDir, "config", "bazarr", "db", "bazarr.db"), "existing-sqlite-db");
+
+    let hubMutations = 0;
+    const dockerCalls: string[][] = [];
+    const fixedNow = 1_700_000_000_000;
+    const containerStartedEarlier = new Date(fixedNow - 60_000).toISOString();
+
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) return new Response(JSON.stringify([]), { status: 200 });
+      if (u.includes("/api/system/languages")) return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
+      if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) {
+        return new Response(
+          JSON.stringify({
+            entries: [
+              { source: "official", provider_id: "addic7ed", version: "1.0.0", trusted: true },
+              { source: "official", provider_id: "opensubtitles", version: "1.0.0", trusted: true },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/providers")) {
+        // User previously removed addic7ed and disabled opensubtitles!
+        return new Response(
+          JSON.stringify({
+            data: [{ provider_id: "opensubtitles", state: "installed", enabled: false }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (init.method === "POST" || init.method === "PATCH") hubMutations += 1;
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    await runInstall(
+      makeState(installDir, storageDir, {
+        services_enabled: ["bazarr"],
+        install_completed_at: undefined,
+        bazarr_providers_provisioned: undefined,
+      }),
+      "AdminPass123!",
+      () => {},
+      {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        now: () => fixedNow,
+        execFn: async (cmd) => {
+          const argv = Array.isArray(cmd) ? cmd : [cmd];
+          dockerCalls.push(argv);
+          if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+            return { ok: true, code: 0, stdout: "bazarr-ctr-id\n", stderr: "" };
+          }
+          if (argv[1] === "inspect" && argv.includes("{{.State.StartedAt}}")) {
+            return { ok: true, code: 0, stdout: `${containerStartedEarlier}\n`, stderr: "" };
+          }
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        },
+      },
+    );
+
+    // Existing db/bazarr.db without explicit provider history MUST keep conservative
+    // upgrade semantics (zero POST/PATCH, protecting removed addic7ed & disabled opensubtitles).
+    expect(hubMutations).toBe(0);
+    // Recreated config.yaml while container predated the write MUST restart bazarr!
+    expect(dockerCalls.some((c) => c.includes("restart") && c.includes("bazarr"))).toBe(true);
   });
 });

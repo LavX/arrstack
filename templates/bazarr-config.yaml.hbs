@@ -89,6 +89,11 @@ subsync:
   use_subsync: true
 analytics:
   enabled: false
+translator:
+  # Match Bazarr+ 2.8+'s new-install routing default (bazarr/app/config.py)
+  # since pre-writing a nonempty config.yaml would otherwise trigger its
+  # legacy upgrade fallback ("throughput").
+  openrouter_provider_routing: smartfast
 backup:
   day: 6
   folder: /config/backup

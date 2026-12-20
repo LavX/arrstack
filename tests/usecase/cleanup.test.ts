@@ -638,4 +638,50 @@ test("pinned-FD partial purge resists concurrent ancestor replacement with a sym
   // db/ was removed and provider_hub/oci_owner_id was preserved in place.
   expect(existsSync(join(movedBazarrDir, "db"))).toBe(false);
   expect(readFileSync(join(movedBazarrDir, "provider_hub", "oci_owner_id"), "utf-8").trim()).toBe("aabbccdd11223344");
+
+  // Also verify unreadable (mode 0300) install root uses O_PATH FD pinning so
+  // concurrent replacement of the install root itself cannot delete external files!
+  if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+    const oPathRoot = makeTempDir("arrstack-opath-swap-");
+    const lockedStack = join(oPathRoot, "stack");
+    const movedStack = join(oPathRoot, "stack.moved");
+    const extTarget = join(oPathRoot, "external");
+
+    mkdirSync(join(lockedStack, "config", "bazarr", "provider_hub"), { recursive: true });
+    mkdirSync(join(lockedStack, "config", "bazarr", "db"), { recursive: true });
+    writeFileSync(join(lockedStack, "state.json"), '{"old":true}');
+    writeFileSync(join(lockedStack, "config", "bazarr", "provider_hub", "oci_owner_id"), "aabbccdd11223344\n");
+    writeFileSync(join(lockedStack, "config", "bazarr", "db", "bazarr.db"), "internal-db");
+
+    mkdirSync(join(extTarget, "config", "bazarr", "db"), { recursive: true });
+    writeFileSync(join(extTarget, "state.json"), '{"external":true}');
+    writeFileSync(join(extTarget, "config", "bazarr", "db", "bazarr.db"), "external-db-untouched");
+
+    chmodSync(lockedStack, 0o300);
+    restoreModes.push({ path: lockedStack, mode: 0o700 });
+    restoreModes.push({ path: movedStack, mode: 0o700 });
+
+    let rootSwapped = false;
+    const oPathRes = await purgeInstallDirDetailed(lockedStack, {
+      preserveOciOwnerId: true,
+      onBeforeRemoveChild: (logicalPath) => {
+        if (!rootSwapped && logicalPath === join(lockedStack, "state.json")) {
+          rootSwapped = true;
+          renameSync(lockedStack, movedStack);
+          symlinkSync(extTarget, lockedStack);
+        }
+      },
+    });
+
+    chmodSync(movedStack, 0o700);
+    expect(rootSwapped).toBe(true);
+    expect(oPathRes.partial).toBe(true);
+    // External directory MUST remain completely untouched despite root replacement!
+    expect(readFileSync(join(extTarget, "state.json"), "utf-8")).toBe('{"external":true}');
+    expect(readFileSync(join(extTarget, "config", "bazarr", "db", "bazarr.db"), "utf-8")).toBe("external-db-untouched");
+    // Original inode (now movedStack) had state.json and db removed, oci_owner_id preserved!
+    expect(existsSync(join(movedStack, "state.json"))).toBe(false);
+    expect(existsSync(join(movedStack, "config", "bazarr", "db"))).toBe(false);
+    expect(readFileSync(join(movedStack, "config", "bazarr", "provider_hub", "oci_owner_id"), "utf-8").trim()).toBe("aabbccdd11223344");
+  }
 });

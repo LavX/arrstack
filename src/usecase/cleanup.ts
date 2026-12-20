@@ -60,6 +60,13 @@ export interface PurgeDetailedResult {
 }
 
 const OCI_OWNER_KEEP_SEGMENTS = ["bazarr", "provider_hub", "oci_owner_id"] as const;
+// Linux O_PATH (010000000 octal = 0x200000 on x86_64 and arm64) lets us pin a
+// directory FD for mode 0300 (write+search, non-readable) roots without falling
+// back to unpinned absolute paths.
+const LINUX_O_PATH =
+  process.platform === "linux" && (process.arch === "x64" || process.arch === "arm64")
+    ? 0o10000000
+    : null;
 
 function safeCloseFd(fd: number | null): void {
   if (fd === null) return;
@@ -227,79 +234,35 @@ function removeEntryPinned(
   }
 }
 
-/**
- * Fallback removal for a direct child path when `installDir` itself is mode 0300
- * (writable+searchable, not readable so `openSync(installDir, O_RDONLY)` hits
- * EACCES). Still opens any directory entry with `O_DIRECTORY | O_NOFOLLOW` and
- * pins all nested traversal to directory FDs.
- */
-function removeTopLevelEntryWithoutRootFd(
-  absTarget: string,
-  keepSegments: readonly string[] | null,
-  preserved: string[],
-  onBeforeRemoveChild?: (logicalPath: string) => void,
-): boolean {
-  onBeforeRemoveChild?.(absTarget);
-  let st: ReturnType<typeof lstatSync>;
-  try {
-    st = lstatSync(absTarget);
-  } catch (err: any) {
-    if (err && err.code === "ENOENT") return false;
-    preserved.push(absTarget);
-    return true;
-  }
+type PinnedRootResult =
+  | { status: "ok"; fd: number; readable: boolean }
+  | { status: "missing" }
+  | { status: "unpinnable" };
 
-  if (st.isSymbolicLink() || !st.isDirectory()) {
-    if (keepSegments !== null) {
-      preserved.push(absTarget);
-      return true;
+function openRootDirPinned(absInstallDir: string): PinnedRootResult {
+  try {
+    const fd = openSync(absInstallDir, fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0));
+    return { status: "ok", fd, readable: true };
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") {
+      return { status: "missing" };
     }
-    try {
-      unlinkSync(absTarget);
-      return false;
-    } catch (err: any) {
-      if (err && err.code === "ENOENT") return false;
-      preserved.push(absTarget);
-      return true;
+    if (
+      LINUX_O_PATH !== null &&
+      err &&
+      (err.code === "EACCES" || err.code === "EPERM")
+    ) {
+      try {
+        const fd = openSync(absInstallDir, LINUX_O_PATH | (fsConstants.O_DIRECTORY ?? 0));
+        return { status: "ok", fd, readable: false };
+      } catch (oPathErr: any) {
+        if (oPathErr && oPathErr.code === "ENOENT") {
+          return { status: "missing" };
+        }
+        return { status: "unpinnable" };
+      }
     }
-  }
-
-  let dirFd: number;
-  try {
-    dirFd = openSync(
-      absTarget,
-      fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0),
-    );
-  } catch (err: any) {
-    if (err && err.code === "ENOENT") return false;
-    preserved.push(absTarget);
-    return true;
-  }
-
-  let anyPreserved = false;
-  try {
-    anyPreserved = removeDirContentsPinned(
-      dirFd,
-      absTarget,
-      keepSegments,
-      preserved,
-      onBeforeRemoveChild,
-    );
-  } finally {
-    safeCloseFd(dirFd);
-  }
-
-  if (anyPreserved) {
-    return true;
-  }
-
-  try {
-    rmdirSync(absTarget);
-    return false;
-  } catch (err: any) {
-    if (err && err.code === "ENOENT") return false;
-    preserved.push(absTarget);
-    return true;
+    return { status: "unpinnable" };
   }
 }
 
@@ -315,61 +278,54 @@ export async function purgeInstallDirDetailed(
   const preserved: string[] = [];
   let partial = false;
 
-  let rootFd: number | null = null;
-  let rootOpenError: any = null;
-  try {
-    rootFd = openSync(absInstallDir, fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0));
-  } catch (err: any) {
-    if (err && err.code === "ENOENT") {
-      return { removed, preserved, partial };
-    }
-    rootOpenError = err;
+  const root = openRootDirPinned(absInstallDir);
+  if (root.status === "missing") {
+    return { removed, preserved, partial };
+  }
+  if (root.status === "unpinnable") {
+    // Refuse unpinned absolute-path deletions when the install root cannot be
+    // pinned to a directory FD; report a partial purge instead.
+    return { removed, preserved: [installDir], partial: true };
   }
 
+  const rootFd = root.fd;
   try {
+    // Verify /proc/self/fd is mounted and usable before traversing; never report
+    // a silent no-op purge if /proc is unavailable.
+    try {
+      lstatSync(`/proc/self/fd/${rootFd}`);
+    } catch (err: any) {
+      throw new Error(
+        `Cannot safely purge ${installDir}: /proc/self/fd is unavailable (${err?.message ?? err}).`,
+      );
+    }
+
     for (const entry of PURGE_ENTRIES) {
       const target = join(installDir, entry);
       const absTarget = join(absInstallDir, entry);
       const keepSegs =
         shouldKeepInPlace && entry === "config" ? OCI_OWNER_KEEP_SEGMENTS : null;
 
-      if (rootFd !== null) {
-        if (!pathExistsNoFollow(`/proc/self/fd/${rootFd}/${entry}`)) {
-          continue;
-        }
-        const kept = removeEntryPinned(
-          rootFd,
-          entry,
-          absTarget,
-          keepSegs,
-          preserved,
-          opts.onBeforeRemoveChild,
-        );
-        if (kept) {
-          partial = true;
-        } else {
-          removed.push(target);
-        }
+      if (!pathExistsNoFollow(`/proc/self/fd/${rootFd}/${entry}`)) {
+        continue;
+      }
+      const kept = removeEntryPinned(
+        rootFd,
+        entry,
+        absTarget,
+        keepSegs,
+        preserved,
+        opts.onBeforeRemoveChild,
+      );
+      if (kept) {
+        partial = true;
       } else {
-        if (!pathExistsNoFollow(absTarget)) {
-          continue;
-        }
-        const kept = removeTopLevelEntryWithoutRootFd(
-          absTarget,
-          keepSegs,
-          preserved,
-          opts.onBeforeRemoveChild,
-        );
-        if (kept) {
-          partial = true;
-        } else {
-          removed.push(target);
-        }
+        removed.push(target);
       }
     }
 
     // Also remove any orphaned randomized state temp files created by writeState().
-    if (rootFd !== null) {
+    if (root.readable) {
       try {
         for (const name of readdirSync(`/proc/self/fd/${rootFd}`)) {
           if (!STATE_TMP_FILE_RE.test(name)) continue;
@@ -395,9 +351,10 @@ export async function purgeInstallDirDetailed(
           preserved.push(installDir);
         }
       }
-    } else if (rootOpenError) {
-      // Unreadable installDir (e.g. mode 0300): could not enumerate randomized
-      // temp files, so report partial purge with installDir preserved.
+    } else {
+      // Unreadable installDir (e.g. mode 0300 opened via O_PATH): known entries
+      // were purged safely through the pinned FD, but randomized temp files could
+      // not be enumerated, so report a partial purge with installDir preserved.
       partial = true;
       preserved.push(installDir);
     }

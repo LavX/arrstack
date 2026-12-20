@@ -4,6 +4,8 @@ Quirks, gotchas, and the kind of questions that show up in issues for each of th
 
 All paths assume the default install dir `~/arrstack`.
 
+**Note on symlinks under `config/`:** Service directories under `~/arrstack/config/<service>` must be real directories, not symlinks. To store a service's config on another disk, use a host bind mount (`mount --bind`) on the directory, or move the entire stack with `--install-dir <path>`.
+
 ---
 
 ## qBittorrent

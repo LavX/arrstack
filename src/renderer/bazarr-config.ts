@@ -92,6 +92,18 @@ export function renderBazarrConfig(opts: BazarrConfigOptions): string {
   return renderFile("bazarr-config.yaml.hbs", { ...opts });
 }
 
+/**
+ * Returns true if `yamlText` is an empty, whitespace-only, or comment-only YAML
+ * document (matching Bazarr+ fresh initialization). Explicit `null`, scalars,
+ * sequences, and syntax errors return false so malformed nonempty configs are
+ * still rejected.
+ */
+export function isEmptyBazarrYaml(yamlText: string): boolean {
+  if (yamlText.length === 0) return true;
+  const doc = YAML.parseDocument(yamlText);
+  return doc.errors.length === 0 && doc.contents === null;
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)

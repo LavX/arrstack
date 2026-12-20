@@ -2,7 +2,6 @@ import {
   writeFileSync,
   readFileSync,
   mkdirSync,
-  chmodSync,
   existsSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -30,6 +29,7 @@ import { renderServarrConfig } from "../renderer/servarr-config.js";
 import {
   renderBazarrConfig,
   mergeBazarrConfig,
+  isEmptyBazarrYaml,
   readExistingBazarrApiKey,
   hasEncryptedBazarrApiKey,
   type BazarrConfigOptions,
@@ -212,10 +212,11 @@ export function writeBazarrConfigFile(
     : existsSync(configPath)
       ? readFileSync(configPath, "utf-8")
       : null;
-  // Bazarr+ initializes a zero-byte config.yaml and treats size 0 as a fresh
-  // install (bazarr/app/config.py:2043-2050, 2122-2124). Render fresh config
-  // when absent or zero-byte; continue rejecting malformed nonempty YAML.
-  if (existing !== null && existing.length > 0) {
+  // Bazarr+ initializes a zero-byte config.yaml and treats empty/comment-only
+  // documents as a fresh install (bazarr/app/config.py:2043-2050, 2122-2124).
+  // Render fresh config when absent or empty; continue rejecting malformed
+  // nonempty YAML (scalars, explicit null, sequences, or syntax errors).
+  if (existing !== null && !isEmptyBazarrYaml(existing)) {
     content = mergeBazarrConfig(existing, opts, mergeOpts);
     outcome = "merged";
   } else {
@@ -366,7 +367,8 @@ export async function runInstall(
   };
 
   let bazarrConfigMerged = false;
-  let bazarrConfigMergedAtMs = 0;
+  let bazarrConfigWritten = false;
+  let bazarrConfigWrittenAtMs = 0;
   let legacyConfirmPending = Boolean(effectiveState.bazarr_legacy_translator_confirm_pending);
   let legacyRemovedAtIso: string | undefined = effectiveState.bazarr_legacy_translator_removed_at;
   let bazarrProvidersProvisioned: string[] | undefined = effectiveState.bazarr_providers_provisioned
@@ -388,8 +390,7 @@ export async function runInstall(
   );
   const isLegacyPreHistoryBazarr = () =>
     !hadExplicitProviderHistory &&
-    bazarrConfigMerged &&
-    (Boolean(effectiveState.install_completed_at) || hadExistingBazarrDb);
+    (hadExistingBazarrDb || (bazarrConfigMerged && Boolean(effectiveState.install_completed_at)));
 
   const services = getServicesByIds(state.services_enabled);
 
@@ -598,7 +599,7 @@ export async function runInstall(
       const bazarrConfigPath = join(bazarrConfigDir, "config.yaml");
       const rawExistingBazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
       const existingBazarrYaml =
-        rawExistingBazarrYaml !== null && rawExistingBazarrYaml.length > 0
+        rawExistingBazarrYaml !== null && !isEmptyBazarrYaml(rawExistingBazarrYaml)
           ? rawExistingBazarrYaml
           : undefined;
       const existingBazarrApiKey =
@@ -662,9 +663,8 @@ export async function runInstall(
         installDir,
       );
       bazarrConfigMerged = outcome === "merged";
-      if (bazarrConfigMerged) {
-        bazarrConfigMergedAtMs = d.now();
-      }
+      bazarrConfigWritten = true;
+      bazarrConfigWrittenAtMs = d.now();
       log.info("bazarr-config", `${outcome} ${bazarrConfigPath} (mode 0600)`);
     }
 
@@ -872,18 +872,18 @@ export async function runInstall(
       throw new Error(`docker compose up failed: ${result.stderr}`);
     }
 
-    // If an existing Bazarr+ config.yaml was merged (e.g. admin password or
-    // API key sync on reconfigure), restart bazarr ONLY when the container was
-    // already running prior to the merge; if `up -d` just created or recreated
-    // it after our merge, avoid interrupting its first boot with SIGTERM.
-    if (bazarrConfigMerged && state.services_enabled.includes("bazarr")) {
+    // If Bazarr+ config.yaml was written (either merged or recreated over a
+    // missing/truncated file), restart bazarr when a running container predates
+    // the write; if `up -d` just created or recreated it after our write, avoid
+    // interrupting its first boot with SIGTERM.
+    if (bazarrConfigWritten && state.services_enabled.includes("bazarr")) {
       const startedAtMs = await getBazarrContainerStartedAtMs(installDir, d.execFn);
       const startedAtKnown = startedAtMs !== null;
-      const alreadyRestartedAfterMerge =
-        startedAtMs !== null && startedAtMs >= bazarrConfigMergedAtMs;
-      if (alreadyRestartedAfterMerge) {
-        log.info("bazarr-restart", "bazarr started after config merge; skipping redundant restart");
-      } else {
+      const alreadyRestartedAfterWrite =
+        startedAtMs !== null && startedAtMs >= bazarrConfigWrittenAtMs;
+      if (alreadyRestartedAfterWrite) {
+        log.info("bazarr-restart", "bazarr started after config write; skipping redundant restart");
+      } else if (startedAtKnown || bazarrConfigMerged || hadExistingBazarrDb) {
         if (!startedAtKnown) {
           await waitBrieflyForBazarrPing(d.bazarrPingWaitMs);
         }
@@ -892,7 +892,7 @@ export async function runInstall(
           { timeoutMs: 60_000 },
         );
         if (!restart.ok) {
-          log.warn("bazarr-restart", `could not restart bazarr after config merge: ${restart.stderr}`);
+          log.warn("bazarr-restart", `could not restart bazarr after config write: ${restart.stderr}`);
         }
       }
     }

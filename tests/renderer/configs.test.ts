@@ -211,6 +211,28 @@ describe("bazarr config.yaml", () => {
     const output = renderBazarrConfig(opts);
     expect(output).toContain("setup_complete: true");
   });
+
+  test("sets Bazarr+ 2.8+ fresh OpenRouter routing default (smartfast) on fresh renders without overwriting upgrades", () => {
+    const fresh = renderBazarrConfig(opts);
+    expect(fresh).toContain("translator:");
+    expect(fresh).toContain("openrouter_provider_routing: smartfast");
+
+    // Existing configs without translator routing (or with custom routing) keep their setting on merge.
+    const legacyExisting = "auth:\n  apikey: existing-key\n  type: form\n";
+    const mergedLegacy = mergeBazarrConfig(legacyExisting, opts);
+    expect(mergedLegacy).not.toContain("openrouter_provider_routing");
+
+    const customExisting = [
+      "auth:",
+      "  apikey: existing-key",
+      "  type: form",
+      "translator:",
+      "  openrouter_provider_routing: throughput",
+    ].join("\n");
+    const mergedCustom = mergeBazarrConfig(customExisting, opts);
+    expect(mergedCustom).toContain("openrouter_provider_routing: throughput");
+    expect(mergedCustom).not.toContain("smartfast");
+  });
 });
 
 describe("qbittorrent.conf", () => {

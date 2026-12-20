@@ -6,17 +6,21 @@ When something is wrong enough that re-running the wizard is the fastest fix. Th
 
 ## Pick the right command
 
-| You want to... | Command | Media | state.json | Configs | admin.txt | Named volumes |
+| You want to... | Command | Media | state.json | Configs (`config/`) | admin.txt | Bazarr+ OCI cache volumes |
 |---|---|---|---|---|---|---|
 | Fix a half-finished install | `arrstack install --resume` | keep | rewritten at end | rewritten in place | rewritten | keep |
-| Start completely over, same machine | `arrstack install --fresh` | keep | rewritten at end | rewritten in place (existing DBs survive) | rewritten | keep |
-| Stop running, keep everything | `arrstack uninstall` | keep | keep | keep | keep | keep |
-| Remove config but keep media | `arrstack uninstall --purge` | keep | keep | **deleted** (entire `config/` tree) | keep | keep (compose down only removes network) |
+| Start completely over, same machine | `arrstack install --fresh` | keep | **deleted**, then rewritten | **deleted** (entire `config/` tree), then recreated | **deleted**, then rewritten | **deleted** |
+| Stop running, keep everything | `arrstack uninstall` | keep | keep | keep | keep | keep (OCI containers/networks removed) |
+| Remove stack and configs, keep media | `arrstack uninstall --purge` | keep | **deleted** | **deleted** (entire `config/` tree) | **deleted** | **deleted** |
 | Nuke the media too | See "full wipe" below | manual | manual | manual | manual | manual |
 
-"Keep" means the file is untouched on disk. "Rewritten" means the installer overwrites the file with freshly rendered content. "Deleted" means the file or directory is removed by `rm -rf`.
+"Keep" means the file is untouched on disk. "Rewritten" means the installer overwrites the file with freshly rendered content. "Deleted" means the file or directory is recursively purged from `<install-dir>` (`state.json`, `state.json.tmp`, `admin.txt`, `docker-compose.yml`, `.env`, `Caddyfile`, `FIRST-RUN.md`, `install.log`, `caddy/`, and `config/`).
 
-Media (your storage root: torrents/, media/, extra paths) is **never** touched by the installer. You delete media yourself, deliberately, with `rm`. `state.json` and `admin.txt` also survive `uninstall --purge`; the only thing `--purge` actually removes is `<install-dir>/config/`.
+Media (your storage root: `torrents/`, `media/`, and any `extra_paths`) is **never** touched by the installer. You delete media yourself, deliberately, with `rm`.
+
+**Partial purge and bind-mount notes:**
+- If Bazarr+ managed OCI cleanup was incomplete (for example, Docker was unreachable), `config/bazarr/provider_hub/oci_owner_id` is preserved in place so orphan cleanup can still be run later, and any root-owned unreadable entries (such as Caddy state) are reported as partial-purge leftovers rather than aborting.
+- Recursive purge removes all contents inside `<install-dir>/config/`, including contents mounted into service directories via host bind mounts (`mount --bind`). Unmount any external bind-mounted config directories before running `--fresh` or `uninstall --purge`.
 
 ---
 

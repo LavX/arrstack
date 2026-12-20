@@ -19,12 +19,16 @@ general:
   debug: false
   embedded_subs_show_desired: false
   embedded_subtitles_parser: ffprobe
+{{#if emptyEnabledProviders}}
+  enabled_providers: []
+{{else}}
   enabled_providers:
   - opensubtitlescom
   - opensubtitles
   - embeddedsubtitles
   - addic7ed
   - yifysubtitles
+{{/if}}
   flask_secret_key: {{flaskSecretKey}}
   hi_extension: hi
   ip: '*'
@@ -45,7 +49,9 @@ general:
   # LAN clients on :6767 spoof X-Forwarded-For and bypass login rate limiting).
   trusted_proxy: '127.0.0.1'
   upgrade_frequency: 12
+  upgrade_manual: false
   upgrade_subs: true
+  upgrade_translated: false
   # Enables the "Embedded Subtitles Handling" section and flips the
   # "Treat Embedded Subtitles as Downloaded" checkbox on (both bound to the
   # same key in Bazarr+, see frontend/src/pages/Settings/Subtitles/index.tsx).

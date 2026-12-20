@@ -2,11 +2,13 @@ import {
   closeSync,
   constants as fsConstants,
   existsSync,
+  fstatSync,
   lstatSync,
   openSync,
   readdirSync,
   realpathSync,
   rmdirSync,
+  statSync,
   unlinkSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
@@ -37,6 +39,15 @@ export function ociOwnerIdPath(installDir: string): string {
   return join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id");
 }
 
+export interface PinnedInstallRoot {
+  fd: number;
+  readable: boolean;
+  dev: number;
+  ino: number;
+  absPath: string;
+  close: () => void;
+}
+
 export interface PurgeOptions {
   /**
    * When Bazarr+ managed OCI cleanup was incomplete (e.g. Docker daemon failed
@@ -45,6 +56,12 @@ export interface PurgeOptions {
    * be read by the current user.
    */
   preserveOciOwnerId?: boolean;
+  /**
+   * Pre-opened pinned root descriptor acquired BEFORE destructive teardown so
+   * purge never reopens `installDir` by pathname. Caller retains ownership and
+   * closes it in `finally`.
+   */
+  pinnedRoot?: PinnedInstallRoot;
   /**
    * Optional test hook invoked immediately before inspecting/removing each child
    * entry during pinned traversal (used for deterministic ancestor-replacement
@@ -266,29 +283,101 @@ function openRootDirPinned(absInstallDir: string): PinnedRootResult {
   }
 }
 
+export type PinInstallRootResult =
+  | { status: "ok"; root: PinnedInstallRoot }
+  | { status: "missing" }
+  | { status: "unpinnable" };
+
+/**
+ * Pin the intended install root directory to an open directory FD (falling back
+ * to Linux `O_PATH | O_DIRECTORY` on mode 0300 unreadable roots) and capture
+ * its `(dev, ino)` identity before asynchronous teardown begins.
+ */
+export function pinInstallRoot(installDir: string): PinInstallRootResult {
+  const absPath = resolve(installDir);
+  const opened = openRootDirPinned(absPath);
+  if (opened.status !== "ok") return opened;
+  try {
+    const st = fstatSync(opened.fd);
+    let closed = false;
+    return {
+      status: "ok",
+      root: {
+        fd: opened.fd,
+        readable: opened.readable,
+        dev: st.dev,
+        ino: st.ino,
+        absPath,
+        close: () => {
+          if (closed) return;
+          closed = true;
+          safeCloseFd(opened.fd);
+        },
+      },
+    };
+  } catch {
+    safeCloseFd(opened.fd);
+    return { status: "unpinnable" };
+  }
+}
+
+/**
+ * Verify that `installDir` still resolves to the exact same `(dev, ino)` as the
+ * descriptor pinned prior to teardown. Preserves legitimate aliases (such as
+ * `/home` <-> `/var/home`) while aborting if the root was replaced with another
+ * directory or symlink during Docker/OCI teardown.
+ */
+export function assertInstallRootUnchanged(
+  pinned: PinnedInstallRoot,
+  installDir: string,
+): void {
+  let cur: ReturnType<typeof statSync>;
+  try {
+    cur = statSync(pinned.absPath);
+  } catch (err: any) {
+    throw new Error(
+      `Cannot proceed with destructive teardown: install directory ${installDir} is no longer accessible or changed identity during teardown (${err?.message ?? err}).`,
+    );
+  }
+  if (!cur.isDirectory() || cur.dev !== pinned.dev || cur.ino !== pinned.ino) {
+    throw new Error(
+      `Cannot proceed with destructive teardown: install directory ${installDir} changed identity during teardown. Aborting to avoid operating on a replaced directory.`,
+    );
+  }
+}
+
 export async function purgeInstallDirDetailed(
   installDir: string,
   opts: PurgeOptions = {},
 ): Promise<PurgeDetailedResult> {
   const absInstallDir = resolve(installDir);
-  const keepOwnerPath = opts.preserveOciOwnerId ? ociOwnerIdPath(installDir) : null;
-  const shouldKeepInPlace = keepOwnerPath !== null && pathExistsNoFollow(keepOwnerPath);
 
   const removed: string[] = [];
   const preserved: string[] = [];
   let partial = false;
 
-  const root = openRootDirPinned(absInstallDir);
-  if (root.status === "missing") {
-    return { removed, preserved, partial };
-  }
-  if (root.status === "unpinnable") {
-    // Refuse unpinned absolute-path deletions when the install root cannot be
-    // pinned to a directory FD; report a partial purge instead.
-    return { removed, preserved: [installDir], partial: true };
+  let ownedRootFd: number | null = null;
+  let rootFd: number;
+  let rootReadable: boolean;
+
+  if (opts.pinnedRoot) {
+    rootFd = opts.pinnedRoot.fd;
+    rootReadable = opts.pinnedRoot.readable;
+  } else {
+    const root = openRootDirPinned(absInstallDir);
+    if (root.status === "missing") {
+      return { removed, preserved, partial };
+    }
+    if (root.status === "unpinnable") {
+      // Refuse unpinned absolute-path deletions when the install root cannot be
+      // pinned to a directory FD; report a partial purge instead.
+      return { removed, preserved: [installDir], partial: true };
+    }
+    ownedRootFd = root.fd;
+    rootFd = root.fd;
+    rootReadable = root.readable;
   }
 
-  const rootFd = root.fd;
   try {
     // Verify /proc/self/fd is mounted and usable before traversing; never report
     // a silent no-op purge if /proc is unavailable.
@@ -299,6 +388,10 @@ export async function purgeInstallDirDetailed(
         `Cannot safely purge ${installDir}: /proc/self/fd is unavailable (${err?.message ?? err}).`,
       );
     }
+
+    const shouldKeepInPlace =
+      Boolean(opts.preserveOciOwnerId) &&
+      pathExistsNoFollow(`/proc/self/fd/${rootFd}/config/bazarr/provider_hub/oci_owner_id`);
 
     for (const entry of PURGE_ENTRIES) {
       const target = join(installDir, entry);
@@ -325,7 +418,7 @@ export async function purgeInstallDirDetailed(
     }
 
     // Also remove any orphaned randomized state temp files created by writeState().
-    if (root.readable) {
+    if (rootReadable) {
       try {
         for (const name of readdirSync(`/proc/self/fd/${rootFd}`)) {
           if (!STATE_TMP_FILE_RE.test(name)) continue;
@@ -359,7 +452,7 @@ export async function purgeInstallDirDetailed(
       preserved.push(installDir);
     }
   } finally {
-    safeCloseFd(rootFd);
+    safeCloseFd(ownedRootFd);
   }
 
   return { removed, preserved, partial };
@@ -569,72 +662,100 @@ export async function resetInstallDirForFresh(
   const log = opts.log ?? console.log;
   const warn = opts.warn ?? console.warn;
 
-  // Preflight the OCI owner path chain BEFORE stopping containers or deleting
-  // state.json / admin.txt so symlinked config/bazarr or non-regular oci_owner_id
-  // aborts cleanly with zero data loss and zero Docker mutations.
-  const ownerPathCheck = validateBazarrOciOwnerPath(installDir);
-  if (ownerPathCheck.status === "unsafe") {
+  // Pin the intended install root BEFORE preflight, Docker teardown, and OCI
+  // cleanup so a concurrent root replacement during teardown cannot redirect
+  // OCI cleanup or purge onto another directory.
+  const pinResult = pinInstallRoot(installDir);
+  if (pinResult.status === "unpinnable") {
     throw new Error(
-      `Cannot continue fresh install: ${ownerPathCheck.error}. ` +
-        `Remove or relocate it manually before running 'arrstack install --fresh'.`,
+      `Cannot continue fresh install: could not safely pin install directory ${installDir}.`,
     );
   }
+  const pinnedRoot = pinResult.status === "ok" ? pinResult.root : undefined;
 
-  await ensureStackStopped(installDir, {
-    execFn: run,
-    removeOrphans: true,
-    log,
-    warn,
-  });
+  try {
+    // Preflight the OCI owner path chain BEFORE stopping containers or deleting
+    // state.json / admin.txt so symlinked config/bazarr or non-regular oci_owner_id
+    // aborts cleanly with zero data loss and zero Docker mutations.
+    const ownerPathCheck = validateBazarrOciOwnerPath(installDir);
+    if (ownerPathCheck.status === "unsafe") {
+      throw new Error(
+        `Cannot continue fresh install: ${ownerPathCheck.error}. ` +
+          `Remove or relocate it manually before running 'arrstack install --fresh'.`,
+      );
+    }
 
-  const ociCleanup = await cleanupBazarrManagedOci(installDir, {
-    execFn: run,
-    removeVolumes: true,
-    log,
-  });
-  if (ociCleanup.incomplete) {
-    const filter = ociCleanup.ownerId
-      ? `--filter label=bazarr-plus.managed=true --filter label=bazarr-plus.owner=${ociCleanup.ownerId}`
-      : "--filter label=bazarr-plus.managed=true";
-    warn(
-      `Warning: Bazarr+ managed OCI cleanup was incomplete. Inspect leftover resources with: docker ps -a ${filter} (and docker volume ls ${filter})`,
-    );
-  }
+    await ensureStackStopped(installDir, {
+      execFn: run,
+      removeOrphans: true,
+      log,
+      warn,
+    });
 
-  // Re-evaluate post-shutdown so an oci_owner_id created by Bazarr+ right
-  // before shutdown completed is still preserved if OCI cleanup was incomplete.
-  const postOwnerCheck = validateBazarrOciOwnerPath(installDir);
-  if (postOwnerCheck.status === "unsafe") {
-    throw new Error(
-      `Cannot continue fresh install: ${postOwnerCheck.error}. ` +
-        `Remove or relocate it manually before running 'arrstack install --fresh'.`,
-    );
-  }
-  const preserveOwner =
-    ociCleanup.incomplete &&
-    (postOwnerCheck.status === "ok" || postOwnerCheck.status === "unreadable");
-  const purgeRes = await purgeInstallDirDetailed(installDir, {
-    preserveOciOwnerId: preserveOwner,
-  });
-  for (const path of purgeRes.removed) {
-    log(`Removed: ${path}`);
-  }
-  for (const path of purgeRes.preserved) {
-    warn(`Preserved (partial purge): ${path}`);
-  }
+    if (pinnedRoot) {
+      assertInstallRootUnchanged(pinnedRoot, installDir);
+    }
 
-  const ownerPath = ociOwnerIdPath(installDir);
-  const absOwnerPath = resolve(ownerPath);
-  const ownerIdPreserved = preserveOwner && pathExistsNoFollow(ownerPath);
-  if (ownerIdPreserved && !purgeRes.preserved.includes(absOwnerPath)) {
-    warn(`Preserved ${ownerPath} so remaining OCI resources can be cleaned up.`);
-  }
+    const ociCleanup = await cleanupBazarrManagedOci(installDir, {
+      execFn: run,
+      removeVolumes: true,
+      log,
+    });
+    if (ociCleanup.incomplete) {
+      const filter = ociCleanup.ownerId
+        ? `--filter label=bazarr-plus.managed=true --filter label=bazarr-plus.owner=${ociCleanup.ownerId}`
+        : "--filter label=bazarr-plus.managed=true";
+      warn(
+        `Warning: Bazarr+ managed OCI cleanup was incomplete. Inspect leftover resources with: docker ps -a ${filter} (and docker volume ls ${filter})`,
+      );
+    }
 
-  return {
-    ociCleanup,
-    removed: purgeRes.removed,
-    preserved: purgeRes.preserved,
-    partial: purgeRes.partial,
-    ownerIdPreserved,
-  };
+    if (pinnedRoot) {
+      assertInstallRootUnchanged(pinnedRoot, installDir);
+    }
+
+    // Re-evaluate post-shutdown so an oci_owner_id created by Bazarr+ right
+    // before shutdown completed is still preserved if OCI cleanup was incomplete.
+    const postOwnerCheck = validateBazarrOciOwnerPath(installDir);
+    if (postOwnerCheck.status === "unsafe") {
+      throw new Error(
+        `Cannot continue fresh install: ${postOwnerCheck.error}. ` +
+          `Remove or relocate it manually before running 'arrstack install --fresh'.`,
+      );
+    }
+    const preserveOwner =
+      ociCleanup.incomplete &&
+      (postOwnerCheck.status === "ok" || postOwnerCheck.status === "unreadable");
+    const purgeRes = await purgeInstallDirDetailed(installDir, {
+      preserveOciOwnerId: preserveOwner,
+      pinnedRoot,
+    });
+    for (const path of purgeRes.removed) {
+      log(`Removed: ${path}`);
+    }
+    for (const path of purgeRes.preserved) {
+      warn(`Preserved (partial purge): ${path}`);
+    }
+
+    const ownerPath = ociOwnerIdPath(installDir);
+    const absOwnerPath = resolve(ownerPath);
+    const ownerIdPreserved =
+      preserveOwner &&
+      (pinnedRoot
+        ? pathExistsNoFollow(`/proc/self/fd/${pinnedRoot.fd}/config/bazarr/provider_hub/oci_owner_id`)
+        : pathExistsNoFollow(ownerPath));
+    if (ownerIdPreserved && !purgeRes.preserved.includes(absOwnerPath)) {
+      warn(`Preserved ${ownerPath} so remaining OCI resources can be cleaned up.`);
+    }
+
+    return {
+      ociCleanup,
+      removed: purgeRes.removed,
+      preserved: purgeRes.preserved,
+      partial: purgeRes.partial,
+      ownerIdPreserved,
+    };
+  } finally {
+    pinnedRoot?.close();
+  }
 }

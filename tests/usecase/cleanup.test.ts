@@ -685,3 +685,105 @@ test("pinned-FD partial purge resists concurrent ancestor replacement with a sym
     expect(readFileSync(join(movedStack, "config", "bazarr", "provider_hub", "oci_owner_id"), "utf-8").trim()).toBe("aabbccdd11223344");
   }
 });
+
+test("resetInstallDirForFresh and runUninstall --purge abort if installDir is replaced during Docker teardown before purge begins, while still allowing legitimate directory aliases", async () => {
+  const makeSwapFixture = () => {
+    const root = makeTempDir("arrstack-teardown-swap-");
+    const stackDir = join(root, "stack");
+    const movedDir = join(root, "stack.moved");
+    const extDir = join(root, "external");
+
+    mkdirSync(join(stackDir, "config", "sonarr"), { recursive: true });
+    writeFileSync(join(stackDir, "docker-compose.yml"), "services:\n  sonarr:\n    image: x\n");
+    writeFileSync(join(stackDir, "config", "sonarr", "config.xml"), "<Internal/>");
+    writeState(stackDir, {
+      schema_version: 1,
+      installer_version: "1.2.3",
+      install_dir: stackDir,
+      storage_root: "/data",
+      extra_paths: [],
+      admin: { username: "admin" },
+      services_enabled: ["sonarr"],
+      gpu: { vendor: "none" },
+      remote_access: { mode: "none" },
+      local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
+      vpn: { enabled: false },
+      timezone: "UTC",
+      puid: 1000,
+      pgid: 1000,
+      subtitle_languages: ["en"],
+      api_keys: {},
+      secrets: {},
+    });
+
+    mkdirSync(join(extDir, "config", "bazarr", "provider_hub"), { recursive: true });
+    writeFileSync(join(extDir, "state.json"), '{"victim":true}');
+    writeFileSync(join(extDir, "config", "bazarr", "provider_hub", "oci_owner_id"), "deadbeef01234567\n");
+
+    return { stackDir, movedDir, extDir };
+  };
+
+  // Case 1: resetInstallDirForFresh aborts if stackDir is swapped during `docker compose down`!
+  const f1 = makeSwapFixture();
+  const ociCalls1: string[][] = [];
+  await expect(
+    resetInstallDirForFresh(f1.stackDir, {
+      log: () => {},
+      warn: () => {},
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("down")) {
+          renameSync(f1.stackDir, f1.movedDir);
+          symlinkSync(f1.extDir, f1.stackDir);
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        }
+        if (argv.includes("label=bazarr-plus.managed=true")) {
+          ociCalls1.push(argv);
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    }),
+  ).rejects.toThrow(/changed identity during teardown/);
+  expect(ociCalls1).toHaveLength(0);
+  expect(readFileSync(join(f1.extDir, "state.json"), "utf-8")).toBe('{"victim":true}');
+
+  // Case 2: runUninstall --purge also aborts if stackDir is swapped during `docker compose down`!
+  const f2 = makeSwapFixture();
+  const ociCalls2: string[][] = [];
+  await expect(
+    runUninstall(f2.stackDir, true, {
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("down")) {
+          renameSync(f2.stackDir, f2.movedDir);
+          symlinkSync(f2.extDir, f2.stackDir);
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        }
+        if (argv.includes("label=bazarr-plus.managed=true")) {
+          ociCalls2.push(argv);
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    }),
+  ).rejects.toThrow(/changed identity during teardown/);
+  expect(ociCalls2).toHaveLength(0);
+  expect(readFileSync(join(f2.extDir, "state.json"), "utf-8")).toBe('{"victim":true}');
+
+  // Case 3: Legitimate installation-directory alias (e.g. /home <-> /var/home) succeeds cleanly!
+  const aliasRoot = makeTempDir("arrstack-alias-ok-");
+  const realStack = join(aliasRoot, "real-stack");
+  const aliasStack = join(aliasRoot, "alias-stack");
+  mkdirSync(join(realStack, "config", "sonarr"), { recursive: true });
+  writeFileSync(join(realStack, "state.json"), "{}");
+  writeFileSync(join(realStack, "config", "sonarr", "config.xml"), "<Config/>");
+  symlinkSync(realStack, aliasStack);
+
+  const aliasRes = await resetInstallDirForFresh(aliasStack, {
+    log: () => {},
+    warn: () => {},
+    execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+  });
+  expect(aliasRes.partial).toBe(false);
+  expect(existsSync(join(realStack, "state.json"))).toBe(false);
+  expect(existsSync(join(realStack, "config"))).toBe(false);
+});

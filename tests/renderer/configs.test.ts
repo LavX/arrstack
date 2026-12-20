@@ -212,25 +212,42 @@ describe("bazarr config.yaml", () => {
     expect(output).toContain("setup_complete: true");
   });
 
-  test("sets Bazarr+ 2.8+ fresh OpenRouter routing default (smartfast) on fresh renders without overwriting upgrades", () => {
+  test("sets Bazarr+ 2.8+ fresh defaults (smartfast routing, upgrade_manual/upgrade_translated false) on fresh renders without overwriting upgrades, and supports emptyEnabledProviders for DB recovery", () => {
     const fresh = renderBazarrConfig(opts);
     expect(fresh).toContain("translator:");
     expect(fresh).toContain("openrouter_provider_routing: smartfast");
+    expect(fresh).toContain("upgrade_manual: false");
+    expect(fresh).toContain("upgrade_translated: false");
+    expect(fresh).toContain("- opensubtitles");
+    expect(fresh).toContain("- addic7ed");
 
-    // Existing configs without translator routing (or with custom routing) keep their setting on merge.
+    // Recovery over an existing DB renders enabled_providers: [] so Bazarr+
+    // startup seeding does not re-enable disabled or removed providers.
+    const recovery = renderBazarrConfig({ ...opts, emptyEnabledProviders: true });
+    expect(recovery).toContain("enabled_providers: []");
+    expect(recovery).not.toContain("- opensubtitles");
+    expect(recovery).not.toContain("- addic7ed");
+
+    // Existing configs without translator routing or upgrade toggles (or with custom values)
+    // keep their settings on merge.
     const legacyExisting = "auth:\n  apikey: existing-key\n  type: form\n";
     const mergedLegacy = mergeBazarrConfig(legacyExisting, opts);
     expect(mergedLegacy).not.toContain("openrouter_provider_routing");
+    expect(mergedLegacy).not.toContain("upgrade_manual");
+    expect(mergedLegacy).not.toContain("upgrade_translated");
 
     const customExisting = [
       "auth:",
       "  apikey: existing-key",
       "  type: form",
+      "general:",
+      "  upgrade_manual: true",
       "translator:",
       "  openrouter_provider_routing: throughput",
     ].join("\n");
     const mergedCustom = mergeBazarrConfig(customExisting, opts);
     expect(mergedCustom).toContain("openrouter_provider_routing: throughput");
+    expect(mergedCustom).toContain("upgrade_manual: true");
     expect(mergedCustom).not.toContain("smartfast");
   });
 });

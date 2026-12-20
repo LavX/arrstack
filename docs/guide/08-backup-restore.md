@@ -172,14 +172,14 @@ docker compose -f ~/arrstack/docker-compose.yml start sonarr
 
 ## `--fresh` vs `--resume`, exactly
 
-| Flag                | Touches `state.json`                 | Touches `~/arrstack/config/`                                  | Touches `~/arrstack/data/` | When to use |
+| Flag                | Touches `state.json` & `admin.txt`   | Touches `~/arrstack/config/`                                  | Touches `~/arrstack/data/` | When to use |
 |---------------------|--------------------------------------|---------------------------------------------------------------|----------------------------|-------------|
 | `--resume`          | Reads existing, rewrites at the end  | Leaves existing files, re-creates missing dirs and seed files | Leaves alone               | Continue after a partial install, restore, or repair missing config |
-| `--fresh`           | Ignores existing, writes fresh       | Overwrites seeded files (`.env`, Caddyfile, `config.xml`, `config.yaml`, dnsmasq.conf, etc.) in place; does not delete existing service DBs | Leaves alone               | Start over from a clean wizard without re-creating media |
-| `uninstall`         | Preserves                            | Preserves                                                     | Preserves                  | Stop running, keep everything (`docker compose down`) |
-| `uninstall --purge` | Preserves                            | **Deletes** `~/arrstack/config/`                              | Preserves                  | Wipe service state but keep media |
+| `--fresh`           | **Deletes** existing, then writes fresh | **Deletes** `~/arrstack/config/` (plus `.env`, `docker-compose.yml`, `Caddyfile`, `caddy/`, `FIRST-RUN.md`, `install.log`, and Bazarr+ OCI cache volumes), then recreates fresh | Leaves alone               | Start over from a clean wizard and clean service databases without deleting media |
+| `uninstall`         | Preserves                            | Preserves                                                     | Preserves                  | Stop running, remove Compose and Bazarr+ OCI containers/networks, keep everything on disk |
+| `uninstall --purge` | **Deletes** `state.json` & `admin.txt` | **Deletes** `~/arrstack/config/` (plus Compose/Caddy/env files and Bazarr+ OCI cache volumes) | Preserves                  | Wipe stack configs and service databases while keeping media |
 
-`--fresh` never deletes anything under `~/arrstack`. It simply re-renders every file the installer owns, which means existing service databases survive and may conflict with the fresh seed. If you want a truly clean slate, run `arrstack uninstall --purge` first, then `arrstack install --fresh`. Your media (`data/media`, `data/torrents`) is never touched by either flag.
+Both `--fresh` and `uninstall --purge` stop containers first, clean up Bazarr+ managed OCI resources, and recursively purge installer-owned files in `~/arrstack` (including `state.json`, `admin.txt`, and all service databases under `~/arrstack/config/`). If OCI cleanup was incomplete, `config/bazarr/provider_hub/oci_owner_id` is preserved in place as a partial purge so remaining OCI resources can still be removed. Warning: recursive purge traverses bind-mounted configuration directories inside `~/arrstack/config/`, so unmount any external bind mounts under `config/` before running `--fresh` or `uninstall --purge`. Your media (`data/media`, `data/torrents`, and `extra_paths`) is never touched by either command.
 
 ## Testing your backup
 

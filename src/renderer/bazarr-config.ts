@@ -13,6 +13,10 @@ export interface BazarrConfigOptions {
   flaskSecretKey: string;
   sonarrApiKey: string;
   radarrApiKey: string;
+  // When recreating a missing/empty config.yaml over an existing Bazarr+
+  // database, render `enabled_providers: []` so Bazarr+ startup seeding does
+  // not silently re-enable disabled providers or resurrect removed ones.
+  emptyEnabledProviders?: boolean;
 }
 
 export interface MergeBazarrConfigOptions {
@@ -94,7 +98,9 @@ export function renderBazarrConfig(opts: BazarrConfigOptions): string {
 
 /**
  * Returns true if `yamlText` is an empty, whitespace-only, or comment-only YAML
- * document (matching Bazarr+ fresh initialization). Explicit `null`, scalars,
+ * document. Bazarr+ itself treats zero-byte config.yaml as fresh
+ * (bazarr/app/config.py:2124); the installer intentionally also treats
+ * whitespace/comment-only YAML documents as empty. Explicit `null`, scalars,
  * sequences, and syntax errors return false so malformed nonempty configs are
  * still rejected.
  */

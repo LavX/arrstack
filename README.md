@@ -204,7 +204,7 @@ Add a drive later by mounting it on the host, re-running `arrstack`, and enterin
 | `arrstack update` | Pulls images, recreates containers, health-checks them, and seeds any missing Sonarr/Radarr/Prowlarr admin login. Configs and media untouched |
 | `arrstack show-password` | Prints `<install-dir>/admin.txt` (username, password, timestamp) to stdout |
 | `arrstack logs <svc>` | Follows `docker compose logs -f <svc>` for one service (`jellyfin`, `sonarr`, etc) |
-| `arrstack uninstall` | `docker compose down` only. Preserves `config/`, `state.json`, `admin.txt`, and media. Add `--purge` to also delete `<install-dir>/config/`; `state.json`, `admin.txt`, and media still survive |
+| `arrstack uninstall` | Stops and removes Compose containers (`docker compose down --remove-orphans`) and Bazarr+ managed OCI containers/networks. Preserves `config/`, `state.json`, `admin.txt`, and media. Add `--purge` to also delete installer-owned files in `<install-dir>` (`state.json`, `admin.txt`, `docker-compose.yml`, `.env`, `Caddyfile`, `FIRST-RUN.md`, `install.log`, `caddy/`, and `config/`, plus Bazarr+ OCI cache volumes); media (`storage_root` and `extra_paths`) always survives, and `config/bazarr/provider_hub/oci_owner_id` is preserved in place if OCI cleanup was incomplete |
 
 Global flags: `--verbose`, `--non-interactive`.
 `install` flags: `--fresh`, `--resume`, `--yes`, `--install-dir <path>`.

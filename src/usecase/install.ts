@@ -212,10 +212,11 @@ export function writeBazarrConfigFile(
     : existsSync(configPath)
       ? readFileSync(configPath, "utf-8")
       : null;
-  // Bazarr+ initializes a zero-byte config.yaml and treats empty/comment-only
-  // documents as a fresh install (bazarr/app/config.py:2043-2050, 2122-2124).
-  // Render fresh config when absent or empty; continue rejecting malformed
-  // nonempty YAML (scalars, explicit null, sequences, or syntax errors).
+  // Bazarr+ initializes a zero-byte config.yaml as a fresh install
+  // (bazarr/app/config.py:2043-2050, 2122-2124); the installer intentionally
+  // also treats whitespace/comment-only YAML documents as empty. Continue
+  // rejecting malformed nonempty YAML (scalars, explicit null, sequences, or
+  // syntax errors).
   if (existing !== null && !isEmptyBazarrYaml(existing)) {
     content = mergeBazarrConfig(existing, opts, mergeOpts);
     outcome = "merged";
@@ -647,6 +648,16 @@ export async function runInstall(
         apiKeys["bazarr"] = generateApiKey();
         forceApiKey = existingBazarrYaml !== undefined;
       }
+      // When recreating a missing/empty config.yaml over an existing Bazarr+
+      // database (unless this is an interrupted fresh install whose Step 8b
+      // already persisted explicit empty [] history without completion), render
+      // `enabled_providers: []` so Bazarr+ startup seeding does not re-enable
+      // disabled providers or resurrect removed ones.
+      const isRecoveringExistingBazarrDb =
+        hadExistingBazarrDb &&
+        (!hadExplicitProviderHistory ||
+          Boolean(effectiveState.install_completed_at) ||
+          (bazarrProvidersProvisioned !== undefined && bazarrProvidersProvisioned.length > 0));
       const outcome = writeBazarrConfigFile(
         bazarrConfigPath,
         {
@@ -656,6 +667,7 @@ export async function runInstall(
           flaskSecretKey: bazarrFlaskSecret,
           sonarrApiKey: apiKeys["sonarr"] ?? "",
           radarrApiKey: apiKeys["radarr"] ?? "",
+          emptyEnabledProviders: isRecoveringExistingBazarrDb,
         },
         state.puid,
         state.pgid,

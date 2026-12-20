@@ -1598,16 +1598,20 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     );
     expect(readFileSync(cfgPath, "utf-8")).toContain("username: admin");
     expect(readFileSync(cfgPath, "utf-8")).toContain("openrouter_provider_routing: smartfast");
+    expect(readFileSync(cfgPath, "utf-8")).toContain("upgrade_manual: false");
+    expect(readFileSync(cfgPath, "utf-8")).toContain("upgrade_translated: false");
+    expect(readFileSync(cfgPath, "utf-8")).toContain("- opensubtitles");
   });
 
-  test("zero-byte config.yaml with existing db/bazarr.db preserves legacy provider history (ZERO Hub POST/PATCH) and restarts predating Bazarr container", async () => {
+  test("zero-byte config.yaml with existing db/bazarr.db renders enabled_providers: [], preserves legacy provider history (ZERO Hub POST/PATCH, no Hub skip), and restarts predating Bazarr container", async () => {
     const installDir = mkdtempSync(join(tmpdir(), "arrstack-zero-legacy-"));
     const storageDir = mkdtempSync(join(tmpdir(), "arrstack-zero-legacy-store-"));
     dirs.push(installDir, storageDir);
 
     mkdirSync(join(installDir, "config", "bazarr", "config"), { recursive: true });
     mkdirSync(join(installDir, "config", "bazarr", "db"), { recursive: true });
-    writeFileSync(join(installDir, "config", "bazarr", "config", "config.yaml"), "");
+    const cfgPath = join(installDir, "config", "bazarr", "config", "config.yaml");
+    writeFileSync(cfgPath, "");
     writeFileSync(join(installDir, "config", "bazarr", "db", "bazarr.db"), "existing-sqlite-db");
 
     let hubMutations = 0;
@@ -1634,10 +1638,20 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         );
       }
       if (u.endsWith("/provider-hub/providers")) {
-        // User previously removed addic7ed and disabled opensubtitles!
+        // Model Bazarr+ startup honoring rendered general.enabled_providers: if
+        // the installer had mistakenly written the 5 default providers into
+        // config.yaml, Bazarr+ would stage/re-enable them on startup!
+        const renderedYaml = readFileSync(cfgPath, "utf-8");
+        const startupReenabledOpenSubs = renderedYaml.includes("- opensubtitles");
         return new Response(
           JSON.stringify({
-            data: [{ provider_id: "opensubtitles", state: "installed", enabled: false }],
+            data: [
+              {
+                provider_id: "opensubtitles",
+                state: "active",
+                enabled: startupReenabledOpenSubs,
+              },
+            ],
           }),
           { status: 200 },
         );
@@ -1675,9 +1689,20 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       },
     );
 
+    // Rendered config.yaml over an existing DB MUST set enabled_providers: []
+    // so Bazarr+ startup seeding does not re-enable disabled/removed providers!
+    const finalYaml = readFileSync(cfgPath, "utf-8");
+    expect(finalYaml).toContain("enabled_providers: []");
+    expect(finalYaml).not.toContain("- opensubtitles");
+    expect(finalYaml).not.toContain("- addic7ed");
+
     // Existing db/bazarr.db without explicit provider history MUST keep conservative
-    // upgrade semantics (zero POST/PATCH, protecting removed addic7ed & disabled opensubtitles).
+    // upgrade semantics (zero POST/PATCH, protecting removed addic7ed & disabled opensubtitles)
+    // AND Provider Hub MUST actually complete (no skipped: error in install.log)!
     expect(hubMutations).toBe(0);
+    const installLog = readFileSync(join(installDir, "install.log"), "utf-8");
+    expect(installLog).not.toContain('"step":"provider-hub","msg":"skipped:');
+    expect(installLog).not.toContain("list providers returned invalid state");
     // Recreated config.yaml while container predated the write MUST restart bazarr!
     expect(dockerCalls.some((c) => c.includes("restart") && c.includes("bazarr"))).toBe(true);
   });

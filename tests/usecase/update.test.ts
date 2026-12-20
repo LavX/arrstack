@@ -784,17 +784,20 @@ test("readStateOrExplain throws safe backup guidance leaving corrupt state.json 
   expect(() => readStateOrExplain(dir)).toThrow(/left untouched on disk.*state\.json\.bak.*--fresh deletes config\//);
   expect(readFileSync(join(dir, "state.json"), "utf-8")).toBe(corruptContent);
 
-  // Legacy plain numeric bazarr_providers_pending_jobs entries migrate cleanly to { job_id }.
+  // Legacy plain numeric AND null bazarr_providers_pending_jobs entries migrate cleanly to { job_id }.
   writeFileSync(
     join(dir, "state.json"),
     JSON.stringify({
       ...VALID_STATE,
       install_dir: dir,
-      bazarr_providers_pending_jobs: { opensubtitles: 77 },
+      bazarr_providers_pending_jobs: { opensubtitles: 77, podnapisi: null },
     }),
   );
   const migrated = readStateOrExplain(dir);
-  expect(migrated?.bazarr_providers_pending_jobs).toEqual({ opensubtitles: { job_id: 77 } });
+  expect(migrated?.bazarr_providers_pending_jobs).toEqual({
+    opensubtitles: { job_id: 77 },
+    podnapisi: { job_id: null },
+  });
 });
 
 test("runUpdate seeds arr admin credentials from admin.txt after a failed install", async () => {

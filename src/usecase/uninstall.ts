@@ -12,7 +12,10 @@ export async function runUninstall(installDir: string, purge: boolean): Promise<
   const composeFile = join(installDir, "docker-compose.yml");
 
   console.log("Stopping and removing containers...");
-  const down = await exec(`docker compose -f "${composeFile}" down`, { timeoutMs: 120_000 });
+  const down = await exec(
+    ["docker", "compose", "-f", composeFile, "down"],
+    { timeoutMs: 120_000 },
+  );
   if (!down.ok) {
     console.warn(`docker compose down returned an error: ${down.stderr}`);
   }

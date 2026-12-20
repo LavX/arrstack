@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { readStateOrExplain, writeState, readAdminCredentials } from "../state/store.js";
 import { reconcileServices } from "../state/reconcile.js";
 import { exec } from "../lib/exec.js";
+import { shellQuote } from "../lib/shell.js";
 import { getServicesByIds } from "../catalog/index.js";
 import type { Service } from "../catalog/schema.js";
 import type { PendingHubJob, State } from "../state/schema.js";
@@ -461,7 +462,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       logAndEcho(`[update]   phase ${phase}: ${ms}ms`);
     }
     logAndEcho(`[update]   total: ${total}ms`);
-    logAndEcho("[update] done. Run 'arrstack doctor' to verify.");
+    logAndEcho(`[update] done. Run 'arrstack doctor --install-dir ${shellQuote(installDir)}' to verify.`);
   } finally {
     try { fsyncSync(fd); } catch { /* ignore */ }
     closeSync(fd);

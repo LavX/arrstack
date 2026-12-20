@@ -452,10 +452,10 @@ describe("configureBazarrProviderHub", () => {
       if (u.endsWith("/api/system/jobs?id=99")) {
         jobPolls += 1;
         if (jobPolls === 1) {
-          return new Response(JSON.stringify({ data: [{ job_id: 99, status: "running" }] }), { status: 200 });
+          return new Response(JSON.stringify({ data: [{ job_id: 99, session: "sess-99", status: "running" }] }), { status: 200 });
         }
         providerStates.set("opensubtitles", { state: "active", enabled: false });
-        return new Response(JSON.stringify({ data: [{ job_id: 99, status: "completed" }] }), { status: 200 });
+        return new Response(JSON.stringify({ data: [{ job_id: 99, session: "sess-99", status: "completed" }] }), { status: 200 });
       }
       if (u.endsWith("/providers/opensubtitles") && init.method === "PATCH") {
         providerStates.set("opensubtitles", { state: "active", enabled: true });
@@ -493,7 +493,7 @@ describe("configureBazarrProviderHub", () => {
       }
       if (u.endsWith("/api/system/jobs?id=77")) {
         return new Response(
-          JSON.stringify({ data: [{ job_id: 77, status: "failed", error: { message: "bundle signature invalid" } }] }),
+          JSON.stringify({ data: [{ job_id: 77, session: "sess-77", status: "failed", error: { message: "bundle signature invalid" } }] }),
           { status: 200 },
         );
       }
@@ -602,7 +602,7 @@ describe("configureBazarrProviderHub", () => {
       if (u.endsWith("/api/system/jobs?id=202")) {
         jobPolls += 1;
         providerStates.set("opensubtitles", { state: "active", enabled: true });
-        return new Response(JSON.stringify({ data: [{ job_id: 202, status: "completed" }] }), { status: 200 });
+        return new Response(JSON.stringify({ data: [{ job_id: 202, session: "sess-202", status: "completed" }] }), { status: 200 });
       }
       return new Response("{}", { status: 200 });
     }) as any;
@@ -920,6 +920,146 @@ describe("configureBazarrProviderHub", () => {
     });
     expect(installPostCount).toBe(2);
     expect(retried.pendingJobs).toEqual({});
+  });
+
+  test("preserves pending jobs on malformed /api/system/jobs rows, handles confirmed absent & unkeyed legacy entries, and ignores mid-poll session restarts", async () => {
+    // Part A: Malformed HTTP 200 job payloads must NEVER delete pending or suppress retries.
+    const malformedPayloads: unknown[][] = [
+      [null],
+      [{ job_id: 55, session: "sess-A" }],
+      [{ job_id: 55, status: "running" }],
+      [{ job_id: 55, session: "sess-A", status: "bogus" }],
+      [{ job_id: 55, session: "sess-A", status: "running" }, { job_id: 55, session: "sess-A", status: "running" }],
+    ];
+    for (const data of malformedPayloads) {
+      let posts = 0;
+      globalThis.fetch = (async (url: any, init: any = {}) => {
+        const u = String(url);
+        if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+        if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
+        if (u.endsWith("/provider-hub/providers")) {
+          return new Response(
+            JSON.stringify({ data: IDS.slice(1).map((provider_id) => ({ provider_id, state: "active", enabled: true })) }),
+            { status: 200 },
+          );
+        }
+        if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+          posts += 1;
+          return new Response(JSON.stringify({ job_id: 99 }), { status: 202 });
+        }
+        if (u.endsWith("/api/system/jobs?id=55")) {
+          return new Response(JSON.stringify({ data }), { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      }) as any;
+
+      const res = await configureBazarrProviderHub({
+        apiKey: "K",
+        mode: "update",
+        previouslyProvisioned: IDS.slice(1),
+        pendingJobs: { opensubtitles: { job_id: 55, session: "sess-A" } },
+        base: "http://bz.test",
+        pollTimeoutMs: 25,
+        pollIntervalMs: 5,
+      });
+      expect(posts).toBe(0);
+      expect(res.provisioned).not.toContain("opensubtitles");
+      expect(res.pendingJobs).toEqual({ opensubtitles: { job_id: 55, session: "sess-A" } });
+    }
+
+    // Part B: Confirmed absent job (HTTP 200, data: []) clears pending and marks absent provider provisioned with ZERO POSTs.
+    let absentPosts = 0;
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({ data: IDS.slice(1).map((provider_id) => ({ provider_id, state: "active", enabled: true })) }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+        absentPosts += 1;
+        return new Response(JSON.stringify({ job_id: 99 }), { status: 202 });
+      }
+      if (u.endsWith("/api/system/jobs?id=55")) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+    const absentRes = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: IDS.slice(1),
+      pendingJobs: { opensubtitles: { job_id: 55, session: "sess-A" } },
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(absentPosts).toBe(0);
+    expect(absentRes.provisioned).toContain("opensubtitles");
+    expect(absentRes.pendingJobs).toEqual({});
+
+    // Part C: Unkeyed legacy pending entry ({ job_id: 77 } without session) takes conservative non-reinstall branch.
+    const unkeyedRes = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: IDS.slice(1),
+      pendingJobs: { opensubtitles: { job_id: 77 } },
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(absentPosts).toBe(0);
+    expect(unkeyedRes.provisioned).toContain("opensubtitles");
+    expect(unkeyedRes.pendingJobs).toEqual({});
+
+    // Part D: Mid-poll Bazarr+ restart (poll 1 sees session A running, subsequent polls see session B failed)
+    // must NOT treat foreign session B's failure as ProviderInstallFailedError and must keep session A pending!
+    let restartPolls = 0;
+    const restartLogs: string[] = [];
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({ data: IDS.slice(1).map((provider_id) => ({ provider_id, state: "active", enabled: true })) }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+        return new Response(JSON.stringify({ job_id: 55 }), { status: 202 });
+      }
+      if (u.endsWith("/api/system/jobs?id=55")) {
+        restartPolls += 1;
+        if (restartPolls === 1) {
+          return new Response(
+            JSON.stringify({ data: [{ job_id: 55, session: "sess-A", status: "running" }] }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            data: [{ job_id: 55, session: "sess-B", status: "failed", error: { message: "unrelated job" } }],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+    const restartRes = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "install",
+      base: "http://bz.test",
+      pollTimeoutMs: 40,
+      pollIntervalMs: 5,
+      log: (m) => restartLogs.push(m),
+    });
+    expect(restartPolls).toBeGreaterThanOrEqual(2);
+    expect(restartRes.pendingJobs).toEqual({ opensubtitles: { job_id: 55, session: "sess-A" } });
+    expect(restartLogs.some((m) => m.includes("unrelated job"))).toBe(false);
   });
 
   test("falls back to { manifest } payload for older catalogs lacking source/version", async () => {

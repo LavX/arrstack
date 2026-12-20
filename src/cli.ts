@@ -14,6 +14,7 @@ import { tailLogs } from "./usecase/logs.js";
 import { purgeInstallDir } from "./usecase/cleanup.js";
 import { runHosts, revertHosts } from "./usecase/hosts.js";
 import { exec } from "./lib/exec.js";
+import { shellQuote } from "./lib/shell.js";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 
@@ -54,7 +55,7 @@ program
       if (existsSync(composeFile)) {
         console.log("Stopping and removing existing containers...");
         const down = await exec(
-          `docker compose -f "${composeFile}" down --remove-orphans`,
+          ["docker", "compose", "-f", composeFile, "down", "--remove-orphans"],
           { timeoutMs: 120_000 }
         );
         if (!down.ok) {
@@ -82,7 +83,7 @@ program
           console.log(`  ${url.name}: ${url.url}`);
         }
         console.log(`  Admin user: ${result.adminUser} (password in ${join(installDir, "admin.txt")})`);
-        console.log(`  Verify: arrstack doctor --install-dir ${installDir}`);
+        console.log(`  Verify: arrstack doctor --install-dir ${shellQuote(installDir)}`);
       } catch (err: any) {
         console.error(`\nInstall failed: ${err.message ?? String(err)}`);
         process.exit(1);

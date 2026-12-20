@@ -3,10 +3,13 @@ import { z } from "zod";
 export const StrictIsoDatetime = z.string().datetime({ offset: true });
 
 export const PendingHubJobSchema = z.preprocess(
-  (v) => (typeof v === "number" && Number.isInteger(v) ? { job_id: v } : v),
+  (v) =>
+    v === null || (typeof v === "number" && Number.isInteger(v))
+      ? { job_id: v }
+      : v,
   z.object({
     job_id: z.number().int().nullable(),
-    session: z.string().optional(),
+    session: z.string().min(1).optional(),
   }),
 );
 export type PendingHubJob = z.infer<typeof PendingHubJobSchema>;

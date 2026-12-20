@@ -2,6 +2,7 @@
 import React from "react";
 import { Box, Text } from "ink";
 import { colors } from "../shared/theme.js";
+import { shellQuote } from "../../lib/shell.js";
 
 interface DoneScreenProps {
   urls: Array<{
@@ -30,6 +31,11 @@ export function DoneScreen({
 }: DoneScreenProps) {
   const bazarr = urls.find((u) => u.name === "Bazarr+" || u.name === "Bazarr");
   const adminPath = installDir ? `${installDir}/admin.txt` : "~/arrstack/admin.txt";
+  const defaultInstallDir = `${process.env.HOME ?? ""}/arrstack`;
+  const dirFlag =
+    installDir && installDir !== defaultInstallDir
+      ? ` --install-dir ${shellQuote(installDir)}`
+      : "";
   return (
     <Box flexDirection="column">
       <Text bold color={colors.primary}>arrstack is running.</Text>
@@ -171,7 +177,7 @@ export function DoneScreen({
             {"     "}the LAN fallback URLs listed above, or run
           </Text>
           <Text color={colors.accent}>
-            {"       "}arrstack hosts
+            {"       "}arrstack hosts{dirFlag}
           </Text>
           <Text color={colors.muted}>
             {"     "}to map every *.{publicAccess.domain} name to
@@ -184,7 +190,9 @@ export function DoneScreen({
 
       <Text> </Text>
 
-      <Text color={colors.muted}>Day-two: arrstack doctor | arrstack update | arrstack hosts | arrstack show-password</Text>
+      <Text color={colors.muted}>
+        Day-two: arrstack doctor{dirFlag} | arrstack update{dirFlag} | arrstack hosts{dirFlag} | arrstack show-password{dirFlag}
+      </Text>
     </Box>
   );
 }

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   readState,
+  readStateOrExplain,
   writeState,
   adminTxtUnreadable,
   adminTxtGuardMessage,
@@ -140,4 +141,15 @@ test("adminTxtGuardMessage: actionable chown message when admin.txt is unreadabl
   expect(msg).toContain("chown");
   expect(msg).toContain(p);
   chmodSync(p, 0o600);
+});
+
+test("readStateOrExplain quotes paths with spaces in recovery commands", () => {
+  const spacedDir = join(TMP, "Media Stack");
+  mkdirSync(spacedDir, { recursive: true });
+  writeFileSync(join(spacedDir, "state.json"), "{ bad json");
+  expect(() => readStateOrExplain(spacedDir)).toThrow(
+    new RegExp(
+      `mv '${join(spacedDir, "state.json").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}' '${join(spacedDir, "state.json.bak").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}' && arrstack install --install-dir '${spacedDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'`,
+    ),
+  );
 });

@@ -1,4 +1,5 @@
 import { readStateOrExplain, readAdminCredentials } from "../state/store.js";
+import { shellQuote } from "../lib/shell.js";
 import { runInstall, type InstallResult, type StepUpdate } from "./install.js";
 import { VERSION } from "../version.js";
 
@@ -37,9 +38,11 @@ export async function runResume(
 
   const creds = readAdminCredentials(installDir);
   if (!creds) {
+    const dirArg = shellQuote(installDir);
     throw new Error(
       `No readable admin.txt found in ${installDir}. ` +
-        `A previous install may have failed before writing it. Run 'arrstack install --fresh'.`,
+        `Restore admin.txt (or recover your credentials and re-run 'arrstack install --install-dir ${dirArg}' interactively) without losing service data. ` +
+        `Only run 'arrstack install --fresh --install-dir ${dirArg}' if you want to wipe config/ and all service databases.`,
     );
   }
 

@@ -640,7 +640,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         return new Response(JSON.stringify({ job_id: 1 }), { status: 202 });
       }
       if (u.endsWith("/api/system/jobs?id=1")) {
-        return new Response(JSON.stringify({ data: [{ job_id: 1, status: "completed" }] }), { status: 200 });
+        return new Response(JSON.stringify({ data: [{ job_id: 1, session: "sess-1", status: "completed" }] }), { status: 200 });
       }
       return new Response("{}", { status: 200 });
     }) as any;
@@ -821,7 +821,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         return new Response(JSON.stringify({ job_id: 11 }), { status: 202 });
       }
       if (u.endsWith("/api/system/jobs?id=11")) {
-        return new Response(JSON.stringify({ data: [{ job_id: 11, status: "completed" }] }), { status: 200 });
+        return new Response(JSON.stringify({ data: [{ job_id: 11, session: "sess-11", status: "completed" }] }), { status: 200 });
       }
       return new Response("{}", { status: 200 });
     }) as any;
@@ -1162,5 +1162,68 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     expect(saved.bazarr_providers_provisioned).toEqual(["opensubtitles", "addic7ed"]);
     expect(saved.bazarr_legacy_translator_confirm_pending).toBe(true);
     expect(saved.bazarr_legacy_translator_removed_at).toBe("2026-12-20T13:59:00.000Z");
+  });
+
+  test("runInstall after backing up/removing state.json preserves user-removed Bazarr providers when config.yaml already exists", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
+    dirs.push(installDir, storageDir);
+
+    // Pre-existing Bazarr config.yaml on disk, but NO state.json (e.g. user ran mv state.json state.json.bak).
+    const bzCfgDir = join(installDir, "config", "bazarr", "config");
+    mkdirSync(bzCfgDir, { recursive: true });
+    writeFileSync(join(bzCfgDir, "config.yaml"), "auth:\n  apikey: existing-key\n  type: form\n", { mode: 0o600 });
+
+    let hubMutations = 0;
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) return new Response(JSON.stringify([]), { status: 200 });
+      if (u.includes("/api/system/languages")) return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
+      if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) {
+        return new Response(
+          JSON.stringify({
+            entries: [
+              { source: "official", provider_id: "addic7ed", version: "1.0.0", trusted: true },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/providers")) {
+        // User previously removed addic7ed; only opensubtitles remains active.
+        return new Response(
+          JSON.stringify({ data: [{ provider_id: "opensubtitles", state: "active", enabled: true }] }),
+          { status: 200 },
+        );
+      }
+      if (init.method === "POST" || init.method === "PATCH") hubMutations += 1;
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    await runInstall(
+      makeState(installDir, storageDir, {
+        services_enabled: ["bazarr"],
+        install_completed_at: undefined,
+        bazarr_providers_provisioned: undefined,
+      }),
+      "AdminPass123!",
+      () => {},
+      {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      },
+    );
+
+    expect(hubMutations).toBe(0);
+    const saved = readState(installDir)!;
+    expect(saved.install_in_progress).toBe(false);
+    expect(saved.bazarr_providers_provisioned).toContain("addic7ed");
   });
 });

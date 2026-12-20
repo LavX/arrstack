@@ -4,6 +4,7 @@ import { readStateOrExplain } from "../state/store.js";
 import type { State } from "../state/schema.js";
 import { runPreflight, type CheckResult } from "../platform/preflight.js";
 import { exec } from "../lib/exec.js";
+import { shellQuote } from "../lib/shell.js";
 import { getServicesByIds } from "../catalog/index.js";
 import { readExistingBazarrApiKey } from "../renderer/bazarr-config.js";
 import { findLegacyTranslatorNotice } from "../wiring/bazarr.js";
@@ -50,7 +51,7 @@ interface ContainerStatus {
 }
 
 async function getContainerStatuses(composeFile: string): Promise<ContainerStatus[]> {
-  const result = await exec(`docker compose -f "${composeFile}" ps --format json`, {
+  const result = await exec(["docker", "compose", "-f", composeFile, "ps", "--format", "json"], {
     timeoutMs: 15_000,
   });
   if (!result.ok) return [];
@@ -104,7 +105,7 @@ export async function runDoctor(installDir: string): Promise<void> {
     fail(
       "Install incomplete",
       reason,
-      `Run: arrstack install --resume --install-dir ${installDir} to finish service wiring (arr logins, Jellyfin setup)`,
+      `Run: arrstack install --resume --install-dir ${shellQuote(installDir)} to finish service wiring (arr logins, Jellyfin setup)`,
     );
   }
 
@@ -228,7 +229,7 @@ export async function runDoctor(installDir: string): Promise<void> {
         fail(
           "Docker OCI proxy",
           `bazarr cannot reach bazarr-docker-proxy:2375/_ping (${ping.stderr.trim() || "no response"})`,
-          `Check logs: arrstack logs bazarr-docker-proxy`,
+          `Check logs: arrstack logs bazarr-docker-proxy --install-dir ${shellQuote(installDir)}`,
         );
       }
     }
@@ -237,7 +238,7 @@ export async function runDoctor(installDir: string): Promise<void> {
         const notice = await findLegacyTranslatorNotice("http://localhost:6767", bazarrApiKey);
         if (notice) {
           const guidance = state.bazarr_legacy_translator_confirm_pending
-            ? "run 'arrstack update' to retry confirmation, or confirm in the Bazarr+ UI"
+            ? `run 'arrstack update --install-dir ${shellQuote(installDir)}' to retry confirmation, or confirm in the Bazarr+ UI`
             : "verify any external translator is stopped and confirm in the Bazarr+ UI";
           warn(
             "AI translation migration",

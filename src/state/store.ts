@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, renameSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { StateSchema, type State } from "./schema.js";
+import { shellQuote } from "../lib/shell.js";
 
 const STATE_FILE = "state.json";
 
@@ -27,7 +28,7 @@ export function readStateOrExplain(installDir: string): State | null {
       throw new Error(
         `Cannot read ${statePath} (permission denied). The existing file was left untouched on disk.\n` +
           `Fix ownership and re-run as your normal user (not sudo):\n` +
-          `  sudo chown $(id -u):$(id -g) ${statePath}`,
+          `  sudo chown $(id -u):$(id -g) ${shellQuote(statePath)}`,
       );
     }
     const detail = err?.message ?? String(err);
@@ -35,7 +36,7 @@ export function readStateOrExplain(installDir: string): State | null {
       `Cannot load ${statePath} (${detail}). ` +
         `The existing file was left untouched on disk. ` +
         `Back it up and reconfigure without losing service data: ` +
-        `mv "${statePath}" "${statePath}.bak" && arrstack install --install-dir "${installDir}" ` +
+        `mv ${shellQuote(statePath)} ${shellQuote(`${statePath}.bak`)} && arrstack install --install-dir ${shellQuote(installDir)} ` +
         `(note: --fresh deletes config/ and all service databases).`,
     );
   }
@@ -71,7 +72,7 @@ export function adminTxtGuardMessage(installDir: string): string | null {
   return (
     `Cannot read ${p}. It looks like a previous 'sudo arrstack install' left it owned by root.\n` +
     `Fix ownership and re-run as your normal user (not sudo):\n` +
-    `  sudo chown $(id -u):$(id -g) ${p}`
+    `  sudo chown $(id -u):$(id -g) ${shellQuote(p)}`
   );
 }
 

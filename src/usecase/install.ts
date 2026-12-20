@@ -354,8 +354,11 @@ export async function runInstall(
   for (const [k, v] of Object.entries(effectiveState.bazarr_providers_pending_jobs ?? {})) {
     bazarrProvidersPendingJobs[k] = { ...v };
   }
-  const isLegacyPreHistoryBazarr = () =>
-    Boolean(effectiveState.install_completed_at && bazarrConfigMerged);
+  // Any pre-existing Bazarr config.yaml merged during this run (either a
+  // pre-history upgrade or recovery after moving/backing up state.json) means
+  // Bazarr was already configured before this install: leave provider history
+  // undefined so Hub update mode respects user-removed providers.
+  const isLegacyPreHistoryBazarr = () => bazarrConfigMerged;
 
   const services = getServicesByIds(state.services_enabled);
 

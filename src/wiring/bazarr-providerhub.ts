@@ -110,11 +110,21 @@ interface ProviderRow {
   last_error?: string | null;
 }
 
+type SystemJobStatus = "pending" | "running" | "failed" | "completed" | "cancelled";
+
+const VALID_JOB_STATUSES: ReadonlySet<string> = new Set<SystemJobStatus>([
+  "pending",
+  "running",
+  "failed",
+  "completed",
+  "cancelled",
+]);
+
 interface SystemJobRow {
-  job_id?: number;
-  session?: string;
+  job_id: number;
+  session: string;
   job_name?: string;
-  status?: string;
+  status: SystemJobStatus;
   error?: { reason?: string; message?: string } | string | null;
 }
 
@@ -349,8 +359,8 @@ export async function configureBazarrProviderHub(
               if (lookup.job.status === "failed" || lookup.job.status === "cancelled") {
                 delete pendingJobs[target.id];
                 notifyProgress();
-              } else {
-                // Job completed in the same session.
+              } else if (lookup.job.status === "completed") {
+                // Job explicitly completed in the same session.
                 delete pendingJobs[target.id];
                 if (!existing) {
                   provisioned.add(target.id);
@@ -361,6 +371,12 @@ export async function configureBazarrProviderHub(
                   continue;
                 }
                 notifyProgress();
+              } else {
+                // Defensive fallback: preserve pending state on any unrecognized status.
+                log(
+                  `Provider Hub: ${target.id} job ${prior.job_id} returned unexpected status; preserving pending state`,
+                );
+                continue;
               }
             } else {
               // Session mismatch: Bazarr+ restarted and reused job_id for an
@@ -737,8 +753,34 @@ async function fetchSystemJob(
     if (!j || typeof j !== "object" || !Array.isArray(j.data)) {
       return { status: "unavailable", reason: "malformed payload" };
     }
-    const found = (j.data as SystemJobRow[]).find((row) => row && row.job_id === jobId);
-    return found ? { status: "found", job: found } : { status: "absent" };
+    let matched: SystemJobRow | undefined;
+    for (const raw of j.data) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        return { status: "unavailable", reason: "malformed job entry" };
+      }
+      const row = raw as Record<string, unknown>;
+      if (typeof row.job_id !== "number" || !Number.isInteger(row.job_id)) {
+        return { status: "unavailable", reason: "malformed job_id" };
+      }
+      if (row.job_id !== jobId) continue;
+      if (matched) {
+        return { status: "unavailable", reason: "duplicate job_id" };
+      }
+      if (typeof row.session !== "string" || !row.session.trim()) {
+        return { status: "unavailable", reason: "missing job session" };
+      }
+      if (typeof row.status !== "string" || !VALID_JOB_STATUSES.has(row.status)) {
+        return { status: "unavailable", reason: "invalid job status" };
+      }
+      matched = {
+        job_id: jobId,
+        session: row.session.trim(),
+        job_name: typeof row.job_name === "string" ? row.job_name : undefined,
+        status: row.status as SystemJobStatus,
+        error: row.error as SystemJobRow["error"],
+      };
+    }
+    return matched ? { status: "found", job: matched } : { status: "absent" };
   } catch (err) {
     return { status: "unavailable", reason: (err as Error).message ?? "network error" };
   }

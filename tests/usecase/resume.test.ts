@@ -77,10 +77,13 @@ test("runResume rejects when state.json is missing", async () => {
   );
 });
 
-test("runResume rejects when admin.txt is missing", async () => {
-  const dir = makeDir();
+test("runResume rejects when admin.txt is missing with safe non-destructive guidance and quoted installDir", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "arrstack resume space "));
+  created.push(dir);
   writeState(dir, { ...STATE, install_dir: dir });
   await expect(runResume(dir, { runInstallFn: async () => RESULT })).rejects.toThrow(
-    /No readable admin\.txt found/,
+    new RegExp(
+      `No readable admin\\.txt found.*--install-dir '${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'.*--fresh.*wipe config/`,
+    ),
   );
 });

@@ -1466,4 +1466,115 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       expect(readFileSync(extCfg, "utf-8")).toBe("auth:\n  apikey: external-untouched\n");
     }
   });
+
+  test("runInstall refuses symlinked service config files (e.g. config/sonarr/config.xml) without modifying external target", async () => {
+    const root = mkdtempSync(join(tmpdir(), "arrstack-inst-sonarr-sym-"));
+    const installDir = join(root, "stack");
+    const externalDir = join(root, "external");
+    const storageDir = join(root, "storage");
+    dirs.push(root);
+
+    mkdirSync(join(installDir, "config", "sonarr"), { recursive: true });
+    mkdirSync(externalDir, { recursive: true });
+    mkdirSync(storageDir, { recursive: true });
+
+    const extXml = join(externalDir, "host-secret.xml");
+    writeFileSync(extXml, "<Keep>external</Keep>", { mode: 0o644 });
+    symlinkSync(extXml, join(installDir, "config", "sonarr", "config.xml"));
+
+    await expect(
+      runInstall(
+        makeState(installDir, storageDir, { services_enabled: ["sonarr"] }),
+        "AdminPass123!",
+        () => {},
+        {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        },
+      ),
+    ).rejects.toThrow(/symlink|non-regular/);
+
+    expect(readFileSync(extXml, "utf-8")).toBe("<Keep>external</Keep>");
+  });
+
+  test("treats an existing zero-byte Bazarr config.yaml as fresh (matching Bazarr+ config.py) while still rejecting malformed nonempty YAML", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-zero-byte-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-zero-store-"));
+    dirs.push(installDir, storageDir);
+
+    const cfgDir = join(installDir, "config", "bazarr", "config");
+    mkdirSync(cfgDir, { recursive: true });
+    const cfgPath = join(cfgDir, "config.yaml");
+    writeFileSync(cfgPath, "");
+
+    const outcome = writeBazarrConfigFile(
+      cfgPath,
+      {
+        username: "admin",
+        passwordHash: "hash123",
+        bazarrApiKey: "BZKEY123",
+        flaskSecretKey: "FLASK123",
+        sonarrApiKey: "SONARR123",
+        radarrApiKey: "RADARR123",
+      },
+      1000,
+      1000,
+      {},
+      installDir,
+    );
+    expect(outcome).toBe("created");
+    const rendered = readFileSync(cfgPath, "utf-8");
+    expect(rendered).toContain("apikey: BZKEY123");
+    expect(rendered).toContain("username: admin");
+
+    // Nonempty malformed YAML must still throw instead of silently overwriting.
+    writeFileSync(cfgPath, "- not-a-mapping\n");
+    expect(() =>
+      writeBazarrConfigFile(
+        cfgPath,
+        {
+          username: "admin",
+          passwordHash: "hash123",
+          bazarrApiKey: "BZKEY123",
+          flaskSecretKey: "FLASK123",
+          sonarrApiKey: "SONARR123",
+          radarrApiKey: "RADARR123",
+        },
+        1000,
+        1000,
+        {},
+        installDir,
+      ),
+    ).toThrow(/not a YAML mapping/);
+
+    // End-to-end runInstall also succeeds when an interrupted Bazarr init left a 0-byte config.yaml.
+    writeFileSync(cfgPath, "");
+    globalThis.fetch = (async (url: any) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) return new Response(JSON.stringify([]), { status: 200 });
+      if (u.includes("/api/system/languages")) return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
+      if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+      if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    await runInstall(
+      makeState(installDir, storageDir, { services_enabled: ["bazarr"] }),
+      "AdminPass123!",
+      () => {},
+      {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      },
+    );
+    expect(readFileSync(cfgPath, "utf-8")).toContain("username: admin");
+  });
 });

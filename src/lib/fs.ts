@@ -81,7 +81,7 @@ function openDirStepNoFollow(parentFd: number, segment: string, displayPath: str
     if (!st.isDirectory()) {
       safeClose(childFd);
       throw new UnsafePathError(
-        `refusing non-directory ancestor at ${displayPath}. Replace it with a real directory or pass --install-dir to target the real location.`,
+        `refusing non-directory ancestor at ${displayPath}. Service and installer paths under the install root must be real directories (not symlinks); use a bind mount or move the whole stack with --install-dir instead.`,
       );
     }
     return childFd;
@@ -89,7 +89,7 @@ function openDirStepNoFollow(parentFd: number, segment: string, displayPath: str
     if (err instanceof UnsafePathError) throw err;
     if (err && (err.code === "ELOOP" || err.code === "ENOTDIR")) {
       throw new UnsafePathError(
-        `refusing to traverse symlink or non-directory at ${displayPath}. Replace it with a real directory or pass --install-dir to target the real location.`,
+        `refusing to traverse symlink or non-directory at ${displayPath}. Service and installer paths under the install root must be real directories (not symlinks); use a bind mount or move the whole stack with --install-dir instead.`,
       );
     }
     throw err;
@@ -360,19 +360,40 @@ function openRegularFileNoFollow(rootDir: string, filePath: string): number | nu
   const parentFd = openDirChainNoFollow(rootDir, parentSegs, { allowMissing: true });
   if (parentFd === null) return null;
 
+  const targetOpPath = `/proc/self/fd/${parentFd}/${fileName}`;
   const flags =
     fsConstants.O_RDONLY |
     (fsConstants.O_NOFOLLOW ?? 0) |
     (fsConstants.O_NONBLOCK ?? 0) |
     (fsConstants.O_NOCTTY ?? 0);
   try {
+    // Check file type via pinned parent FD before opening so special files such
+    // as Unix-domain sockets (which fail open() with ENXIO) are classified as
+    // UnsafePathError rather than ordinary read errors.
+    try {
+      const preSt = lstatSync(targetOpPath);
+      if (preSt.isSymbolicLink() || !preSt.isFile()) {
+        throw new UnsafePathError(`refusing symlink or non-regular file at ${filePath}`);
+      }
+    } catch (err: any) {
+      if (err instanceof UnsafePathError) throw err;
+      if (err && err.code === "ENOENT") return null;
+      throw err;
+    }
+
     let fd: number;
     try {
-      fd = openSync(`/proc/self/fd/${parentFd}/${fileName}`, flags);
+      fd = openSync(targetOpPath, flags);
     } catch (err: any) {
       if (err && err.code === "ENOENT") return null;
-      if (err && err.code === "ELOOP") {
-        throw new UnsafePathError(`refusing to follow symlink at ${filePath}`);
+      if (
+        err &&
+        (err.code === "ELOOP" ||
+          err.code === "ENXIO" ||
+          err.code === "EISDIR" ||
+          err.code === "ENOTDIR")
+      ) {
+        throw new UnsafePathError(`refusing symlink or non-regular file at ${filePath}`);
       }
       throw err;
     }

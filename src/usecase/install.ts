@@ -212,7 +212,10 @@ export function writeBazarrConfigFile(
     : existsSync(configPath)
       ? readFileSync(configPath, "utf-8")
       : null;
-  if (existing !== null) {
+  // Bazarr+ initializes a zero-byte config.yaml and treats size 0 as a fresh
+  // install (bazarr/app/config.py:2043-2050, 2122-2124). Render fresh config
+  // when absent or zero-byte; continue rejecting malformed nonempty YAML.
+  if (existing !== null && existing.length > 0) {
     content = mergeBazarrConfig(existing, opts, mergeOpts);
     outcome = "merged";
   } else {
@@ -543,8 +546,11 @@ export async function runInstall(
   // cloudflare and duckdns DNS plugins are available for DNS-01 ACME.
   await runStep("Render Caddy Dockerfile", onStep, log, async () => {
     const caddyDir = join(installDir, "caddy");
-    mkdirSync(caddyDir, { recursive: true });
-    writeFileSync(join(caddyDir, "Dockerfile"), getTemplateSource("caddy.Dockerfile"));
+    ensureDirNoFollow(installDir, caddyDir);
+    atomicWriteFileExclusive(join(caddyDir, "Dockerfile"), getTemplateSource("caddy.Dockerfile"), {
+      mode: 0o644,
+      rootDir: installDir,
+    });
   });
 
   // Step 7: Pre-write service configs
@@ -564,9 +570,13 @@ export async function runInstall(
       const svc = services.find((s) => s.id === id);
       if (!svc) continue;
       const configDir = join(installDir, "config", id);
-      mkdirSync(configDir, { recursive: true });
       const xml = renderServarrConfig({ apiKey: apiKeys[id] ?? generateApiKey() });
-      writeFileSync(join(configDir, "config.xml"), xml);
+      atomicWriteFileExclusive(join(configDir, "config.xml"), xml, {
+        mode: 0o600,
+        uid: state.puid,
+        gid: state.pgid,
+        rootDir: installDir,
+      });
     }
 
     const bazarrSvc = services.find((s) => s.id === "bazarr");
@@ -586,8 +596,11 @@ export async function runInstall(
       // use the same value. If an existing config.yaml already carries an
       // apikey, reuse it so reconfigure stays authenticated.
       const bazarrConfigPath = join(bazarrConfigDir, "config.yaml");
+      const rawExistingBazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
       const existingBazarrYaml =
-        readRegularFileNoFollow(installDir, bazarrConfigPath) ?? undefined;
+        rawExistingBazarrYaml !== null && rawExistingBazarrYaml.length > 0
+          ? rawExistingBazarrYaml
+          : undefined;
       const existingBazarrApiKey =
         existingBazarrYaml !== undefined
           ? readExistingBazarrApiKey(existingBazarrYaml)
@@ -658,36 +671,48 @@ export async function runInstall(
     const qbitSvc = services.find((s) => s.id === "qbittorrent");
     if (qbitSvc) {
       const configDir = join(installDir, "config", "qbittorrent");
-      mkdirSync(configDir, { recursive: true });
       const conf = renderQbitConfig({
         username: state.admin.username,
         pbkdf2Hash,
       });
-      writeFileSync(join(configDir, "qBittorrent.conf"), conf);
+      atomicWriteFileExclusive(join(configDir, "qBittorrent.conf"), conf, {
+        mode: 0o600,
+        uid: state.puid,
+        gid: state.pgid,
+        rootDir: installDir,
+      });
     }
 
     const recyclarrSvc = services.find((s) => s.id === "recyclarr");
     if (recyclarrSvc) {
       const configDir = join(installDir, "config", "recyclarr");
-      mkdirSync(configDir, { recursive: true });
       const yml = renderRecyclarrConfig({
         sonarrApiKey: apiKeys["sonarr"] ?? "",
         radarrApiKey: apiKeys["radarr"] ?? "",
       });
-      writeFileSync(join(configDir, "recyclarr.yml"), yml);
+      atomicWriteFileExclusive(join(configDir, "recyclarr.yml"), yml, {
+        mode: 0o600,
+        uid: state.puid,
+        gid: state.pgid,
+        rootDir: installDir,
+      });
     }
 
     const jellyfinSvc = services.find((s) => s.id === "jellyfin");
     if (jellyfinSvc) {
       const configDir = join(installDir, "config", "jellyfin");
-      mkdirSync(configDir, { recursive: true });
       const xml = renderJellyfinEncoding({
         vendor: state.gpu.vendor,
         // state.gpu.device_name is the lspci string (e.g. "Intel ... Iris Xe"),
         // not a /dev path, so do not pass it as devicePath. Default (renderD128)
         // is the right answer for single-GPU hosts.
       });
-      writeFileSync(join(configDir, "encoding.xml"), xml);
+      atomicWriteFileExclusive(join(configDir, "encoding.xml"), xml, {
+        mode: 0o644,
+        uid: state.puid,
+        gid: state.pgid,
+        rootDir: installDir,
+      });
     }
   });
 
@@ -700,8 +725,11 @@ export async function runInstall(
         hostIp,
       });
       const configDir = join(installDir, "config", "dnsmasq");
-      mkdirSync(configDir, { recursive: true });
-      writeFileSync(join(configDir, "dnsmasq.conf"), content);
+      ensureDirNoFollow(installDir, configDir);
+      atomicWriteFileExclusive(join(configDir, "dnsmasq.conf"), content, {
+        mode: 0o644,
+        rootDir: installDir,
+      });
     });
   } else {
     hostIp = await d.getHostIpFn();

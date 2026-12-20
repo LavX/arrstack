@@ -1,6 +1,7 @@
 import { describe, test, expect, afterEach } from "bun:test";
+import { spawnSync as childSpawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, chmodSync, symlinkSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import {
   cleanupBazarrManagedOci,
@@ -527,5 +528,30 @@ describe("cleanupBazarrManagedOci", () => {
     expect(res.removedNetworks).toEqual([NET_OURS]);
     expect(res.errors.some((e) => e.includes("daemon unreachable"))).toBe(true);
     expect(res.errors.some((e) => e.includes(NET_FOREIGN) && e.includes("network in use"))).toBe(true);
+  });
+
+  test("inspectBazarrOciOwnerId reports malformed without blocking when oci_owner_id is a FIFO", () => {
+    dir = mkdtempSync(join(tmpdir(), "arrstack-oci-fifo-"));
+    const hubDir = join(dir, "config", "bazarr", "provider_hub");
+    mkdirSync(hubDir, { recursive: true });
+    const fifoPath = join(hubDir, "oci_owner_id");
+    const mk = childSpawnSync("mkfifo", [fifoPath], { encoding: "utf-8" });
+    expect(mk.status).toBe(0);
+
+    const ociModPath = resolve(import.meta.dir, "../../src/wiring/bazarr-oci.ts");
+    const script = `
+      const { inspectBazarrOciOwnerId } = await import(${JSON.stringify(ociModPath)});
+      const res = inspectBazarrOciOwnerId(${JSON.stringify(dir)});
+      console.log(JSON.stringify(res));
+      process.exit(res.status === "malformed" ? 0 : 1);
+    `;
+    const child = childSpawnSync(process.execPath, ["-e", script], {
+      timeout: 2000,
+      encoding: "utf-8",
+    });
+    expect(child.error).toBeUndefined();
+    expect(child.signal).toBeNull();
+    expect(child.status).toBe(0);
+    expect(JSON.parse(child.stdout.trim()).status).toBe("malformed");
   });
 });

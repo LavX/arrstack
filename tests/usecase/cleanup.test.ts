@@ -6,6 +6,7 @@ import {
   existsSync,
   readFileSync,
   chmodSync,
+  renameSync,
   symlinkSync,
   rmSync,
 } from "node:fs";
@@ -596,4 +597,45 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
     expect(partialRes.partial).toBe(true);
     expect(partialRes.preserved).toContain(noReadDir);
   }
+});
+
+test("pinned-FD partial purge resists concurrent ancestor replacement with a symlink (external files untouched)", async () => {
+  const root = makeTempDir("arrstack-ancestor-swap-");
+  const installDir = join(root, "stack");
+  const externalDir = join(root, "external");
+
+  mkdirSync(join(installDir, "config", "bazarr", "provider_hub"), { recursive: true });
+  mkdirSync(join(installDir, "config", "bazarr", "db"), { recursive: true });
+  writeFileSync(join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id"), "aabbccdd11223344\n");
+  writeFileSync(join(installDir, "config", "bazarr", "db", "bazarr.db"), "internal-db");
+
+  mkdirSync(join(externalDir, "db"), { recursive: true });
+  writeFileSync(join(externalDir, "db", "bazarr.db"), "precious-external-db");
+
+  const bazarrDir = join(installDir, "config", "bazarr");
+  const movedBazarrDir = join(installDir, "config", "bazarr.moved");
+  const targetDbDir = join(installDir, "config", "bazarr", "db");
+  let swapped = false;
+
+  const res = await purgeInstallDirDetailed(installDir, {
+    preserveOciOwnerId: true,
+    onBeforeRemoveChild: (logicalPath) => {
+      // Right after config/bazarr has been opened & enumerated, replace
+      // config/bazarr on disk with a symlink pointing to externalDir!
+      if (!swapped && logicalPath === targetDbDir) {
+        swapped = true;
+        renameSync(bazarrDir, movedBazarrDir);
+        symlinkSync(externalDir, bazarrDir);
+      }
+    },
+  });
+
+  expect(swapped).toBe(true);
+  expect(res.partial).toBe(true);
+  // External directory MUST remain completely untouched despite the ancestor swap!
+  expect(readFileSync(join(externalDir, "db", "bazarr.db"), "utf-8")).toBe("precious-external-db");
+  // The pinned FD operated solely on the original inode (now at bazarr.moved):
+  // db/ was removed and provider_hub/oci_owner_id was preserved in place.
+  expect(existsSync(join(movedBazarrDir, "db"))).toBe(false);
+  expect(readFileSync(join(movedBazarrDir, "provider_hub", "oci_owner_id"), "utf-8").trim()).toBe("aabbccdd11223344");
 });

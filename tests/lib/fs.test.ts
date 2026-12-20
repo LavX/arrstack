@@ -1,5 +1,6 @@
 import { describe, test, expect, afterEach } from "bun:test";
-import { spawnSync } from "bun";
+import { spawnSync as childSpawnSync } from "node:child_process";
+import { createServer } from "node:net";
 import {
   chmodSync,
   existsSync,
@@ -12,7 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import {
   atomicWriteFileExclusive,
@@ -196,18 +197,56 @@ describe("chmodRegularFileNoFollow, readRegularFileNoFollow, and chownDirNoFollo
     expect(readFileSync(extFile, "utf-8")).toBe("keep");
   });
 
-  test("never blocks on a FIFO (named pipe) without a writer for read or chmod", () => {
+  test("never blocks on a FIFO (named pipe) without a writer (enforced by external child-process timeout)", () => {
     const dir = makeDir("arrstack-fifo-");
     const cfgDir = join(dir, "config", "bazarr", "config");
     mkdirSync(cfgDir, { recursive: true });
     const fifoPath = join(cfgDir, "config.yaml");
-    const mk = spawnSync(["mkfifo", fifoPath]);
-    expect(mk.exitCode).toBe(0);
+    const mk = childSpawnSync("mkfifo", [fifoPath], { encoding: "utf-8" });
+    expect(mk.status).toBe(0);
 
-    const start = Date.now();
-    expect(() => readRegularFileNoFollow(dir, fifoPath)).toThrow(UnsafePathError);
-    expect(() => readRegularFileBufferNoFollow(dir, fifoPath)).toThrow(UnsafePathError);
-    expect(chmodRegularFileNoFollow(dir, fifoPath, 0o600)).toBe(false);
-    expect(Date.now() - start).toBeLessThan(500);
+    const fsModPath = resolve(import.meta.dir, "../../src/lib/fs.ts");
+    const script = `
+      const { readRegularFileNoFollow, readRegularFileBufferNoFollow, chmodRegularFileNoFollow, UnsafePathError } = await import(${JSON.stringify(fsModPath)});
+      const dir = ${JSON.stringify(dir)};
+      const fifoPath = ${JSON.stringify(fifoPath)};
+      let r1 = false;
+      try { readRegularFileNoFollow(dir, fifoPath); } catch (e) { r1 = e instanceof UnsafePathError; }
+      let r2 = false;
+      try { readRegularFileBufferNoFollow(dir, fifoPath); } catch (e) { r2 = e instanceof UnsafePathError; }
+      const r3 = chmodRegularFileNoFollow(dir, fifoPath, 0o600) === false;
+      console.log(JSON.stringify({ r1, r2, r3 }));
+      process.exit(r1 && r2 && r3 ? 0 : 1);
+    `;
+    const child = childSpawnSync(process.execPath, ["-e", script], {
+      timeout: 2000,
+      encoding: "utf-8",
+    });
+    expect(child.error).toBeUndefined();
+    expect(child.signal).toBeNull();
+    expect(child.status).toBe(0);
+    expect(JSON.parse(child.stdout.trim())).toEqual({ r1: true, r2: true, r3: true });
+  });
+
+  test("rejects Unix-domain sockets as UnsafePathError for read, chmod, and pinned atomic write", async () => {
+    const dir = makeDir("arrstack-sock-");
+    const cfgDir = join(dir, "config", "bazarr", "config");
+    mkdirSync(cfgDir, { recursive: true });
+    const sockPath = join(cfgDir, "config.yaml");
+    const server = createServer();
+    await new Promise<void>((res, rej) => {
+      server.once("error", rej);
+      server.listen(sockPath, () => res());
+    });
+    try {
+      expect(() => readRegularFileNoFollow(dir, sockPath)).toThrow(UnsafePathError);
+      expect(() => readRegularFileBufferNoFollow(dir, sockPath)).toThrow(UnsafePathError);
+      expect(chmodRegularFileNoFollow(dir, sockPath, 0o600)).toBe(false);
+      expect(() =>
+        atomicWriteFileExclusive(sockPath, "auth:\n  apikey: bad\n", { mode: 0o600, rootDir: dir }),
+      ).toThrow(UnsafePathError);
+    } finally {
+      await new Promise<void>((res) => server.close(() => res()));
+    }
   });
 });

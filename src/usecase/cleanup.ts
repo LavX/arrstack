@@ -1,6 +1,15 @@
-import { existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { join, resolve, sep } from "node:path";
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  realpathSync,
+  rmdirSync,
+  unlinkSync,
+} from "node:fs";
+import { join, resolve } from "node:path";
 import { exec } from "../lib/exec.js";
 import {
   cleanupBazarrManagedOci,
@@ -36,12 +45,29 @@ export interface PurgeOptions {
    * be read by the current user.
    */
   preserveOciOwnerId?: boolean;
+  /**
+   * Optional test hook invoked immediately before inspecting/removing each child
+   * entry during pinned traversal (used for deterministic ancestor-replacement
+   * regression tests).
+   */
+  onBeforeRemoveChild?: (logicalPath: string) => void;
 }
 
 export interface PurgeDetailedResult {
   removed: string[];
   preserved: string[];
   partial: boolean;
+}
+
+const OCI_OWNER_KEEP_SEGMENTS = ["bazarr", "provider_hub", "oci_owner_id"] as const;
+
+function safeCloseFd(fd: number | null): void {
+  if (fd === null) return;
+  try {
+    closeSync(fd);
+  } catch {
+    /* ignore */
+  }
 }
 
 function pathExistsNoFollow(p: string): boolean {
@@ -56,60 +82,223 @@ function pathExistsNoFollow(p: string): boolean {
 }
 
 /**
- * Recursively remove everything under `current` EXCEPT `keepPath` and its
- * ancestor directories. Leaves `keepPath` completely untouched in place (works
- * even when `keepPath` is mode 000 or owned by root).
+ * Recursively remove contents of an already-opened directory descriptor `dirFd`,
+ * keeping ancestor descriptors open throughout traversal and executing every
+ * child `lstat`, `open(O_DIRECTORY | O_NOFOLLOW)`, `readdir`, `unlink`, and
+ * `rmdir` via `/proc/self/fd/<dirFd>/<child>`.
  *
- * Checks `lstatSync` on every ancestor before descending so a symlink (e.g.
- * `config/bazarr -> /mnt/external`) is NEVER traversed into external host files.
- * Also swallows per-child EACCES errors (such as Caddy's root-owned
- * `config/caddy/caddy` dir) while recording them in `preserved`.
+ * When `keepSegments` is non-null, preserves the entry matching `keepSegments`
+ * and its ancestor directories in place (works even if the preserved file is
+ * mode 000 or owned by root) and never follows a symlink along the preserved
+ * chain. Returns `true` if any descendant was preserved (kept or unremovable).
  */
-async function removeExceptInPlace(
-  current: string,
-  keepPath: string,
+function removeDirContentsPinned(
+  dirFd: number,
+  logicalDirPath: string,
+  keepSegments: readonly string[] | null,
   preserved: string[],
-): Promise<boolean> {
-  const absCurrent = resolve(current);
-  const absKeep = resolve(keepPath);
-  if (absCurrent === absKeep) {
-    preserved.push(absKeep);
+  onBeforeRemoveChild?: (logicalPath: string) => void,
+): boolean {
+  let entries: string[];
+  try {
+    entries = readdirSync(`/proc/self/fd/${dirFd}`);
+  } catch {
+    preserved.push(logicalDirPath);
     return true;
   }
-  if (absKeep.startsWith(absCurrent + sep)) {
-    let st: ReturnType<typeof lstatSync>;
+
+  const nextKeepName = keepSegments !== null && keepSegments.length > 0 ? keepSegments[0] : null;
+  const nextKeepRest = keepSegments !== null && keepSegments.length > 0 ? keepSegments.slice(1) : null;
+
+  let anyPreserved = false;
+  for (const child of entries) {
+    const childKeep = nextKeepName !== null && child === nextKeepName ? nextKeepRest : null;
+    if (
+      removeEntryPinned(
+        dirFd,
+        child,
+        join(logicalDirPath, child),
+        childKeep,
+        preserved,
+        onBeforeRemoveChild,
+      )
+    ) {
+      anyPreserved = true;
+    }
+  }
+  return anyPreserved;
+}
+
+/**
+ * Remove child `name` under pinned directory FD `parentFd` without ever
+ * resolving symlinks or re-walking string paths from the root.
+ *
+ * Returns `true` if `name` (or any descendant) was preserved (kept or failed to
+ * delete, such as root-owned Caddy EACCES), `false` if `name` is gone.
+ */
+function removeEntryPinned(
+  parentFd: number,
+  name: string,
+  logicalPath: string,
+  keepSegments: readonly string[] | null,
+  preserved: string[],
+  onBeforeRemoveChild?: (logicalPath: string) => void,
+): boolean {
+  onBeforeRemoveChild?.(logicalPath);
+  const childOpPath = `/proc/self/fd/${parentFd}/${name}`;
+
+  if (keepSegments !== null && keepSegments.length === 0) {
+    preserved.push(logicalPath);
+    return true;
+  }
+
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(childOpPath);
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") return false;
+    preserved.push(logicalPath);
+    return true;
+  }
+
+  // Symlink or non-directory (regular file, FIFO, socket, etc.).
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    if (keepSegments !== null) {
+      // Never traverse or remove a symlink/non-directory on the preserved chain.
+      preserved.push(logicalPath);
+      return true;
+    }
     try {
-      st = lstatSync(absCurrent);
-    } catch {
-      preserved.push(absCurrent);
+      unlinkSync(childOpPath);
+      return false;
+    } catch (err: any) {
+      if (err && err.code === "ENOENT") return false;
+      preserved.push(logicalPath);
       return true;
     }
-    // Never follow symlinks (or non-directories) while walking preserved ancestors.
-    if (st.isSymbolicLink() || !st.isDirectory()) {
-      preserved.push(absCurrent);
-      return true;
-    }
-    let entries: string[];
-    try {
-      entries = readdirSync(absCurrent);
-    } catch {
-      // Unreadable ancestor directory: leave untouched so keepPath is safe.
-      preserved.push(absCurrent);
-      return true;
-    }
-    let anyPreserved = false;
-    for (const name of entries) {
-      if (await removeExceptInPlace(join(absCurrent, name), absKeep, preserved)) {
-        anyPreserved = true;
+  }
+
+  // Real directory: open with O_DIRECTORY | O_NOFOLLOW to pin its inode.
+  let dirFd: number;
+  try {
+    dirFd = openSync(
+      childOpPath,
+      fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0),
+    );
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") return false;
+    if (err && (err.code === "ELOOP" || err.code === "ENOTDIR") && keepSegments === null) {
+      // Raced from directory to symlink/file: unlink the entry itself without following.
+      try {
+        unlinkSync(childOpPath);
+        return false;
+      } catch (uErr: any) {
+        if (uErr && uErr.code === "ENOENT") return false;
       }
     }
-    return anyPreserved;
+    preserved.push(logicalPath);
+    return true;
   }
+
+  let anyPreserved = false;
   try {
-    await rm(absCurrent, { recursive: true, force: true });
+    anyPreserved = removeDirContentsPinned(
+      dirFd,
+      logicalPath,
+      keepSegments,
+      preserved,
+      onBeforeRemoveChild,
+    );
+  } finally {
+    safeCloseFd(dirFd);
+  }
+
+  if (anyPreserved) {
+    return true;
+  }
+
+  try {
+    rmdirSync(childOpPath);
     return false;
-  } catch {
-    preserved.push(absCurrent);
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") return false;
+    preserved.push(logicalPath);
+    return true;
+  }
+}
+
+/**
+ * Fallback removal for a direct child path when `installDir` itself is mode 0300
+ * (writable+searchable, not readable so `openSync(installDir, O_RDONLY)` hits
+ * EACCES). Still opens any directory entry with `O_DIRECTORY | O_NOFOLLOW` and
+ * pins all nested traversal to directory FDs.
+ */
+function removeTopLevelEntryWithoutRootFd(
+  absTarget: string,
+  keepSegments: readonly string[] | null,
+  preserved: string[],
+  onBeforeRemoveChild?: (logicalPath: string) => void,
+): boolean {
+  onBeforeRemoveChild?.(absTarget);
+  let st: ReturnType<typeof lstatSync>;
+  try {
+    st = lstatSync(absTarget);
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") return false;
+    preserved.push(absTarget);
+    return true;
+  }
+
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    if (keepSegments !== null) {
+      preserved.push(absTarget);
+      return true;
+    }
+    try {
+      unlinkSync(absTarget);
+      return false;
+    } catch (err: any) {
+      if (err && err.code === "ENOENT") return false;
+      preserved.push(absTarget);
+      return true;
+    }
+  }
+
+  let dirFd: number;
+  try {
+    dirFd = openSync(
+      absTarget,
+      fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0),
+    );
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") return false;
+    preserved.push(absTarget);
+    return true;
+  }
+
+  let anyPreserved = false;
+  try {
+    anyPreserved = removeDirContentsPinned(
+      dirFd,
+      absTarget,
+      keepSegments,
+      preserved,
+      onBeforeRemoveChild,
+    );
+  } finally {
+    safeCloseFd(dirFd);
+  }
+
+  if (anyPreserved) {
+    return true;
+  }
+
+  try {
+    rmdirSync(absTarget);
+    return false;
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") return false;
+    preserved.push(absTarget);
     return true;
   }
 }
@@ -118,6 +307,7 @@ export async function purgeInstallDirDetailed(
   installDir: string,
   opts: PurgeOptions = {},
 ): Promise<PurgeDetailedResult> {
+  const absInstallDir = resolve(installDir);
   const keepOwnerPath = opts.preserveOciOwnerId ? ociOwnerIdPath(installDir) : null;
   const shouldKeepInPlace = keepOwnerPath !== null && pathExistsNoFollow(keepOwnerPath);
 
@@ -125,50 +315,94 @@ export async function purgeInstallDirDetailed(
   const preserved: string[] = [];
   let partial = false;
 
-  for (const entry of PURGE_ENTRIES) {
-    const target = join(installDir, entry);
-    if (!pathExistsNoFollow(target)) {
-      continue;
+  let rootFd: number | null = null;
+  let rootOpenError: any = null;
+  try {
+    rootFd = openSync(absInstallDir, fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0));
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") {
+      return { removed, preserved, partial };
     }
-    try {
-      if (shouldKeepInPlace && entry === "config") {
-        const kept = await removeExceptInPlace(target, keepOwnerPath, preserved);
+    rootOpenError = err;
+  }
+
+  try {
+    for (const entry of PURGE_ENTRIES) {
+      const target = join(installDir, entry);
+      const absTarget = join(absInstallDir, entry);
+      const keepSegs =
+        shouldKeepInPlace && entry === "config" ? OCI_OWNER_KEEP_SEGMENTS : null;
+
+      if (rootFd !== null) {
+        if (!pathExistsNoFollow(`/proc/self/fd/${rootFd}/${entry}`)) {
+          continue;
+        }
+        const kept = removeEntryPinned(
+          rootFd,
+          entry,
+          absTarget,
+          keepSegs,
+          preserved,
+          opts.onBeforeRemoveChild,
+        );
         if (kept) {
           partial = true;
         } else {
           removed.push(target);
         }
       } else {
-        await rm(target, { recursive: true, force: true });
-        removed.push(target);
+        if (!pathExistsNoFollow(absTarget)) {
+          continue;
+        }
+        const kept = removeTopLevelEntryWithoutRootFd(
+          absTarget,
+          keepSegs,
+          preserved,
+          opts.onBeforeRemoveChild,
+        );
+        if (kept) {
+          partial = true;
+        } else {
+          removed.push(target);
+        }
       }
-    } catch {
-      // Non-fatal EACCES (e.g. Caddy's root-owned config/caddy/caddy directory)
-      // leaves that path in `preserved` without aborting the rest of the purge.
-      partial = true;
-      preserved.push(target);
     }
-  }
 
-  // Also remove any orphaned randomized state temp files created by writeState().
-  try {
-    for (const name of readdirSync(installDir)) {
-      if (!STATE_TMP_FILE_RE.test(name)) continue;
-      const target = join(installDir, name);
+    // Also remove any orphaned randomized state temp files created by writeState().
+    if (rootFd !== null) {
       try {
-        await rm(target, { force: true });
-        removed.push(target);
-      } catch {
-        partial = true;
-        preserved.push(target);
+        for (const name of readdirSync(`/proc/self/fd/${rootFd}`)) {
+          if (!STATE_TMP_FILE_RE.test(name)) continue;
+          const target = join(installDir, name);
+          const absTarget = join(absInstallDir, name);
+          const kept = removeEntryPinned(
+            rootFd,
+            name,
+            absTarget,
+            null,
+            preserved,
+            opts.onBeforeRemoveChild,
+          );
+          if (kept) {
+            partial = true;
+          } else {
+            removed.push(target);
+          }
+        }
+      } catch (err: any) {
+        if (!err || err.code !== "ENOENT") {
+          partial = true;
+          preserved.push(installDir);
+        }
       }
-    }
-  } catch (err: any) {
-    // Only ignore ENOENT (nonexistent installDir); surface EACCES/IO failures as partial.
-    if (!err || err.code !== "ENOENT") {
+    } else if (rootOpenError) {
+      // Unreadable installDir (e.g. mode 0300): could not enumerate randomized
+      // temp files, so report partial purge with installDir preserved.
       partial = true;
       preserved.push(installDir);
     }
+  } finally {
+    safeCloseFd(rootFd);
   }
 
   return { removed, preserved, partial };

@@ -1,4 +1,5 @@
 import { test, expect, afterEach } from "bun:test";
+import { createServer } from "node:net";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -940,7 +941,8 @@ test("runUpdate logs a warning and retries Hub persistence when an in-progress s
   expect(logTxt).toContain("warning: could not persist Provider Hub state (simulated transient EIO)");
 });
 
-test("runUpdate aborts BEFORE docker compose when Bazarr config path traverses a symlink", async () => {
+test("runUpdate aborts with ZERO Compose/Docker calls when Bazarr config path traverses a symlink or Unix socket", async () => {
+  // Case 1: Symlinked config/bazarr directory
   const dir = makeInstallDir(true, false);
   const external = makeInstallDir(false, false);
   mkdirSync(join(external, "config"), { recursive: true });
@@ -954,8 +956,59 @@ test("runUpdate aborts BEFORE docker compose when Bazarr config path traverses a
     api_keys: { bazarr: "BZKEY" },
   });
 
-  const { deps, calls } = makeDeps();
+  let captureCalls = 0;
+  let execCalls = 0;
+  const { deps, calls } = makeDeps({
+    captureImages: async () => {
+      captureCalls += 1;
+      return new Map();
+    },
+    execFn: async () => {
+      execCalls += 1;
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
   await expect(silently(() => runUpdate(dir, deps))).rejects.toThrow(/symlink/);
-  // Must abort BEFORE running docker compose build/pull/up!
+  // Must abort BEFORE captureImages, execFn, or any docker compose command!
+  expect(captureCalls).toBe(0);
+  expect(execCalls).toBe(0);
   expect(calls).toHaveLength(0);
+
+  // Case 2: Unix-domain socket at config/bazarr/config/config.yaml
+  const sockDir = makeInstallDir(true, false);
+  const sockCfgDir = join(sockDir, "config", "bazarr", "config");
+  mkdirSync(sockCfgDir, { recursive: true });
+  const sockPath = join(sockCfgDir, "config.yaml");
+  writeState(sockDir, {
+    ...VALID_STATE,
+    install_dir: sockDir,
+    services_enabled: ["sonarr", "bazarr", "flaresolverr"],
+    api_keys: { bazarr: "BZKEY" },
+  });
+
+  const server = createServer();
+  await new Promise<void>((res, rej) => {
+    server.once("error", rej);
+    server.listen(sockPath, () => res());
+  });
+  try {
+    let sockCaptureCalls = 0;
+    let sockExecCalls = 0;
+    const { deps: sockDeps, calls: sockCalls } = makeDeps({
+      captureImages: async () => {
+        sockCaptureCalls += 1;
+        return new Map();
+      },
+      execFn: async () => {
+        sockExecCalls += 1;
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await expect(silently(() => runUpdate(sockDir, sockDeps))).rejects.toThrow(/non-regular file/);
+    expect(sockCaptureCalls).toBe(0);
+    expect(sockExecCalls).toBe(0);
+    expect(sockCalls).toHaveLength(0);
+  } finally {
+    await new Promise<void>((res) => server.close(() => res()));
+  }
 });

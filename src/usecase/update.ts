@@ -106,28 +106,13 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
   try {
     logAndEcho(`[update] starting update in ${installDir}`);
 
-    const captureBeforeStart = d.now();
-    logAndEcho("[update] capturing current image IDs");
-    const before = await d.captureImages(composeFile);
-    phaseTimes["capture-before"] = d.now() - captureBeforeStart;
-
-    // Regenerate installer-owned config files from the templates shipped with
-    // the CURRENT binary. Without this, a Caddyfile/compose.yml bug fixed in a
-    // newer installer version stays baked into the user's install dir forever
-    // — `arrstack update` would pull new images but Caddy would still serve
-    // the old config. State-derived files are deterministic, so rewriting is
-    // safe; the .env (which holds secrets like admin password / encryption
-    // key) is intentionally left alone.
     const caddyfilePath = join(installDir, "Caddyfile");
     const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
-    const prevComposeExisted = existsSync(composeFile);
-    const prevCaddyExisted = existsSync(caddyfilePath);
-    const prevCompose = prevComposeExisted ? readFileSync(composeFile, "utf-8") : null;
-    const prevCaddy = prevCaddyExisted ? readFileSync(caddyfilePath, "utf-8") : null;
-    // Capture any live Bazarr API key (plaintext or Fernet-encrypted) BEFORE
-    // `docker compose up` starts Bazarr+ 2.8+. Abort deployment if Bazarr is
-    // enabled and its config path traverses a symlink or non-regular file; fall
-    // back to stored API key only on ordinary permission/read errors.
+    // Validate Bazarr's config path and capture any live Bazarr API key
+    // (plaintext or Fernet-encrypted) BEFORE running any Docker/Compose command.
+    // Abort deployment if Bazarr is enabled and its config path traverses a
+    // symlink or non-regular file; fall back to stored API key only on ordinary
+    // permission/read errors.
     let preDeployBazarrApiKey: string | undefined;
     if (state.services_enabled.includes("bazarr")) {
       try {
@@ -144,6 +129,23 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
         );
       }
     }
+
+    const captureBeforeStart = d.now();
+    logAndEcho("[update] capturing current image IDs");
+    const before = await d.captureImages(composeFile);
+    phaseTimes["capture-before"] = d.now() - captureBeforeStart;
+
+    // Regenerate installer-owned config files from the templates shipped with
+    // the CURRENT binary. Without this, a Caddyfile/compose.yml bug fixed in a
+    // newer installer version stays baked into the user's install dir forever
+    // — `arrstack update` would pull new images but Caddy would still serve
+    // the old config. State-derived files are deterministic, so rewriting is
+    // safe; the .env (which holds secrets like admin password / encryption
+    // key) is intentionally left alone.
+    const prevComposeExisted = existsSync(composeFile);
+    const prevCaddyExisted = existsSync(caddyfilePath);
+    const prevCompose = prevComposeExisted ? readFileSync(composeFile, "utf-8") : null;
+    const prevCaddy = prevCaddyExisted ? readFileSync(caddyfilePath, "utf-8") : null;
     // Capture pre-deploy container ownership proof for ai-subtitle-translator
     // before `up -d --remove-orphans` removes it.
     const preLegacy = await captureOwnedLegacyTranslatorContainers(installDir, d.execFn);

@@ -21,6 +21,7 @@ import {
   purgeInstallDirDetailed,
   resetInstallDirForFresh,
   validateAbsoluteMediaPaths,
+  validateInstallDirPath,
 } from "../../src/usecase/cleanup.js";
 import { runUninstall } from "../../src/usecase/uninstall.js";
 import { writeState } from "../../src/state/store.js";
@@ -1078,11 +1079,25 @@ test("purgeInstallDirDetailed only unlinks regular files matching STATE_TMP_FILE
 });
 
 test("media validators reject empty/padded strings and Compose '$' interpolation, and runUninstall fails closed on corrupt/symlinked/unreadable state.json with 0 Docker calls", async () => {
-  // Blank, whitespace-only, padded, and '$' interpolated paths must all be rejected!
-  for (const bad of ["", "   ", " /mnt/media", "/mnt/media ", "/srv/${STACK}/config/media", "$HOME/arrstack/data"]) {
+  // Blank, whitespace-only, padded, colon, control-char (C0/DEL/C1), and '$' interpolated paths must all be rejected!
+  for (const bad of [
+    "",
+    "   ",
+    " /mnt/media",
+    "/mnt/media ",
+    "/srv/${STACK}/config/media",
+    "$HOME/arrstack/data",
+    "/srv/disk:1/media",
+    "/srv/media\u007fbad",
+    "/srv/media\u0085bad",
+  ]) {
     expect(validateAbsoluteMediaPaths([bad])).not.toBeNull();
     expect(findMediaPurgeConflict("/srv/arrstack", [bad])).not.toBeNull();
   }
+  for (const badInstall of ["", "   ", "/srv/$STACK", "/srv/disk:1", "/srv/bad\u007f", "/srv/bad\u0085"]) {
+    expect(validateInstallDirPath(badInstall)).not.toBeNull();
+  }
+  expect(validateInstallDirPath("/srv/arrstack")).toBeNull();
   expect(validateAbsoluteMediaPaths(["/mnt/media"])).toBeNull();
   expect(findMediaPurgeConflict("/srv/arrstack", ["/mnt/media"])).toBeNull();
 
@@ -1238,7 +1253,9 @@ test("findMediaPurgeConflict catches symlinked derived media subdirectories poin
     secrets: {},
   });
 
-  expect(findMediaPurgeConflict(stackDir, [storageDir])).toContain("falls inside purge target");
+  const derivedMsg = findMediaPurgeConflict(stackDir, [storageDir]);
+  expect(derivedMsg).toContain("Derived media subdirectory");
+  expect(derivedMsg).toContain("falls inside purge target");
 
   let dockerCalls = 0;
   const countExec = async () => {
@@ -1253,6 +1270,21 @@ test("findMediaPurgeConflict catches symlinked derived media subdirectories poin
   );
   expect(dockerCalls).toBe(0);
   expect(readFileSync(join(hiddenLibrary, "sentinel-movie.mkv"), "utf-8")).toBe("do-not-delete");
+
+  // Also verify an inaccessible (mode 000) storage_root fails closed instead of
+  // falling back to lexical comparison and concealing a derived symlink!
+  if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+    chmodSync(storageDir, 0o000);
+    restoreModes.push({ path: storageDir, mode: 0o700 });
+    expect(findMediaPurgeConflict(stackDir, [storageDir])).toContain("Cannot verify media path");
+    await expect(
+      resetInstallDirForFresh(stackDir, { execFn: countExec, log: () => {}, warn: () => {} }),
+    ).rejects.toThrow(/Cannot verify media path/);
+    await expect(runUninstall(stackDir, true, { execFn: countExec })).rejects.toThrow(
+      /Cannot verify media path/,
+    );
+    expect(dockerCalls).toBe(0);
+  }
 });
 
 test("assertNoForeignProjectContainers covers config failure, ps failure, malformed JSON, and own-container pass cases (direct + symlink alias)", async () => {

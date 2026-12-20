@@ -39,6 +39,8 @@ import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
 import {
   assertNoForeignProjectContainers,
   findMediaPurgeConflict,
+  validateAbsoluteMediaPaths,
+  validateInstallDirPath,
 } from "./cleanup.js";
 import { configureBazarrProviderHub } from "../wiring/bazarr-providerhub.js";
 import {
@@ -112,13 +114,19 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
 
     const caddyfilePath = join(installDir, "Caddyfile");
     const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
-    // Verify persisted media paths are safe (no '$' Compose interpolation,
-    // no blank/padded entries, and no overlap with purgeable config/caddy dirs)
-    // BEFORE running any Docker/Compose command.
-    const mediaConflict = findMediaPurgeConflict(installDir, [
-      state.storage_root,
-      ...(state.extra_paths ?? []),
-    ]);
+    // Verify installDir and persisted media paths are safe (explicit absolute
+    // paths, no '$' Compose interpolation, no colons/control chars, and no
+    // overlap with purgeable config/caddy dirs) BEFORE running any Docker/Compose command.
+    const installDirErr = validateInstallDirPath(installDir);
+    if (installDirErr) {
+      throw new Error(`Invalid install directory: ${installDirErr}`);
+    }
+    const mediaPaths = [state.storage_root, ...(state.extra_paths ?? [])];
+    const absMediaErr = validateAbsoluteMediaPaths(mediaPaths);
+    if (absMediaErr) {
+      throw new Error(`Invalid storage configuration: ${absMediaErr}`);
+    }
+    const mediaConflict = findMediaPurgeConflict(installDir, mediaPaths);
     if (mediaConflict) {
       throw new Error(`Invalid storage configuration: ${mediaConflict}`);
     }

@@ -46,9 +46,13 @@ interface DataMount {
   quotedDst?: string;
 }
 
-const UNSAFE_SHORT_MOUNT_RE = /[:#"'\\`[\]{},\n\r\t\x00-\x1f]/;
+const UNSAFE_SHORT_MOUNT_RE = /[:$#"'\\`[\]{},\n\r\t]|\p{Cc}/u;
 
 function finalizeMount(mount: { src: string; dst: string; mode?: "ro" }): DataMount {
+  // Escape literal '$' as '$$' so Docker Compose never interpolates variables
+  // inside bind-mount paths (including installDir or legacy paths).
+  const safeSrc = mount.src.replace(/\$/g, "$$$$");
+  const safeDst = mount.dst.replace(/\$/g, "$$$$");
   const needsLongSyntax =
     UNSAFE_SHORT_MOUNT_RE.test(mount.src) ||
     UNSAFE_SHORT_MOUNT_RE.test(mount.dst) ||
@@ -58,9 +62,11 @@ function finalizeMount(mount: { src: string; dst: string; mode?: "ro" }): DataMo
   }
   return {
     ...mount,
+    src: safeSrc,
+    dst: safeDst,
     longSyntax: true,
-    quotedSrc: JSON.stringify(mount.src),
-    quotedDst: JSON.stringify(mount.dst),
+    quotedSrc: JSON.stringify(safeSrc),
+    quotedDst: JSON.stringify(safeDst),
   };
 }
 

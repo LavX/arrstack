@@ -77,6 +77,7 @@ import {
   assertNoForeignProjectContainers,
   findMediaPurgeConflict,
   validateAbsoluteMediaPaths,
+  validateInstallDirPath,
 } from "./cleanup.js";
 
 export type StepStatus = "pending" | "running" | "done" | "failed";
@@ -321,6 +322,10 @@ export async function runInstall(
   };
   const { state } = normalizeState(rawState);
   const installDir = state.install_dir;
+  const installDirErr = validateInstallDirPath(installDir);
+  if (installDirErr) {
+    throw new Error(`Invalid install directory: ${installDirErr}`);
+  }
   const mediaPaths = [state.storage_root, ...(state.extra_paths ?? [])];
   const relativeMediaErr = validateAbsoluteMediaPaths(mediaPaths);
   if (relativeMediaErr) {

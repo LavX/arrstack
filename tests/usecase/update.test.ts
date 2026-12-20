@@ -1048,6 +1048,20 @@ test("runUpdate rejects Compose-interpolated media paths ($) with ZERO Docker ca
   expect(badExec).toBe(0);
   expect(badCalls).toHaveLength(0);
 
+  // Case 1b: Persisted relative media path ('./data') or colon path ('/srv/disk:1') -> also abort with ZERO Docker calls!
+  for (const invalidMedia of ["./data", "/srv/disk:1/media"]) {
+    writeState(badDir, {
+      ...VALID_STATE,
+      install_dir: badDir,
+      storage_root: invalidMedia,
+      services_enabled: ["sonarr"],
+    });
+    await expect(silently(() => runUpdate(badDir, badDeps))).rejects.toThrow(/Invalid storage configuration/);
+  }
+  expect(badCapture).toBe(0);
+  expect(badExec).toBe(0);
+  expect(badCalls).toHaveLength(0);
+
   // Case 2: Foreign container sharing Compose project name -> abort BEFORE `docker compose up -d --remove-orphans`!
   const collisionDir = makeInstallDir(true, false);
   writeState(collisionDir, {

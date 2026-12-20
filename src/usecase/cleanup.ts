@@ -43,17 +43,36 @@ export function ociOwnerIdPath(installDir: string): string {
   return join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id");
 }
 
-function canonicalizePathBestEffort(targetPath: string): string {
+const CONTROL_CHAR_RE = /\p{Cc}/u;
+
+type CanonicalizeResult =
+  | { ok: true; path: string }
+  | { ok: false; error: string };
+
+function canonicalizePathStrict(targetPath: string): CanonicalizeResult {
   const abs = resolve(targetPath);
   const trailing: string[] = [];
   let cur = abs;
   while (true) {
     try {
       const real = realpathSync(cur);
-      return trailing.length > 0 ? join(real, ...trailing.reverse()) : real;
-    } catch {
+      return {
+        ok: true,
+        path: trailing.length > 0 ? join(real, ...trailing.reverse()) : real,
+      };
+    } catch (err: any) {
+      const code = err?.code;
+      // Only walk up to parent when the deeper component genuinely does not exist.
+      // Permission errors (EACCES/EPERM), symlink loops (ELOOP), or I/O failures
+      // make the real target unverifiable and must fail closed.
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        return {
+          ok: false,
+          error: `could not verify canonical path '${targetPath}' (${code ?? err?.message ?? String(err)})`,
+        };
+      }
       const parent = dirname(cur);
-      if (parent === cur) return abs;
+      if (parent === cur) return { ok: true, path: abs };
       trailing.push(cur.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
       cur = parent;
     }
@@ -67,9 +86,33 @@ function expandTildePath(p: string): string {
 }
 
 /**
+ * Validate `installDir` against characters that break Docker Compose volume
+ * specs or trigger unintended Compose variable interpolation (`$`, `:`,
+ * Unicode control characters, or blank/whitespace-padded strings).
+ */
+export function validateInstallDirPath(installDir: unknown): string | null {
+  if (typeof installDir !== "string" || installDir.length === 0 || !installDir.trim()) {
+    return `Install directory path cannot be empty or whitespace-only.`;
+  }
+  if (installDir !== installDir.trim()) {
+    return `Install directory path '${installDir}' must not contain leading or trailing whitespace.`;
+  }
+  if (CONTROL_CHAR_RE.test(installDir)) {
+    return `Install directory path '${installDir}' must not contain control characters.`;
+  }
+  if (installDir.includes("$")) {
+    return `Install directory path '${installDir}' must not contain '$' (Docker Compose variable interpolation is not allowed in install paths).`;
+  }
+  if (installDir.includes(":")) {
+    return `Install directory path '${installDir}' must not contain ':' (Docker cannot bind-mount host paths containing colons).`;
+  }
+  return null;
+}
+
+/**
  * Validate that all configured media paths (`storage_root` and `extra_paths`)
- * are nonblank, untrimmed-clean, control-char-free, non-interpolated (no `$`),
- * explicit absolute paths (not relative `./...` and not unexpanded `~`).
+ * are nonblank, untrimmed-clean, control-char-free, colon-free, non-interpolated
+ * (no `$`), explicit absolute paths (not relative `./...` and not unexpanded `~`).
  */
 export function validateAbsoluteMediaPaths(
   mediaPaths: ReadonlyArray<string | undefined | null>,
@@ -84,13 +127,19 @@ export function validateAbsoluteMediaPaths(
         `Run 'arrstack install' and set an exact absolute path, or edit state.json.`
       );
     }
-    if (/[\x00-\x1f]/.test(rawPath)) {
+    if (CONTROL_CHAR_RE.test(rawPath)) {
       return `Configured media path '${rawPath}' must not contain control characters.`;
     }
     if (rawPath.includes("$")) {
       return (
         `Configured media path '${rawPath}' must not contain '$' (Docker Compose variable interpolation is not allowed in media paths). ` +
         `Run 'arrstack install' and set storage_root/extra_paths to the expanded absolute path, or edit state.json.`
+      );
+    }
+    if (rawPath.includes(":")) {
+      return (
+        `Configured media path '${rawPath}' must not contain ':' (Docker cannot bind-mount host paths containing colons). ` +
+        `Run 'arrstack install' and pick a path without ':', or edit state.json.`
       );
     }
     if (!isAbsolute(rawPath)) {
@@ -111,40 +160,54 @@ const DERIVED_MEDIA_SUBDIRS = Array.from(
  * Verify that none of the configured media paths (`storage_root` or
  * `extra_paths`), nor any installer-managed derived subdirectory under them
  * (`media`, `media/tv`, `media/movies`, `torrents/*`, `transcode_cache`, `tv`,
- * `movies`), is blank/padded, uses Docker Compose `$` variable interpolation,
- * or falls inside any recursive purge target under `installDir` (notably
- * `config/` and `caddy/`, or any other entry in `PURGE_ENTRIES`).
+ * `movies`), is blank/padded, contains control chars/colons/`$`, fails strict
+ * canonicalization (e.g. EACCES/ELOOP), or falls inside any recursive purge
+ * target under `installDir` (notably `config/` and `caddy/`, or any other entry
+ * in `PURGE_ENTRIES`).
  *
- * Expands leading `~` (matching Docker Compose short-syntax volume mounts),
- * resolves relative paths against BOTH `installDir` (matching Compose's project
- * directory resolution) and the current working directory, and compares both
- * lexical and canonical (realpath-resolved) paths so symlink aliases (including
- * symlinked storage subdirectories) cannot hide an overlap.
- *
- * Returns a descriptive error string when a conflict is detected, or `null`.
+ * Returns a descriptive error string when a conflict or unverifiable path is
+ * detected, or `null`.
  */
 export function findMediaPurgeConflict(
   installDir: string,
   mediaPaths: ReadonlyArray<string | undefined | null>,
 ): string | null {
   const absInstallDir = resolve(installDir);
-  const purgeTargets = PURGE_ENTRIES.map((entry) => {
+  const purgeTargets: Array<{ entry: string; lexical: string; canonical: string }> = [];
+  for (const entry of PURGE_ENTRIES) {
     const lexical = resolve(absInstallDir, entry);
-    const canonical = canonicalizePathBestEffort(lexical);
-    return { entry, lexical, canonical };
-  });
+    const can = canonicalizePathStrict(lexical);
+    if (!can.ok) {
+      return `Cannot verify purge target '${join(installDir, entry)}': ${can.error}.`;
+    }
+    purgeTargets.push({ entry, lexical, canonical: can.path });
+  }
 
   const checkCandidate = (
     displayPath: string,
     lexMedia: string,
+    parentRoot?: string,
   ): string | null => {
-    const canMedia = canonicalizePathBestEffort(lexMedia);
+    const can = canonicalizePathStrict(lexMedia);
+    if (!can.ok) {
+      return (
+        `Cannot verify media path '${displayPath}' is safe from purge: ${can.error}. ` +
+        `Ensure the path is accessible before running destructive operations.`
+      );
+    }
+    const canMedia = can.path;
     for (const target of purgeTargets) {
       const lexOverlap =
         lexMedia === target.lexical || lexMedia.startsWith(target.lexical + sep);
       const canOverlap =
         canMedia === target.canonical || canMedia.startsWith(target.canonical + sep);
       if (lexOverlap || canOverlap) {
+        if (parentRoot) {
+          return (
+            `Derived media subdirectory '${displayPath}' of '${parentRoot}' resolves to '${canMedia}', which falls inside purge target '${join(installDir, target.entry)}'. ` +
+            `Place media outside '<install-dir>/config/' and '<install-dir>/caddy/' (for example '${join(installDir, "data")}' or a separate drive).`
+          );
+        }
         return (
           `Configured media path '${displayPath}' falls inside purge target '${join(installDir, target.entry)}'. ` +
           `Place media outside '<install-dir>/config/' and '<install-dir>/caddy/' (for example '${join(installDir, "data")}' or a separate drive).`
@@ -164,7 +227,7 @@ export function findMediaPurgeConflict(
         `Run 'arrstack install' and set an exact absolute path, or edit state.json.`
       );
     }
-    if (/[\x00-\x1f]/.test(rawPath)) {
+    if (CONTROL_CHAR_RE.test(rawPath)) {
       return `Configured media path '${rawPath}' must not contain control characters.`;
     }
     if (rawPath.includes("$")) {
@@ -172,6 +235,12 @@ export function findMediaPurgeConflict(
         `Configured media path '${rawPath}' contains '$' (Docker Compose variable interpolation); ` +
         `media paths cannot be verified safe from purge while using variable interpolation. ` +
         `Run 'arrstack install' and set storage_root/extra_paths to the expanded absolute path, or edit state.json.`
+      );
+    }
+    if (rawPath.includes(":")) {
+      return (
+        `Configured media path '${rawPath}' contains ':' (Docker cannot bind-mount host paths containing colons). ` +
+        `Run 'arrstack install' and pick a path without ':', or edit state.json.`
       );
     }
     const expanded = expandTildePath(rawPath);
@@ -184,7 +253,7 @@ export function findMediaPurgeConflict(
       if (rootConflict) return rootConflict;
       for (const sub of DERIVED_MEDIA_SUBDIRS) {
         const subLex = join(rootLex, sub);
-        const subConflict = checkCandidate(join(rawPath, sub), subLex);
+        const subConflict = checkCandidate(join(rawPath, sub), subLex, rawPath);
         if (subConflict) return subConflict;
       }
     }

@@ -439,15 +439,14 @@ describe("healthchecks + deunhealth reboot self-heal", () => {
     expect(output).toContain("/var/run/docker.sock:/var/run/docker.sock:ro");
   });
 
-  test("encodes bind mounts containing '#', colons, or quotes in Compose long syntax so YAML parsing preserves exact paths", () => {
+  test("encodes bind mounts containing '#', quotes, or '$' in Compose long syntax with '$$' escaping so YAML parsing preserves exact literal paths", () => {
     const specialRoot = `/srv/Media #2`;
-    const colonExtra = `/srv/disk:1/library`;
     const quoteExtra = `/srv/Bob's "Movies"`;
     const output = renderCompose(getServices(["sonarr", "caddy"]), {
       ...baseOpts,
-      installDir: `/srv/stack #1`,
+      installDir: `/srv/$STACK #1`,
       storageRoot: specialRoot,
-      extraPaths: [colonExtra, quoteExtra],
+      extraPaths: [quoteExtra],
     });
     const parsed = YAML.parse(output) as {
       services: {
@@ -458,7 +457,7 @@ describe("healthchecks + deunhealth reboot self-heal", () => {
     const sonarrVols = parsed.services.sonarr.volumes;
     expect(sonarrVols).toContainEqual({
       type: "bind",
-      source: `/srv/stack #1/config/sonarr`,
+      source: `/srv/$$STACK #1/config/sonarr`,
       target: "/config",
     });
     expect(sonarrVols).toContainEqual({
@@ -468,17 +467,12 @@ describe("healthchecks + deunhealth reboot self-heal", () => {
     });
     expect(sonarrVols).toContainEqual({
       type: "bind",
-      source: colonExtra,
-      target: "/data/extra-0",
-    });
-    expect(sonarrVols).toContainEqual({
-      type: "bind",
       source: quoteExtra,
-      target: "/data/extra-1",
+      target: "/data/extra-0",
     });
     expect(parsed.services.caddy.volumes).toContainEqual({
       type: "bind",
-      source: `/srv/stack #1/Caddyfile`,
+      source: `/srv/$$STACK #1/Caddyfile`,
       target: "/etc/caddy/Caddyfile",
       read_only: true,
     });

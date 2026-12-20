@@ -163,9 +163,8 @@ If resume fails at the same step, run `arrstack doctor` and look at the specific
 
 `arrstack doctor` or `install --resume` throws a zod validation error. `state.json` is not parseable or is missing required fields.
 
-Note that `arrstack install --fresh` refuses to purge when an existing `state.json` cannot be verified, so media locations are never left unguarded. Run the guarded subshell below to verify Compose project ownership (so a colliding project name in another directory is never touched), stop containers, confirm zero containers remain, and copy BOTH `state.json` and `config/` to a unique `mktemp -d` directory **outside** `~/arrstack` with recursive `diff -rq` verification. Because it runs with `set -euo pipefail`, any shutdown or backup failure aborts immediately:
+Note that `arrstack install --fresh` refuses to purge when an existing `state.json` cannot be verified, so media locations are never left unguarded. Run the guarded subshell below to verify Compose project ownership (so a colliding project name in another directory is never touched), stop containers, confirm zero containers remain, and copy BOTH `state.json` and `config/` into a unique `mktemp -d` directory **outside** `~/arrstack` with recursive `diff -rq` verification and a `.verified` sentinel file. Because it runs with `set -euo pipefail`, any shutdown, `mktemp`, copy, or verification failure aborts immediately:
 ```bash
-BACKUP_DIR=$(mktemp -d "$HOME/arrstack-recovery-$(date +%Y%m%d-%H%M%S)-XXXXXX")
 (
   set -euo pipefail
   INSTALL_DIR=$(realpath ~/arrstack)
@@ -190,10 +189,12 @@ BACKUP_DIR=$(mktemp -d "$HOME/arrstack-recovery-$(date +%Y%m%d-%H%M%S)-XXXXXX")
   # 3. Inspect state.json to confirm media is NOT under ~/arrstack/config/ or ~/arrstack/caddy/
   cat "$INSTALL_DIR/state.json"
 
-  # 4. Copy configs and broken state.json to the unique backup dir and verify recursively
-  cp -a "$INSTALL_DIR/config" "$BACKUP_DIR/config"
-  cp "$INSTALL_DIR/state.json" "$BACKUP_DIR/state.json.broken"
-  diff -rq "$INSTALL_DIR/config" "$BACKUP_DIR/config"
+  # 4. Create the unique backup dir inside the guarded block, copy, and verify recursively
+  BACKUP_DIR=$(mktemp -d "$HOME/arrstack-recovery-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+  cp -a "$INSTALL_DIR/config" "${BACKUP_DIR:?}/config"
+  cp "$INSTALL_DIR/state.json" "${BACKUP_DIR:?}/state.json.broken"
+  diff -rq "$INSTALL_DIR/config" "${BACKUP_DIR:?}/config"
+  touch "${BACKUP_DIR:?}/.verified"
   echo "Verified backup in: $BACKUP_DIR"
 )
 ```
@@ -205,10 +206,12 @@ Two paths:
 arrstack install --resume
 ```
 
-2. **Rebuild from scratch with `--fresh` (wipes `~/arrstack/config/`).** Only run this after the subshell above exits `0` and prints `Verified backup in: ...`, and after confirming your media is NOT under `config/` or `caddy/`. Move (do not leave) the broken `state.json` out of `~/arrstack` into `"${BACKUP_DIR:?Set BACKUP_DIR from the verified backup step above}"`, then run `--fresh`:
+2. **Rebuild from scratch with `--fresh` (wipes `~/arrstack/config/`).** Only run this after the subshell above exits `0` and prints `Verified backup in: ...`, and after confirming your media is NOT under `config/` or `caddy/`. Set `BACKUP_DIR` to the exact path printed above; the command checks for `.verified` before moving `state.json` and running `--fresh`:
 ```bash
-mv ~/arrstack/state.json "${BACKUP_DIR:?Set BACKUP_DIR from the verified backup step above}/state.json.broken"
-arrstack install --fresh
+BACKUP_DIR="/path/printed/above"
+test -f "${BACKUP_DIR:?Set BACKUP_DIR to the verified backup path printed above}/.verified" && \
+  mv ~/arrstack/state.json "${BACKUP_DIR}/state.json.broken" && \
+  arrstack install --fresh
 # answer the wizard with values from "${BACKUP_DIR}/state.json.broken"
 ```
 Media under `storage_root` survives, while service databases start fresh (or can be manually restored from `"${BACKUP_DIR}/config"` while containers are stopped).
@@ -227,44 +230,50 @@ Your media is untouched, so libraries re-scan without data loss.
 
 ### Wrong install dir picked during wizard
 
-You accepted `~/arrstack` but meant `/srv/arrstack`. Note that the wizard's default media directory is `~/arrstack/data`, so **do not run `rm -rf ~/arrstack`** before checking or moving your media! The guarded subshell below uses `arrstack uninstall` (which enforces Compose project ownership checks), backs up `config/` into a unique `mktemp -d` directory, verifies the copy with `diff -rq`, and ONLY runs `arrstack uninstall --purge` if every preceding step succeeds:
+You accepted `~/arrstack` but meant `/srv/arrstack`. Note that the wizard's default media directory is `~/arrstack/data`, so **do not run `rm -rf ~/arrstack`** before checking or moving your media! The guarded subshell below refuses an existing non-empty destination BEFORE touching anything, uses `arrstack uninstall` (which enforces Compose project ownership checks), backs up `config/` into a unique `mktemp -d` directory, verifies the copy with `diff -rq`, and ONLY runs `arrstack uninstall --purge` and the new install if every preceding step succeeds:
 
 ```bash
 (
   set -euo pipefail
 
-  # 1. Capture storage_root BEFORE purging state.json
+  # 1. Refuse an existing non-empty destination BEFORE modifying the current stack
+  if [ -d /srv/arrstack ] && [ -n "$(ls -A /srv/arrstack)" ]; then
+    echo "Refusing to proceed: /srv/arrstack already exists and is not empty." >&2
+    exit 1
+  fi
+
+  # 2. Capture storage_root BEFORE purging state.json
   STORAGE_ROOT=$(jq -r .storage_root < ~/arrstack/state.json)
   echo "Media root: $STORAGE_ROOT"
 
-  # 2. Guarded stop (checks Compose project ownership and confirms zero containers remain)
+  # 3. Guarded stop (checks Compose project ownership and confirms zero containers remain)
   arrstack uninstall
 
-  # 3. Back up config/ to a unique directory and verify recursively BEFORE any purge
+  # 4. Back up config/ to a unique directory and verify recursively BEFORE any purge
   BACKUP_DIR=$(mktemp -d "$HOME/arrstack-relocate-$(date +%Y%m%d-%H%M%S)-XXXXXX")
-  cp -a ~/arrstack/config "$BACKUP_DIR/config"
-  diff -rq ~/arrstack/config "$BACKUP_DIR/config"
+  cp -a ~/arrstack/config "${BACKUP_DIR:?}/config"
+  diff -rq ~/arrstack/config "${BACKUP_DIR:?}/config"
   echo "Verified backup in: $BACKUP_DIR"
 
-  # 4. Purge installer-owned files in ~/arrstack (preserves ~/arrstack/data)
+  # 5. Purge installer-owned files in ~/arrstack (preserves ~/arrstack/data)
   arrstack uninstall --purge
 
-  # 5. Create the new install dir
+  # 6. Create the new install dir
   sudo mkdir -p /srv/arrstack
   sudo chown -R "$USER:$USER" /srv/arrstack
 
-  # 6. If your media was at the default ~/arrstack/data, move it to /srv/arrstack/data
+  # 7. If your media was at the default ~/arrstack/data, move it to /srv/arrstack/data
   #    (or leave it in place and point the wizard's storage_root at it)
   if [ "$STORAGE_ROOT" = "$HOME/arrstack/data" ] && [ -d "$HOME/arrstack/data" ]; then
     mv "$HOME/arrstack/data" /srv/arrstack/data
   fi
 
-  # 7. Remove ~/arrstack ONLY if it is now empty
+  # 8. Remove ~/arrstack ONLY if it is now empty
   rmdir ~/arrstack 2>/dev/null || true
-)
 
-# 8. Install into the new directory (set storage_root to /srv/arrstack/data in the wizard if you moved media there)
-arrstack install --fresh --install-dir /srv/arrstack
+  # 9. Install into the new directory (set storage_root to /srv/arrstack/data in the wizard if you moved media there)
+  arrstack install --fresh --install-dir /srv/arrstack
+)
 ```
 
 ### Docker was reinstalled or the daemon reset

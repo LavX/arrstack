@@ -1858,7 +1858,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       ),
     ).rejects.toThrow(/variable interpolation/);
 
-    for (const badRoot of ["", "   ", " /mnt/media"]) {
+    for (const badRoot of ["", "   ", " /mnt/media", "/srv/disk:1/media", "/srv/media\u007f", "/srv/media\u0085"]) {
       await expect(
         runInstall(
           makeState(installDir, badRoot, {
@@ -1869,6 +1869,19 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           noopDeps,
         ),
       ).rejects.toThrow(/Invalid storage configuration/);
+    }
+
+    for (const badInstallDir of ["/srv/$STACK", "/srv/stack:1"]) {
+      await expect(
+        runInstall(
+          makeState(badInstallDir, join(installDir, "data"), {
+            services_enabled: ["sonarr"],
+          }),
+          "AdminPass123!",
+          () => {},
+          noopDeps,
+        ),
+      ).rejects.toThrow(/Invalid install directory/);
     }
 
     expect(existsSync(join(installDir, "state.json"))).toBe(false);

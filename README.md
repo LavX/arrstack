@@ -106,7 +106,7 @@ Twelve services, grouped by role. Each runs in its own container under the share
 | Request | Jellyseerr | Request UI, Jellyfin auth pre-imported, `/setup` skipped |
 | Reverse proxy | Caddy | TLS terminator, LAN or DuckDNS or Cloudflare DNS-01 wildcard |
 | Quality | Recyclarr | Syncs TRaSH quality profiles into Sonarr and Radarr |
-| Subtitles | Bazarr+ | [LavX fork](https://lavx.github.io/bazarr/) with OpenSubtitles scraper and OpenRouter translator |
+| Subtitles | Bazarr+ | [LavX fork](https://lavx.github.io/bazarr/) with Subtitle Hub, Plugin Hub, in-process AI translation, and embedded subtitle OCR |
 | Trailers | Trailarr | Trailer fetcher, API key read from `/config/.env`, Sonarr and Radarr connections seeded by the installer |
 | Optional | gluetun | WireGuard VPN namespace for qBittorrent |
 | Optional | dnsmasq | LAN-wide DNS for `*.<your TLD>` hostnames (wizard default `arrstack.local`) |
@@ -118,7 +118,7 @@ Once `docker compose up -d` returns, the installer opens a second loop that talk
 1. Poll every service with an HTTP healthcheck until it returns 200 (Bazarr+ uses `/api/system/ping`, Jellyfin `/Startup/User`, etc.)
 2. Drive Jellyfin's startup: `POST /Startup/Configuration`, `POST /Startup/User`, then `POST /Users/{id}/Policy` with `IsAdministrator: true` to fix the occasional 10.11 admin-flag gap, then create Movies at `/data/media/movies`, TV at `/data/media/tv`, Music at `/data/media/music`
 3. Bootstrap Jellyseerr in four `POST`s: `/api/v1/auth/jellyfin` (with `serverType: 2` and `hostname: "jellyfin"`), `/api/v1/settings/jellyfin/library?sync=true`, `/api/v1/settings/jellyfin/library?enable=...`, `/api/v1/settings/initialize`. A later re-auth drops `hostname` because Jellyseerr returns HTTP 500 when it is already configured
-4. Configure Bazarr+ languages and the default profile via `POST /api/system/settings`, using the same API key the pre-written `config.yaml` seeded
+4. Configure Bazarr+ languages and the default profile via `POST /api/system/settings`, then ensure the 5 default Subtitle Hub providers are active and enabled (using form login + password confirmation if any need on-demand installation)
 5. Create qBittorrent TRaSH categories and push TRaSH-recommended preferences over the WebUI API
 6. Seed admin credentials on Sonarr, Radarr, and Prowlarr with `PUT /api/v{N}/config/host`, setting `authenticationMethod: "forms"`, `authenticationRequired: "enabled"`, `username`, `password`, and `passwordConfirmation` (accepts HTTP 200 or 202)
 7. Wire Prowlarr in strict order: register Sonarr and Radarr as apps (`syncLevel: fullSync`), create the `flaresolverr` tag and indexer-proxy, create the 8 public indexers with the tag stamped in the POST body, then re-PUT every indexer to re-push the app sync

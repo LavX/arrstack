@@ -1,7 +1,16 @@
-import { writeFileSync, readFileSync, mkdirSync, chownSync } from "node:fs";
+import {
+  writeFileSync,
+  readFileSync,
+  mkdirSync,
+  chownSync,
+  chmodSync,
+  existsSync,
+  renameSync,
+} from "node:fs";
 import { join } from "node:path";
 
 import type { State } from "../state/schema.js";
+import { reconcileServices } from "../state/reconcile.js";
 import type { Logger } from "../lib/log.js";
 import { createLogger } from "../lib/log.js";
 import { exec } from "../lib/exec.js";
@@ -13,7 +22,12 @@ import { renderCompose } from "../renderer/compose.js";
 import { getTemplateSource } from "../renderer/engine.js";
 import { renderCaddyfile } from "../renderer/caddy.js";
 import { renderServarrConfig } from "../renderer/servarr-config.js";
-import { renderBazarrConfig } from "../renderer/bazarr-config.js";
+import {
+  renderBazarrConfig,
+  mergeBazarrConfig,
+  readExistingBazarrApiKey,
+  type BazarrConfigOptions,
+} from "../renderer/bazarr-config.js";
 import { renderQbitConfig } from "../renderer/qbit-config.js";
 import { renderRecyclarrConfig } from "../renderer/recyclarr-config.js";
 import { renderJellyfinEncoding } from "../renderer/jellyfin-encoding.js";
@@ -36,7 +50,7 @@ import { configureQbit } from "../wiring/qbittorrent.js";
 import { isNordVpnToken, resolveVpnWireguardKey } from "../wiring/nordvpn.js";
 import { setupJellyfin } from "../wiring/jellyfin.js";
 import { linkJellyseerr } from "../wiring/jellyseerr.js";
-import { configureBazarrLanguages } from "../wiring/bazarr.js";
+import { configureBazarrLanguages, confirmLegacyTranslatorStopped } from "../wiring/bazarr.js";
 import { configureBazarrProviderHub } from "../wiring/bazarr-providerhub.js";
 import { runRecyclarrSync } from "../wiring/recyclarr.js";
 
@@ -131,13 +145,14 @@ export async function getHostIp(): Promise<string> {
 // URLs on the done screen dead-end. buildStateFromWizard already does this on
 // submit; this is the belt-and-suspenders for callers that build or load
 // State through any other path.
-function normalizeState(state: State): State {
+function normalizeState(rawState: State): State {
+  let state = rawState;
   if (
     state.remote_access.mode === "duckdns" &&
     state.remote_access.domain &&
     !state.remote_access.domain.endsWith(".duckdns.org")
   ) {
-    return {
+    state = {
       ...state,
       remote_access: {
         ...state.remote_access,
@@ -145,7 +160,35 @@ function normalizeState(state: State): State {
       },
     };
   }
-  return state;
+  return reconcileServices(state).state;
+}
+
+// Atomically write or merge Bazarr+'s config.yaml with mode 0600 and PUID/PGID
+// ownership. On reconfigure/resume, merges only missing installer-owned keys so
+// Bazarr+ 2.8+'s general.secrets_encryption_key, provider credentials, and user
+// settings are never clobbered.
+export function writeBazarrConfigFile(
+  configPath: string,
+  opts: BazarrConfigOptions,
+  puid: number,
+  pgid: number,
+): "created" | "merged" {
+  let content: string;
+  let outcome: "created" | "merged";
+  if (existsSync(configPath)) {
+    const existing = readFileSync(configPath, "utf-8");
+    content = mergeBazarrConfig(existing, opts);
+    outcome = "merged";
+  } else {
+    content = renderBazarrConfig(opts);
+    outcome = "created";
+  }
+  const tmpPath = `${configPath}.tmp.${process.pid}`;
+  writeFileSync(tmpPath, content, { mode: 0o600 });
+  try { chmodSync(tmpPath, 0o600); } catch { /* ignore */ }
+  try { chownSync(tmpPath, puid, pgid); } catch { /* non-root */ }
+  renameSync(tmpPath, configPath);
+  return outcome;
 }
 
 // Recover a secret already written into an installer-owned file (.env,
@@ -195,6 +238,13 @@ export async function runInstall(
   if (legacyEncryptionKey) {
     secrets.translator_encryption_key = legacyEncryptionKey;
   }
+  // Preserve any legacy OPENROUTER_API_KEY already present in .env so a
+  // reconfigure never silently discards it before the user copies it into
+  // Bazarr+ 2.8+'s in-process Translation page.
+  const legacyOpenrouterApiKey = readSecretFromFile(
+    join(installDir, ".env"),
+    /^OPENROUTER_API_KEY=(.+)$/m,
+  );
   const bazarrFlaskSecret =
     secrets.bazarr_flask_secret ??
     readSecretFromFile(
@@ -252,6 +302,7 @@ export async function runInstall(
           ? state.remote_access.token
           : undefined,
       encryptionKey: legacyEncryptionKey,
+      ...(legacyOpenrouterApiKey ? { openrouterApiKey: legacyOpenrouterApiKey } : {}),
     });
     writeFileSync(join(installDir, ".env"), content, { mode: 0o600 });
   });
@@ -339,19 +390,32 @@ export async function runInstall(
       // host we need to write to installDir/config/bazarr/config/config.yaml.
       const bazarrConfigDir = join(installDir, "config", "bazarr", "config");
       mkdirSync(bazarrConfigDir, { recursive: true });
+      try { chownSync(bazarrConfigDir, state.puid, state.pgid); } catch { /* non-root */ }
       // Generate Bazarr's own API key once and keep it in apiKeys so both the
       // config.yaml and the post-install wiring call (configureBazarrLanguages)
-      // use the same value.
-      if (!apiKeys["bazarr"]) apiKeys["bazarr"] = generateApiKey();
-      const yaml = renderBazarrConfig({
-        username: state.admin.username,
-        passwordHash: bazarrHash,
-        bazarrApiKey: apiKeys["bazarr"],
-        flaskSecretKey: bazarrFlaskSecret,
-        sonarrApiKey: apiKeys["sonarr"] ?? "",
-        radarrApiKey: apiKeys["radarr"] ?? "",
-      });
-      writeFileSync(join(bazarrConfigDir, "config.yaml"), yaml);
+      // use the same value. If an existing config.yaml already carries an
+      // apikey, reuse it so reconfigure stays authenticated.
+      const bazarrConfigPath = join(bazarrConfigDir, "config.yaml");
+      const existingBazarrApiKey = existsSync(bazarrConfigPath)
+        ? readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"))
+        : undefined;
+      if (!apiKeys["bazarr"]) {
+        apiKeys["bazarr"] = existingBazarrApiKey ?? generateApiKey();
+      }
+      const outcome = writeBazarrConfigFile(
+        bazarrConfigPath,
+        {
+          username: state.admin.username,
+          passwordHash: bazarrHash,
+          bazarrApiKey: apiKeys["bazarr"],
+          flaskSecretKey: bazarrFlaskSecret,
+          sonarrApiKey: apiKeys["sonarr"] ?? "",
+          radarrApiKey: apiKeys["radarr"] ?? "",
+        },
+        state.puid,
+        state.pgid,
+      );
+      log.info("bazarr-config", `${outcome} ${bazarrConfigPath} (mode 0600)`);
     }
 
     const qbitSvc = services.find((s) => s.id === "qbittorrent");
@@ -472,10 +536,16 @@ export async function runInstall(
     }
   });
 
-  // Step 10: docker compose up -d (timeout 2 min)
+  // Step 10: docker compose up -d --remove-orphans (timeout 2 min).
+  // --remove-orphans ensures disabling optional sidecars (such as
+  // bazarr-docker-proxy) or retiring old services during reconfigure stops and
+  // removes them immediately instead of leaving privileged containers running.
   await runStep("docker compose up", onStep, log, async () => {
     const result = await exec(
-      ["docker", "compose", "-f", join(installDir, "docker-compose.yml"), "up", "-d"],
+      [
+        "docker", "compose", "-f", join(installDir, "docker-compose.yml"),
+        "up", "-d", "--remove-orphans",
+      ],
       { timeoutMs: 120_000 }
     );
     if (!result.ok) {
@@ -524,13 +594,22 @@ export async function runInstall(
   // so the activeProfileId=1 and activeDirectory exist on the arr side).
   // Moved to run after Sonarr/Radarr configuration below.
 
-  // Step 12b2: Bazarr languages + default profile
+  // Step 12b2: Bazarr languages + default profile (plus confirm legacy sidecar
+  // stopped if migrating a pre-2.8 install whose sidecar was just removed).
   if (has("bazarr")) {
     await runStep("Configuring Bazarr languages and profile", onStep, log, async () => {
       await configureBazarrLanguages({
         apiKey: apiKeys["bazarr"] ?? "",
         languages: state.subtitle_languages,
       });
+      try {
+        await confirmLegacyTranslatorStopped({
+          apiKey: apiKeys["bazarr"] ?? "",
+          log: (m) => log.info("bazarr-migration", m),
+        });
+      } catch (err) {
+        log.warn("bazarr-migration", `legacy translator confirm skipped: ${(err as Error).message}`);
+      }
     });
   }
 
@@ -543,11 +622,9 @@ export async function runInstall(
       try {
         await configureBazarrProviderHub({
           apiKey: apiKeys["bazarr"] ?? "",
+          mode: "install",
           username: state.admin.username,
           password: adminPassword,
-          // Only point the opensubtitles provider at FlareSolverr when it's
-          // actually deployed; a legacy install can have bazarr without it.
-          flaresolverrUrl: has("flaresolverr") ? "http://flaresolverr:8191/v1" : "",
           log: (m) => log.info("provider-hub", m),
         });
       } catch (err) {

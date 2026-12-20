@@ -147,7 +147,7 @@ docker exec arrstack-radarr-1 tail -n 500 /config/logs/radarr.txt
 ## Bazarr+
 
 **Q: The provider login fields are empty.**
-A: Bazarr+ does not ship with provider credentials. You must log in to account-gated providers yourself under **Settings, Providers**:
+A: Bazarr+ does not ship with provider credentials. You must log in to account-gated providers yourself under **Subtitle Hub, My Providers** (`/subtitle-hub`):
 - OpenSubtitles.com (the new one, not .org)
 - Addic7ed (optional, strong for English TV)
 - OpenSubtitles.org, Embedded Subtitles, and YIFY Subtitles work out of the box via the Subtitle Hub (with FlareSolverr wired via `FLARESOLVERR_URL=http://flaresolverr:8191/v1`).
@@ -156,13 +156,13 @@ A: Bazarr+ does not ship with provider credentials. You must log in to account-g
 A: The editor uses `crypto.randomUUID()` which requires a secure context. Access Bazarr+ via HTTPS (the Caddy vhost) or via `http://localhost:6767` on the Docker host.
 
 **Q: AI translation does nothing (or where did the `ai-subtitle-translator` container go)?**
-A: Bazarr+ 2.8+ runs AI subtitle translation directly in-process via the built-in **Translation** page (`/translation`), so the standalone `ai-subtitle-translator` sidecar container is no longer needed. Open Bazarr+ **Translation** and add an OpenRouter, Gemini, OpenAI-compatible, or AI Harness connection.
+A: Bazarr+ 2.8+ runs AI subtitle translation directly in-process via the built-in **Translation** page (`/translation`), so the standalone `ai-subtitle-translator` sidecar container is no longer needed. Open Bazarr+ **Translation** and add an OpenRouter, Gemini, OpenAI-compatible, or AI Harness connection. If you upgraded from a pre-2.8 arrstack install where your OpenRouter key lived only in `~/arrstack/.env`, Bazarr+ 2.8+ does not read `OPENROUTER_API_KEY` from the environment; copy your key once into Bazarr+ **Translation**.
 
 **Q: Plugin Hub says Docker OCI / managed containers are unavailable (AI Harness, Whisper GPU).**
-A: Docker OCI managed containers are opt-in because Docker API write access is host root-equivalent. Re-run `arrstack install`, toggle **Bazarr+ Docker OCI plugins** on under **SYSTEM**, and apply changes. That deploys an isolated `bazarr-docker-proxy` container on an internal-only `bazarr_docker_api` network and sets `BAZARR_MANAGED_CONTAINERS=true` and `DOCKER_HOST=tcp://bazarr-docker-proxy:2375` on Bazarr+.
+A: Docker OCI managed containers are opt-in because Docker API write access is host root-equivalent. Re-run `arrstack install`, toggle **Bazarr+ Docker OCI plugins** on under **SYSTEM**, and apply changes. That deploys `bazarr-docker-proxy` on an internal-only `bazarr_docker_api` network (inaccessible to other arrstack services, though reachable by Bazarr+ and its plugins) and sets `BAZARR_MANAGED_CONTAINERS=true` and `DOCKER_HOST=tcp://bazarr-docker-proxy:2375` on Bazarr+. If you disable it later, remove any lingering managed containers with `docker ps -a --filter label=bazarr.managed=true`.
 
-**Q: Socket.IO live updates fail behind HTTPS Caddy.**
-A: Bazarr+ 2.8.2+ requires reverse-proxy IPs in `general.trusted_proxy` so `X-Forwarded-Proto` is honored. Fresh installs configure `127.0.0.1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16` automatically; on older installs, add your Docker bridge CIDR under **Settings, General, Trusted Proxy** and restart Bazarr+.
+**Q: How does `trusted_proxy` work behind Caddy?**
+A: Bazarr+ trusts `127.0.0.1` by default, which covers its own in-container supervisor (forwarding `X-Forwarded-Proto` from Caddy so HTTPS Socket.IO works out of the box) without trusting LAN subnets that could let direct `:6767` clients spoof `X-Forwarded-For` and bypass login rate limits. If you also want per-remote-client login throttling behind Caddy, add Caddy's exact bridge IP (`docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' caddy`) alongside `127.0.0.1` in **Settings, General, Trusted Proxy**.
 
 **Q: Language profile crashes Bazarr+ with `KeyError`.**
 A: Every profile item must include `audio_exclude`, `audio_only_include`, `hi`, and `forced`. See the error catalog entry.

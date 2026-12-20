@@ -39,10 +39,11 @@ general:
   serie_default_profile: 1
   single_language: false
   theme: auto
-  # Trust loopback (Bazarr+ supervisor) and Docker/LAN RFC1918 subnets so Caddy
-  # reverse-proxy headers (X-Forwarded-Proto, X-Forwarded-For) are honored for
-  # HTTPS links, Socket.IO same-origin checks, and per-client login throttling.
-  trusted_proxy: '127.0.0.1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16'
+  # Trust only loopback (Bazarr+'s in-container supervisor on 127.0.0.1).
+  # The supervisor forwards X-Forwarded-Proto from Caddy, so HTTPS Socket.IO
+  # works out of the box without trusting LAN subnets (which would let direct
+  # LAN clients on :6767 spoof X-Forwarded-For and bypass login rate limiting).
+  trusted_proxy: '127.0.0.1'
   upgrade_frequency: 12
   upgrade_subs: true
   # Enables the "Embedded Subtitles Handling" section and flips the

@@ -3,6 +3,7 @@ import { readState } from "../state/store.js";
 import { runPreflight, type CheckResult } from "../platform/preflight.js";
 import { exec } from "../lib/exec.js";
 import { getServicesByIds } from "../catalog/index.js";
+import { findLegacyTranslatorNotice } from "../wiring/bazarr.js";
 
 const GREEN = "\x1b[32m";
 const RED = "\x1b[31m";
@@ -127,8 +128,9 @@ export async function runDoctor(installDir: string): Promise<void> {
     }
 
     const running = cs.State === "running";
+    const unhealthy = cs.Health === "unhealthy";
     const healthLabel = cs.Health ? ` (health: ${cs.Health})` : "";
-    if (running) {
+    if (running && !unhealthy) {
       pass(svc.name, `running${healthLabel}`);
     } else {
       allOk = false;
@@ -165,6 +167,47 @@ export async function runDoctor(installDir: string): Promise<void> {
         }
       })
     );
+  }
+
+  // --- Bazarr+ runtime checks (OCI proxy + legacy migration notice) ---
+  if (state.services_enabled.includes("bazarr")) {
+    const checkOci = Boolean(state.bazarr_managed_containers);
+    const bazarrApiKey = state.api_keys["bazarr"];
+    if (checkOci || bazarrApiKey) {
+      section("Bazarr+ runtime");
+    }
+    if (checkOci) {
+      const ping = await exec(
+        [
+          "docker", "compose", "-f", composeFile, "exec", "-T", "bazarr",
+          "curl", "-fsS", "-m", "5", "http://bazarr-docker-proxy:2375/_ping",
+        ],
+        { timeoutMs: 10_000 },
+      );
+      if (ping.ok && ping.stdout.trim() === "OK") {
+        pass("Docker OCI proxy", "bazarr -> bazarr-docker-proxy:2375/_ping OK");
+      } else {
+        allOk = false;
+        fail(
+          "Docker OCI proxy",
+          `bazarr cannot reach bazarr-docker-proxy:2375/_ping (${ping.stderr.trim() || "no response"})`,
+          `Check logs: arrstack logs bazarr-docker-proxy`,
+        );
+      }
+    }
+    if (bazarrApiKey) {
+      try {
+        const notice = await findLegacyTranslatorNotice("http://localhost:6767", bazarrApiKey);
+        if (notice) {
+          warn(
+            "AI translation migration",
+            "Bazarr+ is waiting for confirmation that the old ai-subtitle-translator sidecar stopped (run 'arrstack update' or confirm in the Bazarr+ UI)",
+          );
+        }
+      } catch {
+        // Non-blocking: HTTP health above already reports if Bazarr+ is unreachable.
+      }
+    }
   }
 
   console.log("");

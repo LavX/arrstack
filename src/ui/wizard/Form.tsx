@@ -255,9 +255,12 @@ export function Form({ initial, isReconfigure, onSubmit, onCancel }: FormProps) 
         ws.setLocalDnsInstallDnsmasq(!ws.localDnsInstallDnsmasq);
         return;
       }
-      // Bazarr+ Docker OCI managed containers toggle
+      // Bazarr+ Docker OCI managed containers toggle (only active when Bazarr+ is selected)
       if (activeSectionIndex === SEC_SYSTEM && activeFieldIndex === 3) {
-        ws.setBazarrManagedContainers(!ws.bazarrManagedContainers);
+        const bazarrChecked = ws.services.some((s) => s.id === "bazarr" && s.checked);
+        if (bazarrChecked) {
+          ws.setBazarrManagedContainers(!ws.bazarrManagedContainers);
+        }
         return;
       }
       // GPU radio: cycle to next
@@ -396,6 +399,7 @@ export function Form({ initial, isReconfigure, onSubmit, onCancel }: FormProps) 
         puid={ws.puid}
         pgid={ws.pgid}
         subtitleLanguages={ws.subtitleLanguages}
+        bazarrEnabled={ws.services.some((s) => s.id === "bazarr" && s.checked)}
         bazarrManagedContainers={ws.bazarrManagedContainers}
         onTimezoneChange={ws.setTimezone}
         onPuidChange={(v) => {

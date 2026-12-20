@@ -122,6 +122,7 @@ describe("renderCompose", () => {
     expect(output).toContain("IMAGES=1");
     expect(output).toContain("NETWORKS=1");
     expect(output).toContain("POST=1");
+    expect(output).not.toContain("INFO=1");
     expect(output).toContain("BAZARR_MANAGED_CONTAINERS=true");
     expect(output).toContain("DOCKER_HOST=tcp://bazarr-docker-proxy:2375");
   });

@@ -274,6 +274,91 @@ test("runUpdate syncs bazarr-docker-proxy with state.bazarr_managed_containers",
   expect(readState(dir)?.services_enabled).toContain("bazarr-docker-proxy");
 });
 
+test("runUpdate removes bazarr-docker-proxy when bazarr_managed_containers flips to false (OCI revocation)", async () => {
+  const dir = makeInstallDir(true, false);
+  writeState(dir, {
+    ...VALID_STATE,
+    install_dir: dir,
+    services_enabled: ["sonarr", "bazarr", "flaresolverr", "bazarr-docker-proxy"],
+    bazarr_managed_containers: false,
+  });
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: any) => {
+    const u = String(url);
+    if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+    if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  }) as any;
+  try {
+    const { deps } = makeDeps();
+    await silently(() => runUpdate(dir, deps));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  const compose = readFileSync(join(dir, "docker-compose.yml"), "utf-8");
+  expect(compose).not.toContain("bazarr-docker-proxy:");
+  expect(compose).not.toContain("bazarr_docker_api:");
+  expect(compose).not.toContain("BAZARR_MANAGED_CONTAINERS");
+  expect(readState(dir)?.services_enabled).not.toContain("bazarr-docker-proxy");
+});
+
+test("runUpdate rolls back docker-compose.yml and leaves state.json untouched if compose up fails", async () => {
+  const dir = makeInstallDir(true, false);
+  writeFileSync(join(dir, "docker-compose.yml"), "# original-compose\n");
+  writeState(dir, {
+    ...VALID_STATE,
+    install_dir: dir,
+    services_enabled: ["sonarr", "bazarr", "ai-subtitle-translator"],
+  });
+  const { deps } = makeDeps({
+    runStreaming: async (argv) => {
+      if (argv.includes("up")) return { ok: false, code: 1 };
+      return { ok: true, code: 0 };
+    },
+  });
+
+  await expect(silently(() => runUpdate(dir, deps))).rejects.toThrow(/docker compose up failed/);
+  // Previous compose restored and state.json NOT prematurely migrated.
+  expect(readFileSync(join(dir, "docker-compose.yml"), "utf-8")).toBe("# original-compose\n");
+  expect(readState(dir)?.services_enabled).toContain("ai-subtitle-translator");
+});
+
+test("runUpdate confirms legacy ai-subtitle-translator stopped via Bazarr announcements API", async () => {
+  const dir = makeInstallDir(true, false);
+  writeState(dir, {
+    ...VALID_STATE,
+    install_dir: dir,
+    services_enabled: ["sonarr", "bazarr", "flaresolverr", "ai-subtitle-translator"],
+    api_keys: { bazarr: "BZKEY" },
+  });
+  const token = "abcdef0123456789abcdef0123456789";
+  let confirmedNotice = "";
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: any, init: any = {}) => {
+    const u = String(url);
+    if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+    if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    if (u.endsWith("/api/system/announcements")) {
+      return new Response(
+        JSON.stringify({ data: [{ action: "confirm_legacy_translator_stopped", action_token: token }] }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith("/api/system/announcements/legacy-translator-stopped")) {
+      confirmedNotice = String(init.body ?? "");
+      return new Response(null, { status: 204 });
+    }
+    return new Response("{}", { status: 200 });
+  }) as any;
+  try {
+    const { deps } = makeDeps();
+    await silently(() => runUpdate(dir, deps));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  expect(confirmedNotice).toBe(`notice=${token}`);
+});
+
 test("runUpdate seeds arr admin credentials from admin.txt after a failed install", async () => {
   // Regression for #6: an install that aborts at docker compose pull leaves the
   // arr containers running with no user in SQLite, so the admin.txt password is

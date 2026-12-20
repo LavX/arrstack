@@ -4,19 +4,19 @@ The installer ships with 8 public indexers and a Bazarr+ config, but several ser
 
 ## TL;DR
 
-| Provider             | Where to configure            | Cost                      | Needed for |
-|----------------------|-------------------------------|---------------------------|------------|
-| OpenSubtitles.com    | Bazarr+, Settings, Providers  | Free tier OK, VIP better  | Most subtitle results |
-| OpenSubtitles.org    | Bazarr+, Settings, Providers  | Free                      | Fallback catalogue, legacy site |
-| Embedded Subtitles   | Bazarr+, Settings, Providers  | No login                  | Pulls subs already muxed into the file |
-| Addic7ed             | Bazarr+, Settings, Providers  | Free account              | English/Spanish TV subs |
-| YIFY Subtitles       | Bazarr+, Settings, Providers  | No login                  | Movie subs, wide language coverage |
-| AI Translation       | Bazarr+, Translation          | Free tier + pay per token | In-process AI subtitle translation (LavX fork) |
-| Private indexers     | Prowlarr, Add Indexer         | Depends                   | Private trackers in Sonarr/Radarr |
+| Provider             | Where to configure                    | Cost                      | Needed for |
+|----------------------|---------------------------------------|---------------------------|------------|
+| OpenSubtitles.com    | Bazarr+, Subtitle Hub, My Providers   | Free tier OK, VIP better  | Most subtitle results |
+| OpenSubtitles.org    | Bazarr+, Subtitle Hub, My Providers   | Free                      | Fallback catalogue, legacy site |
+| Embedded Subtitles   | Bazarr+, Subtitle Hub, My Providers   | No login                  | Pulls subs already muxed into the file |
+| Addic7ed             | Bazarr+, Subtitle Hub, My Providers   | Free account              | English/Spanish TV subs |
+| YIFY Subtitles       | Bazarr+, Subtitle Hub, My Providers   | No login                  | Movie subs, wide language coverage |
+| AI Translation       | Bazarr+, Translation                  | Free tier + pay per token | In-process AI subtitle translation (LavX fork) |
+| Private indexers     | Prowlarr, Add Indexer                 | Depends                   | Private trackers in Sonarr/Radarr |
 
 ## Bazarr+ subtitle providers
 
-Open Bazarr+ at http://localhost:6767, log in (admin credentials from `~/arrstack/admin.txt`), go to Settings, Providers. The defaults enabled by the installer are the five providers listed under `general.enabled_providers` in `config.yaml`: `opensubtitlescom`, `opensubtitles`, `embeddedsubtitles`, `addic7ed`, `yifysubtitles`. Bazarr+ 2.8+ seeds these directly from its signed Subtitle Hub catalog on first boot. OpenSubtitles.com and Addic7ed need you to paste credentials, while the other three work without a login. FlareSolverr is wired automatically via `FLARESOLVERR_URL=http://flaresolverr:8191/v1` for any provider that needs Cloudflare solving.
+Open Bazarr+ at http://localhost:6767, log in (admin credentials from `~/arrstack/admin.txt`), and go to **Subtitle Hub, My Providers** (`/subtitle-hub`; `/settings/providers` redirects there). The defaults enabled by the installer are the five providers listed under `general.enabled_providers` in `config.yaml`: `opensubtitlescom`, `opensubtitles`, `embeddedsubtitles`, `addic7ed`, `yifysubtitles`. Bazarr+ 2.8+ seeds these directly from its signed Subtitle Hub catalog on first boot. OpenSubtitles.com and Addic7ed need you to paste credentials, while the other three work without a login. FlareSolverr is wired automatically via `FLARESOLVERR_URL=http://flaresolverr:8191/v1` for any provider that needs Cloudflare solving (per-provider overrides and the UI global address take precedence over `FLARESOLVERR_URL`).
 
 ### OpenSubtitles.com (free tier vs VIP)
 
@@ -63,9 +63,11 @@ Bazarr+ 2.8+ runs AI subtitle translation directly in-process via its built-in *
 
 ### Managed Docker OCI plugins (AI Harness, Whisper GPU)
 
-Bazarr+ 2.8+ can also launch managed Docker OCI containers from **Plugin Hub** (such as **AI Harness** for Claude Code / Codex CLI / OpenCode, **Whisper GPU (NVIDIA CUDA)**, **Whisper GPU (AMD / Intel Vulkan)**, or managed FlareSolverr). Because Docker Engine API write access is host root-equivalent, this is off by default in the wizard.
+Bazarr+ 2.8+ can also launch managed Docker OCI containers from **Plugin Hub** (such as **AI Harness** for Claude Code / Codex CLI / OpenCode, **Whisper GPU (NVIDIA CUDA)**, and **Whisper GPU (AMD / Intel Vulkan)**). Note that arrstack already deploys an external FlareSolverr container wired via `FLARESOLVERR_URL`, which takes precedence over Bazarr+'s managed FlareSolverr plugin.
 
-To enable it, toggle **Bazarr+ Docker OCI plugins** under **SYSTEM** in `arrstack install` (or re-run the wizard to apply it to an existing stack). arrstack deploys `lscr.io/linuxserver/socket-proxy` (`bazarr-docker-proxy`) on an isolated internal-only network (`bazarr_docker_api`) reachable only by Bazarr+, with `BAZARR_MANAGED_CONTAINERS=true` and `DOCKER_HOST=tcp://bazarr-docker-proxy:2375`.
+Because Docker Engine API write access (`CONTAINERS`, `IMAGES`, `NETWORKS`, `VOLUMES`, `POST`) is host root-equivalent, this option is off by default in the wizard. When enabled, `bazarr-docker-proxy` (`lscr.io/linuxserver/socket-proxy`) sits on an internal-only network (`bazarr_docker_api`) inaccessible to other arrstack services, though still reachable by plugin processes running inside the Bazarr+ container.
+
+To enable or disable it, toggle **Bazarr+ Docker OCI plugins** under **SYSTEM** in `arrstack install` (reconfigure merges existing `config.yaml` and preserves your settings and `secrets_encryption_key`). If you later opt out, clean up any Bazarr-managed containers left behind with `docker ps -a --filter label=bazarr.managed=true`.
 
 Trigger a manual translation on one item first. Open a movie in Bazarr+, Actions, Translate to test cost and quality. Then enable automatic translation if you want it.
 

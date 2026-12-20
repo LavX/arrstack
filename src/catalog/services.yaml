@@ -127,7 +127,7 @@ services:
 
   - id: bazarr-docker-proxy
     name: Bazarr+ Docker Proxy
-    description: Scoped Docker API socket proxy for Bazarr+ managed OCI plugins (AI Harness, Whisper GPU, FlareSolverr)
+    description: Scoped Docker API socket proxy for Bazarr+ managed OCI plugins (AI Harness, Whisper GPU)
     category: subtitle
     image: lscr.io/linuxserver/socket-proxy
     tag: "latest"
@@ -139,7 +139,6 @@ services:
       IMAGES: "1"
       NETWORKS: "1"
       VOLUMES: "1"
-      INFO: "1"
       POST: "1"
     dependsOn: []
     health:

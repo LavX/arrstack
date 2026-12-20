@@ -327,8 +327,7 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
     }
     if (svc.id === "bazarr" && hasBazarrDockerProxy) {
       // Opt-in Bazarr+ 2.8+ Docker OCI managed service runtime (AI Harness,
-      // Whisper GPU CUDA/Vulkan, managed FlareSolverr) via an isolated internal
-      // socket proxy network.
+      // Whisper GPU CUDA/Vulkan) via an internal-only socket proxy network.
       extraEnv.push({ key: "BAZARR_MANAGED_CONTAINERS", value: "true" });
       extraEnv.push({ key: "DOCKER_HOST", value: "tcp://bazarr-docker-proxy:2375" });
     }

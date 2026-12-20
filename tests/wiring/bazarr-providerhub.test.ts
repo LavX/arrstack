@@ -2,9 +2,9 @@ import { describe, expect, test, afterEach } from "bun:test";
 import {
   configureBazarrProviderHub,
   providerHubTargets,
+  selectCatalogEntries,
 } from "../../src/wiring/bazarr-providerhub";
 
-const FLARE = "http://flaresolverr:8191/v1";
 const IDS = ["opensubtitles", "embeddedsubtitles", "yifysubtitles", "opensubtitlescom", "addic7ed"];
 
 function fakeCatalog(opts: { canonical?: boolean } = {}) {
@@ -17,6 +17,7 @@ function fakeCatalog(opts: { canonical?: boolean } = {}) {
             source: "official",
             provider_id: id,
             version: "1.0.0",
+            trusted: true,
             manifest: { provider_id: id },
           }
         : { provider_id: id, manifest: { provider_id: id } },
@@ -24,29 +25,40 @@ function fakeCatalog(opts: { canonical?: boolean } = {}) {
   };
 }
 
-// Stateful fake of the Bazarr+ 2.8+ Subtitle Hub API:
-// - POST /api/system/account (action=login) issues a session cookie.
-// - POST /api/system/account/confirm marks that session confirmed.
-// - POST /api/provider-hub/installations enforces @require_password_confirmation
-//   when requireConfirm is true, returns 202 { job_id }, and marks the provider
-//   active so waitForInstalled sees it on GET /api/provider-hub/providers.
+// Stateful fake of the Bazarr+ 2.8+ Subtitle Hub API supporting:
+// - authMode: "none" | "form" | "basic"
+// - confirmation expiry mid-run (expireConfirmAfterInstalls)
+// - wrong credentials / rate-limit (429)
+// - provider states: "active" | "removed" | "failed"
 function makeStatefulFetch(
   opts: {
-    preinstalled?: string[];
-    removed?: string[];
+    preinstalled?: Array<string | { id: string; state?: string; enabled?: boolean }>;
     installThrows?: boolean;
+    failInstallId?: string;
     statusFailsTimes?: number;
-    requireConfirm?: boolean;
+    authMode?: "none" | "form" | "basic";
+    expireConfirmAfterInstalls?: number;
+    rateLimitLogin?: boolean;
     canonicalCatalog?: boolean;
   } = {},
 ) {
-  const states = new Map<string, string>();
-  for (const id of opts.preinstalled ?? []) states.set(id, "active");
-  for (const id of opts.removed ?? []) states.set(id, "removed");
+  const rows = new Map<string, { state: string; enabled: boolean; last_error?: string }>();
+  for (const item of opts.preinstalled ?? []) {
+    if (typeof item === "string") {
+      rows.set(item, { state: "active", enabled: true });
+    } else {
+      rows.set(item.id, {
+        state: item.state ?? "active",
+        enabled: item.enabled ?? true,
+      });
+    }
+  }
   const calls: Array<{ method: string; url: string; body?: any; headers?: Record<string, string> }> = [];
   let statusCalls = 0;
   let loggedIn = false;
   let confirmed = false;
+  let installSuccessCount = 0;
+  const authMode = opts.authMode ?? "none";
 
   const fetchFn = async (url: any, init: any = {}) => {
     const u = String(url);
@@ -68,6 +80,8 @@ function makeStatefulFetch(
       return new Response(ready ? "{}" : "migrating", { status: ready ? 200 : 500 });
     }
     if (u.endsWith("/api/system/account")) {
+      if (opts.rateLimitLogin) return new Response("Too many attempts", { status: 429 });
+      if (authMode === "none") return new Response("Unknown auth", { status: 500 });
       const params = new URLSearchParams(String(init.body ?? ""));
       if (params.get("action") === "login" && params.get("username") === "admin" && params.get("password") === "pw") {
         loggedIn = true;
@@ -79,8 +93,21 @@ function makeStatefulFetch(
       return new Response("Authentication failed", { status: 403 });
     }
     if (u.endsWith("/api/system/account/confirm")) {
-      const cookie = headers.Cookie ?? headers.cookie ?? "";
+      if (opts.rateLimitLogin) return new Response("Too many attempts", { status: 429 });
+      if (authMode === "none") return new Response("Unknown auth", { status: 500 });
       const params = new URLSearchParams(String(init.body ?? ""));
+      if (authMode === "basic") {
+        const expectedAuth = `Basic ${Buffer.from("admin:pw").toString("base64")}`;
+        if (headers.Authorization === expectedAuth && params.get("password") === "pw") {
+          confirmed = true;
+          return new Response(null, {
+            status: 204,
+            headers: { "Set-Cookie": "session=basic_confirmed; HttpOnly; Path=/" },
+          });
+        }
+        return new Response("Authentication failed", { status: 403 });
+      }
+      const cookie = headers.Cookie ?? headers.cookie ?? "";
       if (loggedIn && cookie.includes("session=sess123") && params.get("password") === "pw") {
         confirmed = true;
         return new Response(null, {
@@ -96,41 +123,76 @@ function makeStatefulFetch(
       });
     }
     if (u.endsWith("/provider-hub/providers")) {
-      const data = [...states.entries()].map(([provider_id, state]) => ({ provider_id, state }));
+      const data = [...rows.entries()].map(([provider_id, info]) => ({
+        provider_id,
+        state: info.state,
+        enabled: info.enabled,
+        ...(info.last_error ? { last_error: info.last_error } : {}),
+      }));
       return new Response(JSON.stringify({ data }), { status: 200 });
     }
     if (u.endsWith("/provider-hub/installations")) {
       if (opts.installThrows) throw new Error("network boom");
-      if (opts.requireConfirm) {
+      if (authMode !== "none") {
         const cookie = headers.Cookie ?? headers.cookie ?? "";
-        if (!confirmed || !cookie.includes("session=sess123_confirmed")) {
+        const expectedCookie = authMode === "basic" ? "session=basic_confirmed" : "session=sess123_confirmed";
+        const basicOk =
+          authMode !== "basic" ||
+          headers.Authorization === `Basic ${Buffer.from("admin:pw").toString("base64")}`;
+        if (!confirmed || !cookie.includes(expectedCookie) || !basicOk) {
           return new Response(
-            JSON.stringify({ code: "confirm_password", auth_type: "form" }),
+            JSON.stringify({ code: "confirm_password", auth_type: authMode }),
             { status: 403 },
           );
         }
       }
       const id = body.provider_id ?? body.manifest?.provider_id;
-      states.set(id, "active");
+      if (opts.failInstallId === id) {
+        rows.set(id, { state: "failed", enabled: false, last_error: "checksum mismatch" });
+      } else {
+        rows.set(id, { state: "active", enabled: false });
+      }
+      installSuccessCount += 1;
+      if (
+        opts.expireConfirmAfterInstalls !== undefined &&
+        installSuccessCount === opts.expireConfirmAfterInstalls
+      ) {
+        // Simulate Bazarr+'s 600s confirmation window expiring before the next install.
+        confirmed = false;
+      }
       return new Response(JSON.stringify({ job_id: 42 }), { status: 202 });
     }
     // PATCH /provider-hub/providers/<id>
+    const m = u.match(/\/providers\/([^/]+)$/);
+    if (m && rows.has(m[1]) && typeof body?.enabled === "boolean") {
+      rows.get(m[1])!.enabled = body.enabled;
+    }
     return new Response("{}", { status: 200 });
   };
-  return { fetchFn, calls };
+  return { fetchFn, calls, rows };
 }
 
 describe("providerHubTargets", () => {
-  test("is the migrated set; podnapisi absent; opensubtitles carries flaresolverr_url when set", () => {
-    const t = providerHubTargets(FLARE);
+  test("is the migrated 5-provider set with podnapisi absent and no per-provider flaresolverr_url override", () => {
+    const t = providerHubTargets();
     expect(t.map((x) => x.id)).toEqual(IDS);
     expect(t.map((x) => x.id)).not.toContain("podnapisi");
-    expect(t.find((x) => x.id === "opensubtitles")!.config).toEqual({ flaresolverr_url: FLARE });
   });
+});
 
-  test("omits opensubtitles config when flaresolverrUrl is empty so custom settings are preserved", () => {
-    const t = providerHubTargets("");
-    expect(t.find((x) => x.id === "opensubtitles")!.config).toBeUndefined();
+describe("selectCatalogEntries", () => {
+  test("prefers official trusted entries over third-party entries regardless of array order and skips blocked entries", () => {
+    const selected = selectCatalogEntries([
+      { source: "official", provider_id: "opensubtitles", version: "0.1.17", trusted: true },
+      { source: "community-fork", provider_id: "opensubtitles", version: "9.9.9", trusted: false },
+      { source: "official", provider_id: "addic7ed", version: "0.2.0", trusted: true, blocked_reason: "revoked" },
+      { source: "official", provider_id: "addic7ed", version: "0.1.7", trusted: true },
+      { source: "official", provider_id: "yifysubtitles", version: "0.1.6", compatible: false },
+    ]);
+    expect(selected.get("opensubtitles")?.source).toBe("official");
+    expect(selected.get("opensubtitles")?.version).toBe("0.1.17");
+    expect(selected.get("addic7ed")?.version).toBe("0.1.7");
+    expect(selected.get("yifysubtitles")).toBeUndefined();
   });
 });
 
@@ -140,90 +202,209 @@ describe("configureBazarrProviderHub", () => {
     globalThis.fetch = orig;
   });
 
-  test("confirms password and installs each provider using canonical source/provider_id/version payload", async () => {
-    const { fetchFn, calls } = makeStatefulFetch({ requireConfirm: true });
+  test("form auth: handles 403 confirm_password, confirms once, installs all 5 with canonical payload, enables them", async () => {
+    const { fetchFn, calls } = makeStatefulFetch({ authMode: "form" });
     globalThis.fetch = fetchFn as any;
 
     await configureBazarrProviderHub({
       apiKey: "K",
       username: "admin",
       password: "pw",
-      flaresolverrUrl: FLARE,
       base: "http://bz.test",
       pollTimeoutMs: 500,
       pollIntervalMs: 5,
     });
 
-    // Logged in and confirmed password once, reused across all 5 installs.
     expect(calls.filter((c) => c.url.endsWith("/api/system/account"))).toHaveLength(1);
     expect(calls.filter((c) => c.url.endsWith("/api/system/account/confirm"))).toHaveLength(1);
 
-    const installs = calls.filter((c) => c.method === "POST" && c.url.endsWith("/installations"));
-    expect(installs).toHaveLength(5);
-    expect(installs[0].body).toEqual({
+    const confirmedInstalls = calls.filter(
+      (c) =>
+        c.method === "POST" &&
+        c.url.endsWith("/installations") &&
+        c.headers?.Cookie?.includes("session=sess123_confirmed"),
+    );
+    expect(confirmedInstalls).toHaveLength(5);
+    expect(confirmedInstalls[0].body).toEqual({
       source: "official",
       provider_id: "opensubtitles",
       version: "1.0.0",
     });
-    expect(installs[0].headers?.Cookie).toContain("session=sess123_confirmed");
 
+    // No per-provider flaresolverr_url override on opensubtitles (host-wide FLARESOLVERR_URL handles it).
     const osPatch = calls.find((c) => c.method === "PATCH" && c.url.endsWith("/providers/opensubtitles"));
-    expect(osPatch?.body).toEqual({ enabled: true, config: { flaresolverr_url: FLARE } });
-    const emb = calls.find((c) => c.method === "PATCH" && c.url.endsWith("/providers/embeddedsubtitles"));
-    expect(emb?.body).toEqual({ enabled: true });
+    expect(osPatch?.body).toEqual({ enabled: true });
     expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(5);
   });
 
-  test("skips login, confirmation, and install POSTs when all providers are already active (Bazarr 2.8+ seeded boot)", async () => {
-    const { fetchFn, calls } = makeStatefulFetch({ preinstalled: IDS, requireConfirm: true });
+  test("basic auth: reads auth_type='basic' from 403 refusal, confirms with Basic Authorization header", async () => {
+    const { fetchFn, calls } = makeStatefulFetch({ authMode: "basic" });
     globalThis.fetch = fetchFn as any;
 
     await configureBazarrProviderHub({
       apiKey: "K",
       username: "admin",
       password: "pw",
-      flaresolverrUrl: FLARE,
+      base: "http://bz.test",
+      pollTimeoutMs: 500,
+      pollIntervalMs: 5,
+    });
+
+    // Basic auth never calls form /api/system/account login.
+    expect(calls.filter((c) => c.url.endsWith("/api/system/account"))).toHaveLength(0);
+    expect(calls.filter((c) => c.url.endsWith("/api/system/account/confirm"))).toHaveLength(1);
+    const basicInstalls = calls.filter(
+      (c) =>
+        c.method === "POST" &&
+        c.url.endsWith("/installations") &&
+        Boolean(c.headers?.Authorization?.startsWith("Basic ")),
+    );
+    expect(basicInstalls).toHaveLength(5);
+  });
+
+  test("renews expired 600s confirmation window once mid-run when Bazarr returns 403 confirm_password", async () => {
+    const { fetchFn, calls, rows } = makeStatefulFetch({
+      authMode: "form",
+      expireConfirmAfterInstalls: 2,
+    });
+    globalThis.fetch = fetchFn as any;
+
+    await configureBazarrProviderHub({
+      apiKey: "K",
+      username: "admin",
+      password: "pw",
+      base: "http://bz.test",
+      pollTimeoutMs: 500,
+      pollIntervalMs: 5,
+    });
+
+    // Initial confirm + 1 renewal after expiry.
+    expect(calls.filter((c) => c.url.endsWith("/api/system/account/confirm"))).toHaveLength(2);
+    for (const id of IDS) {
+      expect(rows.get(id)?.state).toBe("active");
+      expect(rows.get(id)?.enabled).toBe(true);
+    }
+  });
+
+  test("stops retrying login/confirm on wrong password (403) or rate limit (429) to avoid IP lockout", async () => {
+    const warnings: string[] = [];
+    const { fetchFn, calls } = makeStatefulFetch({ authMode: "form", rateLimitLogin: true });
+    globalThis.fetch = fetchFn as any;
+
+    await configureBazarrProviderHub({
+      apiKey: "K",
+      username: "admin",
+      password: "wrong",
+      base: "http://bz.test",
+      pollTimeoutMs: 100,
+      pollIntervalMs: 5,
+      log: (m) => warnings.push(m),
+    });
+
+    // Only ONE login attempt despite 5 missing providers.
+    expect(calls.filter((c) => c.url.endsWith("/api/system/account"))).toHaveLength(1);
+    expect(warnings.some((w) => w.includes("429"))).toBe(true);
+  });
+
+  test("preserves user-removed providers (state='removed' is NEVER reinstalled)", async () => {
+    const { fetchFn, calls, rows } = makeStatefulFetch({
+      preinstalled: [
+        ...IDS.slice(1).map((id) => ({ id, state: "active", enabled: true })),
+        { id: "opensubtitles", state: "removed", enabled: false },
+      ],
+      authMode: "form",
+    });
+    globalThis.fetch = fetchFn as any;
+
+    await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      username: "admin",
+      password: "pw",
       base: "http://bz.test",
       pollTimeoutMs: 500,
       pollIntervalMs: 5,
     });
 
     expect(calls.filter((c) => c.url.endsWith("/api/system/account"))).toHaveLength(0);
-    expect(calls.filter((c) => c.url.endsWith("/api/system/account/confirm"))).toHaveLength(0);
     expect(calls.filter((c) => c.method === "POST" && c.url.endsWith("/installations"))).toHaveLength(0);
-    expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(5);
+    expect(rows.get("opensubtitles")?.state).toBe("removed");
   });
 
-  test("reinstalls providers whose row is in 'removed' state instead of treating them as installed", async () => {
-    const { fetchFn, calls } = makeStatefulFetch({
-      preinstalled: IDS.slice(1),
-      removed: ["opensubtitles"],
-      requireConfirm: true,
+  test("update mode does NOT re-enable providers that the user deliberately disabled", async () => {
+    const { fetchFn, calls, rows } = makeStatefulFetch({
+      preinstalled: [
+        { id: "opensubtitles", state: "active", enabled: true },
+        { id: "embeddedsubtitles", state: "active", enabled: true },
+        { id: "yifysubtitles", state: "active", enabled: true },
+        { id: "opensubtitlescom", state: "active", enabled: false },
+        { id: "addic7ed", state: "active", enabled: false },
+      ],
+      authMode: "form",
     });
     globalThis.fetch = fetchFn as any;
 
     await configureBazarrProviderHub({
       apiKey: "K",
+      mode: "update",
       username: "admin",
       password: "pw",
-      flaresolverrUrl: FLARE,
       base: "http://bz.test",
       pollTimeoutMs: 500,
       pollIntervalMs: 5,
     });
 
-    const installs = calls.filter((c) => c.method === "POST" && c.url.endsWith("/installations"));
-    expect(installs).toHaveLength(1);
-    expect(installs[0].body.provider_id).toBe("opensubtitles");
+    expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
+    expect(rows.get("addic7ed")?.enabled).toBe(false);
+    expect(rows.get("opensubtitlescom")?.enabled).toBe(false);
   });
 
-  test("falls back to { manifest } payload for older catalogs lacking source/version", async () => {
-    const { fetchFn, calls } = makeStatefulFetch({ canonicalCatalog: false });
+  test("seeded Bazarr 2.8+ fresh boot (all 5 active + enabled) makes zero login, install, or patch calls", async () => {
+    const { fetchFn, calls } = makeStatefulFetch({ preinstalled: IDS, authMode: "form" });
     globalThis.fetch = fetchFn as any;
 
     await configureBazarrProviderHub({
       apiKey: "K",
-      flaresolverrUrl: FLARE,
+      mode: "install",
+      username: "admin",
+      password: "pw",
+      base: "http://bz.test",
+      pollTimeoutMs: 500,
+      pollIntervalMs: 5,
+    });
+
+    expect(calls.filter((c) => c.url.endsWith("/api/system/account"))).toHaveLength(0);
+    expect(calls.filter((c) => c.method === "POST" && c.url.endsWith("/installations"))).toHaveLength(0);
+    expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
+  });
+
+  test("fails fast with last_error when an install transitions to state='failed'", async () => {
+    const warnings: string[] = [];
+    const { fetchFn } = makeStatefulFetch({
+      preinstalled: IDS.slice(1),
+      failInstallId: "opensubtitles",
+      authMode: "none",
+    });
+    globalThis.fetch = fetchFn as any;
+
+    const start = Date.now();
+    await configureBazarrProviderHub({
+      apiKey: "K",
+      base: "http://bz.test",
+      pollTimeoutMs: 5000,
+      pollIntervalMs: 5,
+      log: (m) => warnings.push(m),
+    });
+    expect(Date.now() - start).toBeLessThan(1000);
+    expect(warnings.some((w) => w.includes("checksum mismatch"))).toBe(true);
+  });
+
+  test("falls back to { manifest } payload for older catalogs lacking source/version", async () => {
+    const { fetchFn, calls } = makeStatefulFetch({ canonicalCatalog: false, authMode: "none" });
+    globalThis.fetch = fetchFn as any;
+
+    await configureBazarrProviderHub({
+      apiKey: "K",
       base: "http://bz.test",
       pollTimeoutMs: 500,
       pollIntervalMs: 5,
@@ -234,22 +415,6 @@ describe("configureBazarrProviderHub", () => {
     expect(installs[0].body).toEqual({ manifest: { provider_id: "opensubtitles" } });
   });
 
-  test("skips install for an already-installed provider (idempotent), still enables it", async () => {
-    const { fetchFn, calls } = makeStatefulFetch({ preinstalled: ["opensubtitles"] });
-    globalThis.fetch = fetchFn as any;
-
-    await configureBazarrProviderHub({
-      apiKey: "K",
-      flaresolverrUrl: FLARE,
-      base: "http://bz.test",
-      pollTimeoutMs: 500,
-      pollIntervalMs: 5,
-    });
-
-    expect(calls.filter((c) => c.method === "POST" && c.url.endsWith("/installations"))).toHaveLength(4);
-    expect(calls.some((c) => c.method === "PATCH" && c.url.endsWith("/providers/opensubtitles"))).toBe(true);
-  });
-
   test("a per-provider failure warns and does not throw", async () => {
     const warnings: string[] = [];
     const { fetchFn } = makeStatefulFetch({ installThrows: true });
@@ -258,7 +423,6 @@ describe("configureBazarrProviderHub", () => {
     await expect(
       configureBazarrProviderHub({
         apiKey: "K",
-        flaresolverrUrl: FLARE,
         base: "http://bz.test",
         pollTimeoutMs: 30,
         pollIntervalMs: 5,
@@ -271,12 +435,11 @@ describe("configureBazarrProviderHub", () => {
 
   test("waits out Bazarr's post-restart HTTP 500 window instead of silently no-opping", async () => {
     const warnings: string[] = [];
-    const { fetchFn, calls } = makeStatefulFetch({ statusFailsTimes: 2 });
+    const { fetchFn, calls } = makeStatefulFetch({ statusFailsTimes: 2, authMode: "none" });
     globalThis.fetch = fetchFn as any;
 
     await configureBazarrProviderHub({
       apiKey: "K",
-      flaresolverrUrl: FLARE,
       base: "http://bz.test",
       pollTimeoutMs: 500,
       pollIntervalMs: 5,

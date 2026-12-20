@@ -10,6 +10,7 @@ interface SystemFieldProps {
   puid: number;
   pgid: number;
   subtitleLanguages: string; // comma-separated ISO 639-1 codes, e.g. "en, hu"
+  bazarrEnabled?: boolean;
   bazarrManagedContainers?: boolean;
   onTimezoneChange: (val: string) => void;
   onPuidChange: (val: string) => void;
@@ -24,6 +25,7 @@ export function SystemField({
   puid,
   pgid,
   subtitleLanguages,
+  bazarrEnabled = true,
   bazarrManagedContainers = false,
   onTimezoneChange,
   onPuidChange,
@@ -32,7 +34,7 @@ export function SystemField({
   focusedField,
 }: SystemFieldProps) {
   const puidPgid = `${puid}/${pgid}`;
-  const mark = bazarrManagedContainers ? "x" : " ";
+  const mark = !bazarrEnabled ? "-" : bazarrManagedContainers ? "x" : " ";
 
   return (
     <SectionBox title="SYSTEM" isFocused={isFocused}>
@@ -62,18 +64,25 @@ export function SystemField({
         />
       </Box>
       <Box>
-        <Text color={focusedField === 3 ? colors.accent : undefined}>
+        <Text
+          color={!bazarrEnabled ? colors.muted : focusedField === 3 ? colors.accent : undefined}
+          dimColor={!bazarrEnabled}
+        >
           [{mark}] Bazarr+ Docker OCI plugins
         </Text>
         <Text color={colors.muted}>
-          {"  "}(AI Harness, Whisper GPU via socket proxy; space toggles)
+          {bazarrEnabled
+            ? "  (AI Harness, Whisper GPU via socket proxy; space toggles)"
+            : "  (select Bazarr+ above to enable)"}
         </Text>
       </Box>
       <Text color={colors.muted}>
         {"  "}
-        {bazarrManagedContainers
-          ? "enabled: isolated docker socket proxy (host root-equivalent API)"
-          : "off by default: keeps Bazarr+ isolated from the Docker daemon"}
+        {!bazarrEnabled
+          ? "unavailable while Bazarr+ is unchecked"
+          : bazarrManagedContainers
+            ? "enabled: socket proxy on internal network (reachable by Bazarr+ plugins; host root-equivalent API)"
+            : "off by default: keeps Bazarr+ isolated from the Docker daemon"}
       </Text>
     </SectionBox>
   );

@@ -1,9 +1,9 @@
 import { withRetry } from "../lib/retry.js";
 
-// Wires Bazarr's language settings and creates a default language profile via
-// its REST API. Verified against /home/lavx/bazarr/bazarr/api/system/settings.py
-// POST branches at lines 45 (languages-enabled) and 57 (languages-profiles).
-// Auth uses the X-API-KEY header (see bazarr/api/utils.py:27).
+// Wires Bazarr's language settings and default language profile via its REST API,
+// preserving any existing user-created profiles and enabled languages on reconfigure.
+// Verified against bazarr/api/system/settings.py, languages_profiles.py, and
+// announcements.py on Bazarr+ 2.8.3. Auth uses the X-API-KEY header.
 
 export interface BazarrWiringOptions {
   apiKey: string;
@@ -11,8 +11,53 @@ export interface BazarrWiringOptions {
   base?: string;
 }
 
+export interface LegacyTranslatorConfirmOptions {
+  apiKey: string;
+  base?: string;
+  log?: (msg: string) => void;
+}
+
+export type LegacyTranslatorConfirmResult = "confirmed" | "none" | "still_active";
+
+interface BazarrProfileItem {
+  id: number;
+  language: string;
+  audio_exclude: string;
+  audio_only_include: string;
+  hi: string;
+  forced: string;
+  [key: string]: unknown;
+}
+
+interface BazarrLanguageProfile {
+  profileId: number;
+  name: string;
+  cutoff: number | null;
+  items: BazarrProfileItem[];
+  mustContain: string | string[];
+  mustNotContain: string | string[];
+  originalFormat: number | null;
+  tag?: string | null;
+  combine?: unknown;
+  plugin_options?: unknown;
+  [key: string]: unknown;
+}
+
+interface AnnouncementRow {
+  action?: string;
+  action_token?: string;
+  text?: string;
+  enabled?: boolean;
+}
+
+const REQ_TIMEOUT_MS = 15_000;
+
 async function readBody(res: Response): Promise<string> {
-  try { return (await res.text()).slice(0, 2000); } catch { return ""; }
+  try {
+    return (await res.text()).slice(0, 2000);
+  } catch {
+    return "";
+  }
 }
 
 // Bazarr's /api/system/ping goes 200 quickly, but /api/system/settings POSTs
@@ -35,34 +80,60 @@ export async function waitForBazarrApiReady(
       });
       if (r.ok) return;
       lastStatus = r.status;
-    } catch { /* retry */ }
+    } catch {
+      /* retry */
+    }
     await new Promise((r) => setTimeout(r, intervalMs));
   }
   throw new Error(
     `Bazarr API did not accept the configured key within ${timeoutMs / 1000}s ` +
-    `(last HTTP ${lastStatus}). The config.yaml may not have been loaded — ` +
-    `check that ${base}/api/system/ping returns 200 and that the api key ` +
-    `matches installDir/config/bazarr/config/config.yaml.`,
+      `(last HTTP ${lastStatus}). The config.yaml may not have been loaded; ` +
+      `check that ${base}/api/system/ping returns 200 and that the api key ` +
+      `matches installDir/config/bazarr/config/config.yaml.`,
   );
 }
 
-export async function configureBazarrLanguages(
-  opts: BazarrWiringOptions,
-): Promise<void> {
-  const base = opts.base ?? "http://localhost:6767";
-  const languages = opts.languages.length > 0 ? opts.languages : ["en"];
+async function fetchExistingProfiles(
+  base: string,
+  apiKey: string,
+): Promise<BazarrLanguageProfile[]> {
+  try {
+    const res = await fetch(`${base}/api/system/languages/profiles`, {
+      headers: { "X-API-KEY": apiKey },
+      signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
+    });
+    if (!res.ok) return [];
+    const body = (await res.json()) as unknown;
+    return Array.isArray(body) ? (body as BazarrLanguageProfile[]) : [];
+  } catch {
+    return [];
+  }
+}
 
-  // Gate on the authenticated readiness probe before the settings POST.
-  await waitForBazarrApiReady(base, opts.apiKey);
+async function fetchExistingEnabledLanguages(
+  base: string,
+  apiKey: string,
+): Promise<string[]> {
+  try {
+    const res = await fetch(`${base}/api/system/languages?enabled=true`, {
+      headers: { "X-API-KEY": apiKey },
+      signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
+    });
+    if (!res.ok) return [];
+    const body = (await res.json()) as unknown;
+    if (!Array.isArray(body)) return [];
+    return body
+      .filter((row: any) => row && row.enabled && typeof row.code2 === "string")
+      .map((row: any) => row.code2 as string);
+  } catch {
+    return [];
+  }
+}
 
-  // Build the profile items. ids must be 1-indexed, unique per item.
+function buildDefaultItems(languages: string[]): BazarrProfileItem[] {
   // Bazarr+ stores these flags as stringified booleans ("True"/"False") and
-  // reads all four in subtitles/indexer/{movies,series}.py. Omitting
-  // audio_only_include raises KeyError during the first missing-subtitles
-  // index pass (verified against /home/lavx/bazarr/bazarr/subtitles/indexer
-  // /movies.py:183 and app/database.py:564-568 which defaults both audio_*
-  // keys to "False" during migration).
-  const items = languages.map((lang, i) => ({
+  // reads all four during missing-subtitles indexing.
+  return languages.map((lang, i) => ({
     id: i + 1,
     language: lang,
     audio_exclude: "False",
@@ -70,23 +141,108 @@ export async function configureBazarrLanguages(
     hi: "False",
     forced: "False",
   }));
+}
 
-  const profile = {
-    profileId: 1,
-    name: `Default (${languages.join(", ")})`,
-    cutoff: null,
-    items,
-    mustContain: "[]",
-    mustNotContain: "[]",
-    originalFormat: null,
-    tag: null,
+function normalizeSerializeProfile(profile: BazarrLanguageProfile): Record<string, unknown> {
+  // Bazarr's GET /api/system/languages/profiles parses mustContain/mustNotContain
+  // to arrays, while POST /api/system/settings expects JSON strings for them.
+  const out: Record<string, unknown> = {
+    profileId: profile.profileId,
+    name: profile.name,
+    cutoff: profile.cutoff ?? null,
+    items: profile.items,
+    mustContain:
+      typeof profile.mustContain === "string"
+        ? profile.mustContain
+        : JSON.stringify(profile.mustContain ?? []),
+    mustNotContain:
+      typeof profile.mustNotContain === "string"
+        ? profile.mustNotContain
+        : JSON.stringify(profile.mustNotContain ?? []),
+    originalFormat: profile.originalFormat ?? null,
+    tag: profile.tag ?? null,
   };
+  if (profile.combine !== undefined && profile.combine !== null) {
+    out.combine = profile.combine;
+  }
+  if (profile.plugin_options !== undefined && profile.plugin_options !== null) {
+    out.plugin_options = profile.plugin_options;
+  }
+  return out;
+}
+
+export async function configureBazarrLanguages(
+  opts: BazarrWiringOptions,
+): Promise<void> {
+  const base = opts.base ?? "http://localhost:6767";
+  const requestedLanguages = opts.languages.length > 0 ? opts.languages : ["en"];
+
+  // Gate on the authenticated readiness probe before reading/posting settings.
+  await waitForBazarrApiReady(base, opts.apiKey);
+
+  // Preserve any existing user-created profiles and enabled languages.
+  // POST /api/system/settings deletes any profile omitted from languages-profiles,
+  // so reconfigure must fetch and carry forward existing profiles rather than
+  // replacing the table with a single default profile.
+  const [existingProfiles, existingEnabledLangs] = await Promise.all([
+    fetchExistingProfiles(base, opts.apiKey),
+    fetchExistingEnabledLanguages(base, opts.apiKey),
+  ]);
+
+  const mergedEnabledLangs = Array.from(
+    new Set([...existingEnabledLangs, ...requestedLanguages]),
+  );
+
+  const otherProfiles = existingProfiles.filter((p) => p.profileId !== 1);
+  const existingDefault = existingProfiles.find((p) => p.profileId === 1);
+
+  let defaultProfile: BazarrLanguageProfile;
+  if (existingDefault) {
+    // Keep existing profile 1 customizations (name, cutoff, filters, combine,
+    // plugin_options, and existing items) and append only newly requested
+    // languages not already present in the profile.
+    const existingItems = Array.isArray(existingDefault.items)
+      ? existingDefault.items
+      : [];
+    const presentLangs = new Set(existingItems.map((it) => it.language));
+    let nextId =
+      existingItems.reduce((max, it) => Math.max(max, Number(it.id) || 0), 0) + 1;
+    const appendedItems = requestedLanguages
+      .filter((lang) => !presentLangs.has(lang))
+      .map((lang) => ({
+        id: nextId++,
+        language: lang,
+        audio_exclude: "False",
+        audio_only_include: "False",
+        hi: "False",
+        forced: "False",
+      }));
+    defaultProfile = {
+      ...existingDefault,
+      items: [...existingItems, ...appendedItems],
+    };
+  } else {
+    defaultProfile = {
+      profileId: 1,
+      name: `Default (${requestedLanguages.join(", ")})`,
+      cutoff: null,
+      items: buildDefaultItems(requestedLanguages),
+      mustContain: "[]",
+      mustNotContain: "[]",
+      originalFormat: null,
+      tag: null,
+    };
+  }
+
+  const profilesPayload = [defaultProfile, ...otherProfiles].map(
+    normalizeSerializeProfile,
+  );
 
   // POST /api/system/settings is form-encoded with repeated `languages-enabled`
   // and a single JSON string for `languages-profiles`.
   const form = new URLSearchParams();
-  for (const lang of languages) form.append("languages-enabled", lang);
-  form.append("languages-profiles", JSON.stringify([profile]));
+  for (const lang of mergedEnabledLangs) form.append("languages-enabled", lang);
+  form.append("languages-profiles", JSON.stringify(profilesPayload));
 
   const res = await withRetry(() =>
     fetch(`${base}/api/system/settings`, {
@@ -103,4 +259,67 @@ export async function configureBazarrLanguages(
       `Bazarr settings update failed: HTTP ${res.status}\n${await readBody(res)}`,
     );
   }
+}
+
+export async function findLegacyTranslatorNotice(
+  base: string,
+  apiKey: string,
+): Promise<{ token: string; text: string } | null> {
+  const res = await fetch(`${base}/api/system/announcements`, {
+    headers: { "X-API-KEY": apiKey },
+    signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
+  });
+  if (!res.ok) return null;
+  const body = (await res.json()) as { data?: AnnouncementRow[] };
+  for (const row of body.data ?? []) {
+    if (
+      row &&
+      row.action === "confirm_legacy_translator_stopped" &&
+      typeof row.action_token === "string" &&
+      row.action_token.length === 32
+    ) {
+      return { token: row.action_token, text: row.text ?? "" };
+    }
+  }
+  return null;
+}
+
+// When upgrading a pre-2.8 arrstack install, Bazarr+ 2.8+'s legacy_drain
+// watcher pauses in-process AI translation until the user confirms that the
+// old ai-subtitle-translator sidecar container has been stopped for good.
+// Once arrstack has stopped and removed the sidecar via --remove-orphans,
+// call this to clear the pause banner cleanly via the authenticated API.
+export async function confirmLegacyTranslatorStopped(
+  opts: LegacyTranslatorConfirmOptions,
+): Promise<LegacyTranslatorConfirmResult> {
+  const base = opts.base ?? "http://localhost:6767";
+  const log = opts.log ?? (() => {});
+
+  const notice = await findLegacyTranslatorNotice(base, opts.apiKey);
+  if (!notice) return "none";
+
+  const form = new URLSearchParams({ notice: notice.token });
+  const res = await fetch(`${base}/api/system/announcements/legacy-translator-stopped`, {
+    method: "POST",
+    headers: {
+      "X-API-KEY": opts.apiKey,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: form.toString(),
+    signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
+  });
+
+  if (res.status === 204 || res.ok) {
+    log("Confirmed legacy ai-subtitle-translator sidecar stopped; in-process AI translation resumed");
+    return "confirmed";
+  }
+  if (res.status === 409) {
+    log(
+      "Bazarr+ reports the legacy translator may still be active; confirm in the Bazarr+ UI once stopped",
+    );
+    return "still_active";
+  }
+  throw new Error(
+    `Bazarr legacy-translator confirmation failed: HTTP ${res.status}\n${await readBody(res)}`,
+  );
 }

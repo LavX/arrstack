@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { renderServarrConfig } from "../../src/renderer/servarr-config";
-import { renderBazarrConfig } from "../../src/renderer/bazarr-config";
+import {
+  renderBazarrConfig,
+  mergeBazarrConfig,
+  readExistingBazarrApiKey,
+} from "../../src/renderer/bazarr-config";
 import { renderQbitConfig } from "../../src/renderer/qbit-config";
 import { renderRecyclarrConfig } from "../../src/renderer/recyclarr-config";
 import { renderJellyfinEncoding } from "../../src/renderer/jellyfin-encoding";
@@ -74,9 +78,49 @@ describe("bazarr config.yaml", () => {
     expect(output).not.toContain("use_web_scraper");
   });
 
-  test("trusts loopback and private/Docker CIDR proxies so Caddy HTTPS Socket.IO works", () => {
+  test("trusts only loopback 127.0.0.1 (supervisor) so LAN clients cannot spoof X-Forwarded-For", () => {
     const output = renderBazarrConfig(opts);
-    expect(output).toContain("trusted_proxy: '127.0.0.1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16'");
+    expect(output).toContain("trusted_proxy: '127.0.0.1'");
+    expect(output).not.toContain("192.168.0.0/16");
+    expect(output).not.toContain("10.0.0.0/8");
+  });
+
+  test("mergeBazarrConfig preserves secrets_encryption_key, user provider credentials, and custom trusted_proxy", () => {
+    const existing = [
+      "auth:",
+      "  apikey: existing-bazarr-key",
+      "  type: form",
+      "  username: customuser",
+      "  password: pbkdf2:1111:2222",
+      "general:",
+      "  secrets_encryption_key: fernet-master-key-xyz",
+      "  flask_secret_key: existing-flask",
+      "  trusted_proxy: '127.0.0.1,172.18.0.2'",
+      "  enabled_providers:",
+      "    - opensubtitlescom",
+      "opensubtitlescom:",
+      "  username: my-os-user",
+      "  password: my-os-password",
+      "sonarr:",
+      "  apikey: old-sonarr-key",
+      "  ip: sonarr",
+      "  port: 8989",
+    ].join("\n");
+
+    const merged = mergeBazarrConfig(existing, opts);
+    expect(merged).toContain("secrets_encryption_key: fernet-master-key-xyz");
+    expect(merged).toContain("apikey: existing-bazarr-key");
+    expect(merged).toContain("flask_secret_key: existing-flask");
+    expect(merged).toContain("trusted_proxy: 127.0.0.1,172.18.0.2");
+    expect(merged).toContain("my-os-user");
+    expect(merged).toContain("my-os-password");
+    // Missing radarr block is filled in cleanly without clobbering existing settings.
+    expect(merged).toContain("apikey: radarr-key");
+  });
+
+  test("readExistingBazarrApiKey reads auth.apikey specifically even when sonarr.apikey appears first", () => {
+    const yaml = "sonarr:\n  apikey: wrong-sonarr\nauth:\n  apikey: right-bazarr\n";
+    expect(readExistingBazarrApiKey(yaml)).toBe("right-bazarr");
   });
 
   test("drops the legacy 2.7 ai-subtitle-translator sidecar block (in-process in 2.8+)", () => {

@@ -1,8 +1,8 @@
 import { describe, test, expect, afterEach } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { getHostIp, readSecretFromFile } from "../../src/usecase/install.js";
+import { getHostIp, readSecretFromFile, writeBazarrConfigFile } from "../../src/usecase/install.js";
 import type { StepUpdate } from "../../src/usecase/install.js";
 
 // Import the unexported runStep via a local re-implementation for isolation
@@ -96,6 +96,56 @@ describe("readSecretFromFile (legacy secret migration)", () => {
     dir = mkdtempSync(join(tmpdir(), "arrstack-secret-"));
     writeFileSync(join(dir, ".env"), "PUID=1000\nTZ=UTC\n");
     expect(readSecretFromFile(join(dir, ".env"), /^ENCRYPTION_KEY=(.+)$/m)).toBeUndefined();
+  });
+
+  test("recovers legacy OPENROUTER_API_KEY from an existing .env so reconfigure does not drop it", () => {
+    dir = mkdtempSync(join(tmpdir(), "arrstack-secret-"));
+    writeFileSync(join(dir, ".env"), "PUID=1000\nOPENROUTER_API_KEY=sk-or-v1-secret\n");
+    expect(readSecretFromFile(join(dir, ".env"), /^OPENROUTER_API_KEY=(.+)$/m)).toBe(
+      "sk-or-v1-secret",
+    );
+  });
+});
+
+describe("writeBazarrConfigFile (atomic 0600 + reconfigure merge)", () => {
+  let dir = "";
+  afterEach(() => {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    dir = "";
+  });
+
+  const baseCfg = {
+    username: "admin",
+    passwordHash: "pbkdf2:aa:bb",
+    bazarrApiKey: "new-key",
+    flaskSecretKey: "new-flask",
+    sonarrApiKey: "sonarr-key",
+    radarrApiKey: "radarr-key",
+  };
+
+  test("creates fresh config.yaml with mode 0600", () => {
+    dir = mkdtempSync(join(tmpdir(), "arrstack-bzcfg-"));
+    const path = join(dir, "config.yaml");
+    const outcome = writeBazarrConfigFile(path, baseCfg, 1000, 1000);
+    expect(outcome).toBe("created");
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(readFileSync(path, "utf-8")).toContain("trusted_proxy: '127.0.0.1'");
+  });
+
+  test("merges existing config.yaml preserving secrets_encryption_key and enforces mode 0600", () => {
+    dir = mkdtempSync(join(tmpdir(), "arrstack-bzcfg-"));
+    const path = join(dir, "config.yaml");
+    writeFileSync(
+      path,
+      "auth:\n  apikey: keep-me\ngeneral:\n  secrets_encryption_key: fernet-123\n",
+      { mode: 0o644 },
+    );
+    const outcome = writeBazarrConfigFile(path, baseCfg, 1000, 1000);
+    expect(outcome).toBe("merged");
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    const written = readFileSync(path, "utf-8");
+    expect(written).toContain("secrets_encryption_key: fernet-123");
+    expect(written).toContain("apikey: keep-me");
   });
 });
 

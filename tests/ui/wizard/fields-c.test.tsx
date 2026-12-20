@@ -132,6 +132,12 @@ describe("SystemField", () => {
     ).lastFrame()!;
     expect(onFrame).toContain("[x] Bazarr+ Docker OCI plugins");
     expect(onFrame).toContain("root-equivalent");
+
+    const disabledFrame = render(
+      <SystemField {...baseSystemProps} bazarrEnabled={false} bazarrManagedContainers={false} />,
+    ).lastFrame()!;
+    expect(disabledFrame).toContain("[-] Bazarr+ Docker OCI plugins");
+    expect(disabledFrame).toContain("select Bazarr+ above to enable");
   });
 });
 

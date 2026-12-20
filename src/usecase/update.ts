@@ -1,6 +1,16 @@
-import { existsSync, openSync, writeSync, closeSync, fsyncSync, writeFileSync, readFileSync } from "node:fs";
+import {
+  existsSync,
+  openSync,
+  writeSync,
+  closeSync,
+  fsyncSync,
+  writeFileSync,
+  readFileSync,
+  chmodSync,
+} from "node:fs";
 import { join } from "node:path";
 import { readState, writeState, readAdminCredentials } from "../state/store.js";
+import { reconcileServices } from "../state/reconcile.js";
 import { exec } from "../lib/exec.js";
 import { getServicesByIds } from "../catalog/index.js";
 import type { Service } from "../catalog/schema.js";
@@ -8,6 +18,7 @@ import type { State } from "../state/schema.js";
 import { renderCaddyfile } from "../renderer/caddy.js";
 import { renderCompose } from "../renderer/compose.js";
 import { resolveVpnWireguardKey } from "../wiring/nordvpn.js";
+import { confirmLegacyTranslatorStopped } from "../wiring/bazarr.js";
 import { configureBazarrProviderHub } from "../wiring/bazarr-providerhub.js";
 import {
   seedArrAdmin,
@@ -82,55 +93,86 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     // the old config. State-derived files are deterministic, so rewriting is
     // safe; the .env (which holds secrets like admin password / encryption
     // key) is intentionally left alone.
+    const caddyfilePath = join(installDir, "Caddyfile");
+    const prevCompose = existsSync(composeFile) ? readFileSync(composeFile, "utf-8") : null;
+    const prevCaddy = existsSync(caddyfilePath) ? readFileSync(caddyfilePath, "utf-8") : null;
+    let deployed = false;
+
     const renderStart = d.now();
     logAndEcho("[update] rendering docker-compose.yml + Caddyfile from current templates");
-    await regenerateInstallerConfig(installDir, state, logAndEcho);
+    const reconciled = await regenerateInstallerConfig(installDir, state, logAndEcho);
     phaseTimes["render-config"] = d.now() - renderStart;
 
-    const buildStart = d.now();
-    logAndEcho("[update] docker compose build");
-    const build = await d.runStreaming(
-      ["docker", "compose", "-f", composeFile, "build", "--pull"],
-      (line) => {
-        writeLine(line);
-        process.stdout.write(`${line}\n`);
-      }
-    );
-    phaseTimes["build"] = d.now() - buildStart;
-    if (!build.ok) {
-      throw new Error(`docker compose build failed (exit ${build.code})`);
+    // Tighten Bazarr config.yaml permissions if an older install left it world-readable.
+    const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
+    if (existsSync(bazarrConfigPath)) {
+      try { chmodSync(bazarrConfigPath, 0o600); } catch { /* ignore */ }
     }
 
-    const pullStart = d.now();
-    logAndEcho("[update] docker compose pull --ignore-buildable");
-    const pull = await d.runStreaming(
-      ["docker", "compose", "-f", composeFile, "pull", "--ignore-buildable"],
-      (line) => {
-        writeLine(line);
-        process.stdout.write(`${line}\n`);
+    try {
+      const buildStart = d.now();
+      logAndEcho("[update] docker compose build");
+      const build = await d.runStreaming(
+        ["docker", "compose", "-f", composeFile, "build", "--pull"],
+        (line) => {
+          writeLine(line);
+          process.stdout.write(`${line}\n`);
+        }
+      );
+      phaseTimes["build"] = d.now() - buildStart;
+      if (!build.ok) {
+        throw new Error(`docker compose build failed (exit ${build.code})`);
       }
-    );
-    phaseTimes["pull"] = d.now() - pullStart;
-    if (!pull.ok) {
-      throw new Error(`docker compose pull failed (exit ${pull.code})`);
+
+      const pullStart = d.now();
+      logAndEcho("[update] docker compose pull --ignore-buildable");
+      const pull = await d.runStreaming(
+        ["docker", "compose", "-f", composeFile, "pull", "--ignore-buildable"],
+        (line) => {
+          writeLine(line);
+          process.stdout.write(`${line}\n`);
+        }
+      );
+      phaseTimes["pull"] = d.now() - pullStart;
+      if (!pull.ok) {
+        throw new Error(`docker compose pull failed (exit ${pull.code})`);
+      }
+
+      const upStart = d.now();
+      logAndEcho("[update] docker compose up -d --remove-orphans");
+      const up = await d.runStreaming(
+        ["docker", "compose", "-f", composeFile, "up", "-d", "--remove-orphans"],
+        (line) => {
+          writeLine(line);
+          process.stdout.write(`${line}\n`);
+        }
+      );
+      phaseTimes["up"] = d.now() - upStart;
+      if (!up.ok) {
+        throw new Error(`docker compose up failed (exit ${up.code})`);
+      }
+      deployed = true;
+    } catch (err) {
+      if (!deployed) {
+        if (prevCompose !== null) writeFileSync(composeFile, prevCompose);
+        if (prevCaddy !== null) writeFileSync(caddyfilePath, prevCaddy);
+        logAndEcho("[update] restored previous docker-compose.yml and Caddyfile after failure");
+      }
+      throw err;
     }
 
-    const upStart = d.now();
-    logAndEcho("[update] docker compose up -d --remove-orphans");
-    const up = await d.runStreaming(
-      ["docker", "compose", "-f", composeFile, "up", "-d", "--remove-orphans"],
-      (line) => {
-        writeLine(line);
-        process.stdout.write(`${line}\n`);
-      }
-    );
-    phaseTimes["up"] = d.now() - upStart;
-    if (!up.ok) {
-      throw new Error(`docker compose up failed (exit ${up.code})`);
+    // Commit reconciled state ONLY after compose deployment succeeded so a
+    // failed build/pull/up never leaves state.json claiming a migration landed.
+    const activeState = reconciled.state;
+    if (reconciled.changed) {
+      writeState(installDir, {
+        ...activeState,
+        last_updated_at: new Date().toISOString(),
+      });
     }
 
     const healthStart = d.now();
-    const services = getServicesByIds(state.services_enabled);
+    const services = getServicesByIds(activeState.services_enabled);
     await runHealthChecks(services, d.checkHealth, logAndEcho);
     phaseTimes["health"] = d.now() - healthStart;
 
@@ -139,31 +181,40 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     // admin user, so the password in admin.txt cannot log in. Seed any arr that
     // has no user yet. Best-effort: never fail an update over this.
     const seedStart = d.now();
-    await reseedArrAdmins(installDir, state, d.seedArrAdmin, logAndEcho);
+    await reseedArrAdmins(installDir, activeState, d.seedArrAdmin, logAndEcho);
     phaseTimes["seed-arr-admins"] = d.now() - seedStart;
 
-    // Provider Hub: keep the default subtitle providers installed + enabled on
-    // existing installs too. Bazarr+ 2.8+ requires form login + password
-    // confirmation for new installs, so pass credentials from admin.txt when
-    // available. Best-effort: a failure here logs a warning and never fails
-    // the update.
-    if (state.services_enabled.includes("bazarr")) {
+    // Provider Hub & 2.8 migration: reconcile default subtitle providers in
+    // "update" mode (preserving user-removed and user-disabled providers), and
+    // confirm the legacy ai-subtitle-translator sidecar stopped so Bazarr+ 2.8+
+    // clears its pause banner once --remove-orphans has stopped the sidecar.
+    // Best-effort: a failure here logs a warning and never fails the update.
+    if (activeState.services_enabled.includes("bazarr")) {
       logAndEcho("[update] Provider Hub: ensuring default subtitle providers");
       const creds = readAdminCredentials(installDir);
+      const bazarrApiKey = activeState.api_keys["bazarr"] ?? "";
       try {
         await configureBazarrProviderHub({
-          apiKey: state.api_keys["bazarr"] ?? "",
-          username: creds?.username ?? state.admin.username,
+          apiKey: bazarrApiKey,
+          mode: "update",
+          username: creds?.username ?? activeState.admin.username,
           password: creds?.password,
-          // Only point the opensubtitles provider at FlareSolverr when it's
-          // actually deployed; a legacy install can have bazarr without it.
-          flaresolverrUrl: state.services_enabled.includes("flaresolverr")
-            ? "http://flaresolverr:8191/v1"
-            : "",
           log: (m) => logAndEcho(`[update]   ${m}`),
         });
       } catch (err) {
         logAndEcho(`[update]   Provider Hub wiring skipped: ${(err as Error).message}`);
+      }
+      if (bazarrApiKey) {
+        try {
+          await confirmLegacyTranslatorStopped({
+            apiKey: bazarrApiKey,
+            log: (m) => logAndEcho(`[update]   ${m}`),
+          });
+        } catch (err) {
+          logAndEcho(
+            `[update]   legacy translator confirmation skipped: ${(err as Error).message}`,
+          );
+        }
       }
     }
 
@@ -207,52 +258,26 @@ async function regenerateInstallerConfig(
   installDir: string,
   state: State,
   log: (line: string) => void
-): Promise<void> {
-  // Existing VPN installs from before the reboot fix don't list deunhealth in
-  // services_enabled. Inject it here so `arrstack update` deploys the sidecar
-  // that auto-restarts qBittorrent after a reboot (otherwise qbit would carry
-  // the restart label but have no watcher). Also prune retired Bazarr+
-  // sidecars (ai-subtitle-translator now runs in-process inside Bazarr+ 2.8+;
-  // opensubtitles-scraper moved into the Subtitle Hub) so state.json stays in
-  // sync with the regenerated compose file and --remove-orphans cleans them up.
-  const retiredServices = new Set(["ai-subtitle-translator", "opensubtitles-scraper"]);
-  let stateChanged = false;
-  const enabledIds = state.services_enabled.filter((id) => {
-    if (!retiredServices.has(id)) return true;
+): Promise<ReturnType<typeof reconcileServices>> {
+  // Reconcile retired services and sidecars (deunhealth, bazarr-docker-proxy)
+  // in memory; state.json is persisted only after compose deployment succeeds.
+  const reconciled = reconcileServices(state);
+  for (const id of reconciled.removedRetired) {
     log(`[update]   removing retired service ${id} (now built into Bazarr+)`);
-    stateChanged = true;
-    return false;
-  });
-  if (
-    state.vpn.enabled &&
-    enabledIds.includes("qbittorrent") &&
-    !enabledIds.includes("deunhealth")
-  ) {
-    enabledIds.push("deunhealth");
-    log("[update]   adding deunhealth sidecar (auto-restarts qBittorrent after a reboot)");
-    stateChanged = true;
   }
-  // Keep bazarr-docker-proxy aligned with state.bazarr_managed_containers so
-  // re-running the wizard or editing state.json adds/removes the socket proxy.
-  const wantBazarrProxy = Boolean(state.bazarr_managed_containers) && enabledIds.includes("bazarr");
-  if (wantBazarrProxy && !enabledIds.includes("bazarr-docker-proxy")) {
-    enabledIds.push("bazarr-docker-proxy");
-    log("[update]   adding bazarr-docker-proxy (Bazarr+ Docker OCI managed plugins)");
-    stateChanged = true;
-  } else if (!wantBazarrProxy && enabledIds.includes("bazarr-docker-proxy")) {
-    const idx = enabledIds.indexOf("bazarr-docker-proxy");
-    enabledIds.splice(idx, 1);
-    log("[update]   removing bazarr-docker-proxy (Bazarr+ Docker OCI disabled)");
-    stateChanged = true;
+  for (const id of reconciled.addedSidecars) {
+    if (id === "deunhealth") {
+      log("[update]   adding deunhealth sidecar (auto-restarts qBittorrent after a reboot)");
+    } else if (id === "bazarr-docker-proxy") {
+      log("[update]   adding bazarr-docker-proxy (Bazarr+ Docker OCI managed plugins)");
+    }
   }
-  if (stateChanged) {
-    // Persist so state.json matches the deployed compose. doctor derives its
-    // service checklist from services_enabled, and this stops every later
-    // update from re-applying and re-logging the migration. Written before
-    // the docker steps, same as the compose file.
-    writeState(installDir, { ...state, services_enabled: enabledIds });
+  for (const id of reconciled.removedSidecars) {
+    if (id === "bazarr-docker-proxy") {
+      log("[update]   removing bazarr-docker-proxy (Bazarr+ Docker OCI disabled)");
+    }
   }
-  const services = getServicesByIds(enabledIds);
+  const services = getServicesByIds(reconciled.state.services_enabled);
 
   const composePath = join(installDir, "docker-compose.yml");
 
@@ -300,6 +325,7 @@ async function regenerateInstallerConfig(
   });
   writeFileSync(caddyfilePath, caddyContent);
   log(`[update]   wrote ${caddyfilePath}`);
+  return reconciled;
 }
 
 // Recover the WireGuard private key already written into the current compose

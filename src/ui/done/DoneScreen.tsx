@@ -66,7 +66,7 @@ export function DoneScreen({
             {"  "}3. Optional: add credentials for two subtitle providers at
           </Text>
           <Text color={colors.accent}>
-            {"     "}{bazarr.url}/settings/providers
+            {"     "}{bazarr.url}/subtitle-hub
           </Text>
           <Text color={colors.muted}>
             {"       "}OpenSubtitles.com (account required, free tier works)

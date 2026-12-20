@@ -18,7 +18,7 @@ import {
 } from "./usecase/cleanup.js";
 import { runHosts, revertHosts } from "./usecase/hosts.js";
 import { shellQuote } from "./lib/shell.js";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
 // A previous `sudo` install can leave admin.txt root-owned; a later non-sudo
 // run then can't read it, would generate a NEW admin password, rewrite
@@ -35,7 +35,19 @@ function guardAdminTxtReadable(installDir: string): void {
 }
 
 function resolveValidatedInstallDir(rawArg: string | undefined): string {
-  const raw = rawArg === undefined ? `${process.env.HOME}/arrstack` : rawArg;
+  let raw: string;
+  if (rawArg === undefined) {
+    const home = process.env.HOME;
+    if (!home || !isAbsolute(home)) {
+      console.error(
+        "\nError: HOME environment variable is unset or not an absolute path; pass --install-dir <absolute-path> explicitly.\n",
+      );
+      process.exit(1);
+    }
+    raw = join(home, "arrstack");
+  } else {
+    raw = rawArg;
+  }
   // Validate the RAW CLI value BEFORE path.resolve() so empty strings (""),
   // leading/trailing spaces (" stack"), or forbidden path segments that
   // normalization would collapse ("bad:dir/../stack") never silently target CWD
@@ -69,7 +81,7 @@ program
   .option("--fresh", "perform a fresh installation")
   .option("--resume", "resume a previously interrupted installation")
   .option("--yes", "skip the wizard and finish an existing install non-interactively (requires --resume)")
-  .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
+  .option("--install-dir <path>", "installation directory (default: ~/arrstack)")
   .action(async (opts) => {
     const flagError = validateInstallFlags(opts);
     if (flagError) {
@@ -124,7 +136,7 @@ program
 program
   .command("doctor")
   .description("Check system requirements and diagnose issues")
-  .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
+  .option("--install-dir <path>", "installation directory (default: ~/arrstack)")
   .action(async (opts) => {
     const installDir = resolveValidatedInstallDir(opts.installDir);
     await runDoctor(installDir).catch((err) => {
@@ -136,7 +148,7 @@ program
 program
   .command("update")
   .description("Update the arr media stack to the latest version")
-  .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
+  .option("--install-dir <path>", "installation directory (default: ~/arrstack)")
   .action(async (opts) => {
     const installDir = resolveValidatedInstallDir(opts.installDir);
     await runUpdate(installDir).catch((err) => {
@@ -148,7 +160,7 @@ program
 program
   .command("show-password")
   .description("Show service passwords")
-  .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
+  .option("--install-dir <path>", "installation directory (default: ~/arrstack)")
   .action(async (opts) => {
     const installDir = resolveValidatedInstallDir(opts.installDir);
     await showPassword(installDir).catch((err) => {
@@ -160,7 +172,7 @@ program
 program
   .command("uninstall")
   .description("Uninstall the arr media stack")
-  .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
+  .option("--install-dir <path>", "installation directory (default: ~/arrstack)")
   .option("--purge", "also remove config files (media data is always preserved)")
   .action(async (opts) => {
     const installDir = resolveValidatedInstallDir(opts.installDir);
@@ -176,10 +188,20 @@ program
     "Map arrstack hostnames to this host's LAN IP in /etc/hosts (uses sudo). Lets LAN clients reach https://{svc}.{domain} without hairpin-NAT."
   )
   .option("--revert", "remove the arrstack block from /etc/hosts instead of writing it")
-  .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
+  .option("--install-dir <path>", "installation directory (default: ~/arrstack)")
   .action(async (opts) => {
-    const action = opts.revert ? revertHosts() : runHosts(resolveValidatedInstallDir(opts.installDir));
-    await action.catch((err) => {
+    if (opts.revert) {
+      if (opts.installDir !== undefined) {
+        resolveValidatedInstallDir(opts.installDir);
+      }
+      await revertHosts().catch((err) => {
+        console.error(`Error: ${err.message}`);
+        process.exit(1);
+      });
+      return;
+    }
+    const installDir = resolveValidatedInstallDir(opts.installDir);
+    await runHosts(installDir).catch((err) => {
       console.error(`Error: ${err.message}`);
       process.exit(1);
     });
@@ -188,7 +210,7 @@ program
 program
   .command("logs <service>")
   .description("Show logs for a service")
-  .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
+  .option("--install-dir <path>", "installation directory (default: ~/arrstack)")
   .action(async (service, opts) => {
     const installDir = resolveValidatedInstallDir(opts.installDir);
     await tailLogs(installDir, service).catch((err) => {

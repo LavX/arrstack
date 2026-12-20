@@ -1118,6 +1118,8 @@ test("media validators reject empty/padded strings and Compose '$' interpolation
     "/srv/media\u0085bad",
     "/srv/media\u2028bad",
     "/srv/media\u2029bad",
+    "/srv/media\ufffebad",
+    "/srv/media\uffffbad",
   ]) {
     expect(validateAbsoluteMediaPaths([bad])).not.toBeNull();
     expect(findMediaPurgeConflict("/srv/arrstack", [bad])).not.toBeNull();
@@ -1133,6 +1135,8 @@ test("media validators reject empty/padded strings and Compose '$' interpolation
     "/srv/bad\u0085",
     "/srv/bad\u2028",
     "/srv/bad\u2029",
+    "/srv/bad\ufffe",
+    "/srv/bad\uffff",
   ]) {
     expect(validateInstallDirPath(badInstall)).not.toBeNull();
   }

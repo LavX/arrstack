@@ -95,13 +95,13 @@ The installer never deletes your media directory for you. If you truly want ever
 
 ```bash
 # 1. Capture the storage root BEFORE purging state.json
-STORAGE_ROOT=$(jq -r .storage_root < ~/arrstack/state.json)
+STORAGE_ROOT=$(jq -er '.storage_root | select(type == "string" and length > 0)' < ~/arrstack/state.json)
 
 # 2. Stop containers, remove Bazarr+ OCI resources, and purge installer files and config/
 arrstack uninstall --purge
 
 # 3. Delete the media root you saved in step 1 (this includes ~/arrstack/data if you used the default)
-rm -rf "$STORAGE_ROOT"
+rm -rf "${STORAGE_ROOT:?STORAGE_ROOT is empty}"
 
 # 4. Remove the now-empty install directory if nothing custom remains inside it
 rmdir ~/arrstack
@@ -171,6 +171,8 @@ Note that `arrstack install --fresh` refuses to purge when an existing `state.js
 
   # 1. Verify every container under this Compose project belongs to ~/arrstack before stopping
   PROJ=$(docker compose -f "$INSTALL_DIR/docker-compose.yml" config --format json | jq -er '.name | select(type == "string" and length > 0)')
+  PROJ_PS=$(docker ps -a --no-trunc --filter "label=com.docker.compose.project=$PROJ" \
+    --format '{"id":{{json .ID}},"dir":{{json (.Label "com.docker.compose.project.working_dir")}}}')
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
     cid=$(printf '%s' "$line" | jq -er '.id | select(type == "string" and length > 0)')
@@ -179,13 +181,14 @@ Note that `arrstack install --fresh` refuses to purge when an existing `state.js
       echo "Refusing to stop foreign container $cid (working_dir=$wdir)" >&2
       exit 1
     }
-  done < <(docker ps -a --no-trunc --filter "label=com.docker.compose.project=$PROJ" \
-    --format '{"id":{{json .ID}},"dir":{{json (.Label "com.docker.compose.project.working_dir")}}}')
+  done <<< "$PROJ_PS"
 
   # 2. Stop containers and independently verify ZERO containers remain for $INSTALL_DIR before copying SQLite databases
   docker compose -f "$INSTALL_DIR/docker-compose.yml" down
   REMAINING=$(docker compose -f "$INSTALL_DIR/docker-compose.yml" ps -a -q)
   test -z "$REMAINING"
+  WDIR_PS=$(docker ps -a --no-trunc --filter "label=com.docker.compose.project.working_dir" \
+    --format '{"id":{{json .ID}},"dir":{{json (.Label "com.docker.compose.project.working_dir")}}}')
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
     cid=$(printf '%s' "$line" | jq -er '.id | select(type == "string" and length > 0)')
@@ -194,8 +197,7 @@ Note that `arrstack install --fresh` refuses to purge when an existing `state.js
       echo "Refusing to copy SQLite databases: container $cid still references $INSTALL_DIR" >&2
       exit 1
     fi
-  done < <(docker ps -a --no-trunc --filter "label=com.docker.compose.project.working_dir" \
-    --format '{"id":{{json .ID}},"dir":{{json (.Label "com.docker.compose.project.working_dir")}}}')
+  done <<< "$WDIR_PS"
 
   # 3. Inspect state.json to confirm media is NOT under ~/arrstack/config/ or ~/arrstack/caddy/
   cat "$INSTALL_DIR/state.json"
@@ -261,7 +263,7 @@ You accepted `~/arrstack` but meant `/srv/arrstack`. Note that the wizard's defa
   fi
 
   # 2. Capture storage_root BEFORE purging state.json
-  STORAGE_ROOT=$(jq -r .storage_root < ~/arrstack/state.json)
+  STORAGE_ROOT=$(jq -er '.storage_root | select(type == "string" and length > 0)' < ~/arrstack/state.json)
   echo "Media root: $STORAGE_ROOT"
 
   # 3. Guarded stop (checks Compose project ownership and confirms zero containers remain)
@@ -334,17 +336,29 @@ arrstack install --resume
 
 ### Migrating to a new machine
 
-1. On the old machine:
+See [08. Backup and restore](../guide/08-backup-restore.md) for full details. Short version:
+
+1. On the old machine, stop the stack and archive configs/state (without `data/`) into a verified root-owned mode `0600` tarball:
    ```bash
-   arrstack uninstall
-   tar czf arrstack-backup.tgz -C ~ arrstack
+   (
+     set -euo pipefail
+     arrstack uninstall
+     ARCHIVE="$(pwd)/arrstack-configs.tar.gz"
+     TMP=$(sudo mktemp "${ARCHIVE}.tmp.XXXXXX")
+     trap 'if [[ -n "${TMP:-}" ]]; then sudo rm -f "$TMP"; fi' EXIT
+     sudo sh -c 'umask 077 && exec tar -czf "$1" -C "$2" arrstack/state.json arrstack/admin.txt arrstack/config' _ "$TMP" "$HOME"
+     sudo tar -tzf "$TMP" >/dev/null
+     sudo mv -f "$TMP" "$ARCHIVE"
+     TMP=""
+   )
    ```
-2. Copy `arrstack-backup.tgz` and your `storage_root` to the new machine.
-3. Extract to the same path:
+2. Copy `arrstack-configs.tar.gz` and your `storage_root` (media) to the new machine.
+3. Extract to the same layout (`mkdir -p` first so `~/arrstack` stays user-owned):
    ```bash
-   tar xzf arrstack-backup.tgz -C ~
+   mkdir -p "$HOME/arrstack"
+   sudo tar -xzf arrstack-configs.tar.gz -C "$HOME"
    ```
-4. Make sure PUID/PGID match or update them in `state.json` and run `arrstack install --resume`.
+4. If PUID/PGID differ, run `sudo chown -R "$(id -u):$(id -g)" ~/arrstack` and update them in `state.json`, then run `arrstack install --resume`.
 5. `arrstack doctor` should report green.
 
 ---

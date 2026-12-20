@@ -63,7 +63,7 @@ test("install --fresh with invalid flag combinations (--yes or --resume) fails B
   }
 });
 
-test("CLI rejects empty, whitespace-padded, or forbidden-component --install-dir BEFORE path.resolve() and deletes nothing in CWD", () => {
+test("CLI rejects empty, whitespace-padded, or forbidden-component --install-dir on --fresh and uninstall --purge BEFORE path.resolve() and deletes nothing in CWD", () => {
   const cwdDir = mkdtempSync(join(tmpdir(), "arrstack-cli-cwd-"));
   try {
     mkdirSync(join(cwdDir, "config", "sonarr"), { recursive: true });
@@ -80,7 +80,16 @@ test("CLI rejects empty, whitespace-padded, or forbidden-component --install-dir
       };
     };
 
-    for (const badDir of ["", "   ", " stack", "stack ", "bad:dir/../stack", "bad$dir/../stack"]) {
+    for (const badDir of [
+      "",
+      "   ",
+      " stack",
+      "stack ",
+      "bad:dir/../stack",
+      "bad$dir/../stack",
+      "bad\u2028dir",
+      "bad\ufffedir",
+    ]) {
       const freshRes = runInCwd("install", "--fresh", "--install-dir", badDir);
       expect(freshRes.exitCode).toBe(1);
       expect(freshRes.stderr).toContain("Install directory path");
@@ -94,6 +103,54 @@ test("CLI rejects empty, whitespace-padded, or forbidden-component --install-dir
     expect(existsSync(join(cwdDir, "state.json"))).toBe(true);
     expect(existsSync(join(cwdDir, ".env"))).toBe(true);
     expect(existsSync(join(cwdDir, "config", "sonarr", "config.xml"))).toBe(true);
+  } finally {
+    rmSync(cwdDir, { recursive: true, force: true });
+  }
+});
+
+test("CLI rejects invalid --install-dir across doctor, update, show-password, logs, hosts, and hosts --revert", () => {
+  const otherCommands: string[][] = [
+    ["doctor"],
+    ["update"],
+    ["show-password"],
+    ["logs", "sonarr"],
+    ["hosts"],
+    ["hosts", "--revert"],
+  ];
+  for (const cmdArgs of otherCommands) {
+    for (const badDir of ["", "bad:dir/../stack", "bad\u2028dir"]) {
+      const res = runCli(...cmdArgs, "--install-dir", badDir);
+      expect(res.exitCode).toBe(1);
+      expect(res.stderr).toContain("Install directory path");
+    }
+  }
+});
+
+test("CLI fails cleanly when HOME is unset or relative without --install-dir, while --help still succeeds", () => {
+  const cwdDir = mkdtempSync(join(tmpdir(), "arrstack-cli-home-"));
+  try {
+    const envWithoutHome = { ...process.env };
+    delete envWithoutHome.HOME;
+
+    const helpNoHome = spawnSync(["bun", "run", cliPath, "--help"], {
+      cwd: cwdDir,
+      env: envWithoutHome,
+    });
+    expect(helpNoHome.exitCode).toBe(0);
+
+    const doctorNoHome = spawnSync(["bun", "run", cliPath, "doctor"], {
+      cwd: cwdDir,
+      env: envWithoutHome,
+    });
+    expect(doctorNoHome.exitCode).toBe(1);
+    expect(doctorNoHome.stderr.toString()).toContain("HOME environment variable is unset");
+
+    const doctorRelHome = spawnSync(["bun", "run", cliPath, "doctor"], {
+      cwd: cwdDir,
+      env: { ...envWithoutHome, HOME: "relative-home" },
+    });
+    expect(doctorRelHome.exitCode).toBe(1);
+    expect(doctorRelHome.stderr.toString()).toContain("HOME environment variable is unset or not an absolute path");
   } finally {
     rmSync(cwdDir, { recursive: true, force: true });
   }

@@ -11,7 +11,8 @@ import {
   statSync,
   unlinkSync,
 } from "node:fs";
-import { dirname, join, resolve, sep } from "node:path";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { exec } from "../lib/exec.js";
 import { readRegularFileNoFollow } from "../lib/fs.js";
 import {
@@ -57,12 +58,42 @@ function canonicalizePathBestEffort(targetPath: string): string {
   }
 }
 
+function expandTildePath(p: string): string {
+  if (p === "~") return homedir();
+  if (p.startsWith("~/")) return join(homedir(), p.slice(2));
+  return p;
+}
+
+/**
+ * Validate that all configured media paths (`storage_root` and `extra_paths`)
+ * are explicit absolute paths (not relative `./...` and not unexpanded `~`).
+ */
+export function validateAbsoluteMediaPaths(
+  mediaPaths: ReadonlyArray<string | undefined | null>,
+): string | null {
+  for (const rawPath of mediaPaths) {
+    if (!rawPath || typeof rawPath !== "string" || !rawPath.trim()) continue;
+    const trimmed = rawPath.trim();
+    if (!isAbsolute(trimmed)) {
+      return (
+        `Configured media path '${rawPath}' must be an absolute path (for example '${join(homedir(), "arrstack", "data")}' or '/mnt/media'). ` +
+        `Relative and '~' paths are not allowed.`
+      );
+    }
+  }
+  return null;
+}
+
 /**
  * Verify that none of the configured media paths (`storage_root` or
  * `extra_paths`) falls inside any recursive purge target under `installDir`
  * (notably `config/` and `caddy/`, or any other entry in `PURGE_ENTRIES`).
- * Compares both lexical and canonical (realpath-resolved) paths so symlink
- * aliases cannot hide an overlap.
+ *
+ * Expands leading `~` (matching Docker Compose short-syntax volume mounts),
+ * resolves relative paths against BOTH `installDir` (matching Compose's project
+ * directory resolution) and the current working directory, and compares both
+ * lexical and canonical (realpath-resolved) paths so symlink aliases cannot
+ * hide an overlap.
  *
  * Returns a descriptive error string when a conflict is detected, or `null`.
  */
@@ -70,65 +101,104 @@ export function findMediaPurgeConflict(
   installDir: string,
   mediaPaths: ReadonlyArray<string | undefined | null>,
 ): string | null {
+  const absInstallDir = resolve(installDir);
   const purgeTargets = PURGE_ENTRIES.map((entry) => {
-    const lexical = resolve(join(installDir, entry));
+    const lexical = resolve(absInstallDir, entry);
     const canonical = canonicalizePathBestEffort(lexical);
     return { entry, lexical, canonical };
   });
 
   for (const rawPath of mediaPaths) {
     if (!rawPath || typeof rawPath !== "string" || !rawPath.trim()) continue;
-    const lexMedia = resolve(rawPath);
-    const canMedia = canonicalizePathBestEffort(lexMedia);
-    for (const target of purgeTargets) {
-      const lexOverlap =
-        lexMedia === target.lexical || lexMedia.startsWith(target.lexical + sep);
-      const canOverlap =
-        canMedia === target.canonical || canMedia.startsWith(target.canonical + sep);
-      if (lexOverlap || canOverlap) {
-        return (
-          `Configured media path '${rawPath}' falls inside purge target '${join(installDir, target.entry)}'. ` +
-          `Place media outside '<install-dir>/config/' and '<install-dir>/caddy/' (for example '${join(installDir, "data")}' or a separate drive).`
-        );
+    const expanded = expandTildePath(rawPath.trim());
+    // Check resolution relative to installDir (Compose project dir) AND cwd.
+    const candidates = isAbsolute(expanded)
+      ? [resolve(expanded)]
+      : [resolve(absInstallDir, expanded), resolve(expanded)];
+    for (const lexMedia of candidates) {
+      const canMedia = canonicalizePathBestEffort(lexMedia);
+      for (const target of purgeTargets) {
+        const lexOverlap =
+          lexMedia === target.lexical || lexMedia.startsWith(target.lexical + sep);
+        const canOverlap =
+          canMedia === target.canonical || canMedia.startsWith(target.canonical + sep);
+        if (lexOverlap || canOverlap) {
+          return (
+            `Configured media path '${rawPath}' falls inside purge target '${join(installDir, target.entry)}'. ` +
+            `Place media outside '<install-dir>/config/' and '<install-dir>/caddy/' (for example '${join(installDir, "data")}' or a separate drive).`
+          );
+        }
       }
     }
   }
   return null;
 }
 
+export type PinnedMediaInspectResult =
+  | { status: "absent" }
+  | { status: "ok"; paths: string[] }
+  | { status: "unverifiable"; error: string };
+
 /**
- * Best-effort extract `storage_root` and `extra_paths` from `state.json` via
- * the pinned root FD so `--fresh` can refuse destructive purge if media was
- * configured inside a purge target, without failing when `state.json` is absent
- * or malformed JSON.
+ * Inspect `storage_root` and `extra_paths` from `state.json` via the pinned
+ * root FD, strictly distinguishing a genuinely absent `state.json` from an
+ * existing file that is unreadable, unsafe (symlink/FIFO/socket), malformed
+ * JSON, or missing a valid `storage_root`.
  */
-function readMediaPathsFromPinnedState(
+export function inspectMediaPathsFromPinnedState(
   installDir: string,
   pinnedRoot: PinnedInstallRoot,
-): string[] {
+): PinnedMediaInspectResult {
+  const statePath = join(installDir, "state.json");
+  let raw: string | null;
   try {
-    const raw = readRegularFileNoFollow(installDir, join(installDir, "state.json"), {
+    raw = readRegularFileNoFollow(installDir, statePath, {
       rootFd: pinnedRoot.fd,
     });
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as {
-      storage_root?: unknown;
-      extra_paths?: unknown;
+  } catch (err: any) {
+    return {
+      status: "unverifiable",
+      error: `could not safely read ${statePath}: ${err?.message ?? String(err)}`,
     };
-    if (!parsed || typeof parsed !== "object") return [];
-    const paths: string[] = [];
-    if (typeof parsed.storage_root === "string" && parsed.storage_root.trim()) {
-      paths.push(parsed.storage_root);
-    }
-    if (Array.isArray(parsed.extra_paths)) {
-      for (const p of parsed.extra_paths) {
-        if (typeof p === "string" && p.trim()) paths.push(p);
-      }
-    }
-    return paths;
-  } catch {
-    return [];
   }
+  if (raw === null) {
+    return { status: "absent" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err: any) {
+    return {
+      status: "unverifiable",
+      error: `${statePath} is not valid JSON (${err?.message ?? String(err)})`,
+    };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      status: "unverifiable",
+      error: `${statePath} is not a JSON object`,
+    };
+  }
+  const obj = parsed as { storage_root?: unknown; extra_paths?: unknown };
+  if (typeof obj.storage_root !== "string" || !obj.storage_root.trim()) {
+    return {
+      status: "unverifiable",
+      error: `${statePath} is missing a valid storage_root`,
+    };
+  }
+  const paths: string[] = [obj.storage_root];
+  if (obj.extra_paths !== undefined) {
+    if (!Array.isArray(obj.extra_paths) || !obj.extra_paths.every((p) => typeof p === "string")) {
+      return {
+        status: "unverifiable",
+        error: `${statePath} has an invalid extra_paths field`,
+      };
+    }
+    for (const p of obj.extra_paths) {
+      if (p.trim()) paths.push(p);
+    }
+  }
+  return { status: "ok", paths };
 }
 
 export function hasPinnedOciOwnerId(pinnedRoot: PinnedInstallRoot): boolean {
@@ -515,25 +585,37 @@ export async function purgeInstallDirDetailed(
       }
     }
 
-    // Also remove any orphaned randomized state temp files created by writeState().
+    // Also remove any orphaned randomized state temp FILES created by writeState().
+    // Restrict strictly to regular files so an unexpected directory or symlink
+    // matching STATE_TMP_FILE_RE is never recursively deleted.
     if (rootReadable) {
       try {
         for (const name of readdirSync(`/proc/self/fd/${rootFd}`)) {
           if (!STATE_TMP_FILE_RE.test(name)) continue;
           const target = join(installDir, name);
           const absTarget = join(absInstallDir, name);
-          const kept = removeEntryPinned(
-            rootFd,
-            name,
-            absTarget,
-            null,
-            preserved,
-            opts.onBeforeRemoveChild,
-          );
-          if (kept) {
+          const tmpOpPath = `/proc/self/fd/${rootFd}/${name}`;
+          let st: ReturnType<typeof lstatSync>;
+          try {
+            st = lstatSync(tmpOpPath);
+          } catch (stErr: any) {
+            if (stErr && stErr.code === "ENOENT") continue;
             partial = true;
-          } else {
+            preserved.push(absTarget);
+            continue;
+          }
+          if (st.isSymbolicLink() || !st.isFile()) {
+            partial = true;
+            preserved.push(absTarget);
+            continue;
+          }
+          try {
+            unlinkSync(tmpOpPath);
             removed.push(target);
+          } catch (uErr: any) {
+            if (uErr && uErr.code === "ENOENT") continue;
+            partial = true;
+            preserved.push(absTarget);
           }
         }
       } catch (err: any) {
@@ -792,14 +874,23 @@ export async function resetInstallDirForFresh(
   const pinnedRoot = pinResult.root;
 
   try {
-    // Refuse destructive purge if configured media paths fall inside any
-    // recursive purge target (such as config/ or caddy/).
-    const mediaConflict = findMediaPurgeConflict(
-      installDir,
-      readMediaPathsFromPinnedState(installDir, pinnedRoot),
-    );
-    if (mediaConflict) {
-      throw new Error(`Cannot continue fresh install: ${mediaConflict}`);
+    // Refuse destructive purge if existing state.json cannot be safely verified
+    // OR if configured media paths fall inside any recursive purge target (such
+    // as config/ or caddy/). Only genuinely absent state.json proceeds unguarded.
+    const mediaInspect = inspectMediaPathsFromPinnedState(installDir, pinnedRoot);
+    if (mediaInspect.status === "unverifiable") {
+      throw new Error(
+        `Cannot continue fresh install: ${mediaInspect.error}. ` +
+          `Media paths cannot be verified safe from purge. Stop containers (docker compose down), ` +
+          `verify your media directory is outside config/ and caddy/, move state.json out of ${installDir} to a backup folder, ` +
+          `and re-run 'arrstack install --fresh'.`,
+      );
+    }
+    if (mediaInspect.status === "ok") {
+      const mediaConflict = findMediaPurgeConflict(installDir, mediaInspect.paths);
+      if (mediaConflict) {
+        throw new Error(`Cannot continue fresh install: ${mediaConflict}`);
+      }
     }
 
     // Preflight the OCI owner path chain BEFORE stopping containers or deleting

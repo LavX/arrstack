@@ -188,7 +188,7 @@ Two independent flags:
 
 The wizard writes state to `~/arrstack/state.json` (mode 0o600), generates the compose file, pulls images, starts containers, and runs the auto-wiring sequence. See `02-first-run.md` for what each service looks like when it comes up.
 
-If something fails mid-install, rerun with `arrstack install --resume`. To start completely over, `arrstack install --fresh` deletes state but preserves media under `data/`.
+If something fails mid-install, rerun with `arrstack install --resume`. To reconfigure settings without wiping service databases, rerun `arrstack install`. To wipe installer files and the entire `config/` tree (all service databases) and start completely over while preserving media under `storage_root`, use `arrstack install --fresh` (see [Reinstall and recovery](../troubleshooting/reinstall-recovery.md) before running it).
 
 ## Next steps
 

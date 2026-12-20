@@ -16,6 +16,42 @@ export function readState(installDir: string): State | null {
   return StateSchema.parse(data);
 }
 
+export function formatStateReadError(
+  err: any,
+  statePath: string,
+  installDir: string,
+): Error {
+  const code = err?.code;
+  if (code === "EACCES" || code === "EPERM") {
+    return new Error(
+      `Cannot read ${statePath} (permission denied). The existing file was left untouched on disk.\n` +
+        `Fix ownership and re-run as your normal user (not sudo):\n` +
+        `  sudo chown $(id -u):$(id -g) ${shellQuote(statePath)}`,
+    );
+  }
+  const detail = err?.message ?? String(err);
+  return new Error(
+    `Cannot load ${statePath} (${detail}). ` +
+      `The existing file was left untouched on disk. ` +
+      `Back it up and reconfigure without losing service data: ` +
+      `mv ${shellQuote(statePath)} ${shellQuote(`${statePath}.bak`)} && arrstack install --install-dir ${shellQuote(installDir)} ` +
+      `(note: --fresh deletes config/ and all service databases).`,
+  );
+}
+
+export function parseStateOrExplain(
+  raw: string,
+  statePath: string,
+  installDir: string,
+): State {
+  try {
+    const data = JSON.parse(raw);
+    return StateSchema.parse(data);
+  } catch (err: any) {
+    throw formatStateReadError(err, statePath, installDir);
+  }
+}
+
 // Guarded entry-point loader: preserves a corrupt or unreadable state.json on
 // disk untouched and throws an actionable recovery error instead of a raw
 // SyntaxError/ZodError stack trace.
@@ -24,22 +60,7 @@ export function readStateOrExplain(installDir: string): State | null {
   try {
     return readState(installDir);
   } catch (err: any) {
-    const code = err?.code;
-    if (code === "EACCES" || code === "EPERM") {
-      throw new Error(
-        `Cannot read ${statePath} (permission denied). The existing file was left untouched on disk.\n` +
-          `Fix ownership and re-run as your normal user (not sudo):\n` +
-          `  sudo chown $(id -u):$(id -g) ${shellQuote(statePath)}`,
-      );
-    }
-    const detail = err?.message ?? String(err);
-    throw new Error(
-      `Cannot load ${statePath} (${detail}). ` +
-        `The existing file was left untouched on disk. ` +
-        `Back it up and reconfigure without losing service data: ` +
-        `mv ${shellQuote(statePath)} ${shellQuote(`${statePath}.bak`)} && arrstack install --install-dir ${shellQuote(installDir)} ` +
-        `(note: --fresh deletes config/ and all service databases).`,
-    );
+    throw formatStateReadError(err, statePath, installDir);
   }
 }
 

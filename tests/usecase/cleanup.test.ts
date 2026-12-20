@@ -11,8 +11,9 @@ import {
   rmSync,
 } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import {
+  findMediaPurgeConflict,
   purgeInstallDir,
   purgeInstallDirDetailed,
   resetInstallDirForFresh,
@@ -202,7 +203,7 @@ test("resetInstallDirForFresh (--fresh) removes managed OCI resources, preserves
   mkdirSync(freshHub, { recursive: true });
   writeFileSync(join(freshHub, "oci_owner_id"), `${ownerId}\n`);
   writeFileSync(join(freshDir, "docker-compose.yml"), "services:\n  bazarr:\n    image: x\n");
-  writeFileSync(join(freshDir, "state.json"), "{}");
+  writeFileSync(join(freshDir, "state.json"), '{"storage_root":"/data"}');
 
   const removedVols: string[] = [];
   const okRes = await resetInstallDirForFresh(freshDir, {
@@ -284,7 +285,7 @@ test("resetInstallDirForFresh (--fresh) removes managed OCI resources, preserves
   const lockedCaddy = join(caddyEaccesDir, "config", "caddy", "caddy");
   mkdirSync(lockedCaddy, { recursive: true });
   writeFileSync(join(lockedCaddy, "autosave.json"), "{}");
-  writeFileSync(join(caddyEaccesDir, "state.json"), "{}");
+  writeFileSync(join(caddyEaccesDir, "state.json"), '{"storage_root":"/data"}');
   chmodSync(lockedCaddy, 0o500);
   restoreModes.push({ path: lockedCaddy, mode: 0o700 });
 
@@ -300,7 +301,7 @@ test("resetInstallDirForFresh (--fresh) removes managed OCI resources, preserves
   // and OCI cleanup failed -> post-shutdown preservation MUST keep the newly created oci_owner_id!
   const lateOwnerDir = makeTempDir("arrstack-fresh-late-owner-");
   writeFileSync(join(lateOwnerDir, "docker-compose.yml"), "services:\n  bazarr:\n    image: x\n");
-  writeFileSync(join(lateOwnerDir, "state.json"), "{}");
+  writeFileSync(join(lateOwnerDir, "state.json"), '{"storage_root":"/data"}');
   const lateRes = await resetInstallDirForFresh(lateOwnerDir, {
     log: () => {},
     warn: () => {},
@@ -330,7 +331,7 @@ test("in-place purge never traverses a symlinked config/bazarr, and resetInstall
   const externalDir = join(root, "external-bazarr");
   mkdirSync(join(installDir, "config", "sonarr"), { recursive: true });
   mkdirSync(join(externalDir, "provider_hub"), { recursive: true });
-  writeFileSync(join(installDir, "state.json"), '{"keep":true}');
+  writeFileSync(join(installDir, "state.json"), '{"keep":true,"storage_root":"/data"}');
   writeFileSync(join(installDir, "config", "sonarr", "config.xml"), "<Config/>");
   writeFileSync(join(externalDir, "user-data.txt"), "precious host data");
   writeFileSync(join(externalDir, "provider_hub", "oci_owner_id"), "aabbccdd11223344\n");
@@ -355,7 +356,7 @@ test("in-place purge never traverses a symlinked config/bazarr, and resetInstall
   // Also reject a symlinked oci_owner_id regular-file check before deleting state.json!
   const symOwnerStack = join(root, "stack-sym-owner");
   mkdirSync(join(symOwnerStack, "config", "bazarr", "provider_hub"), { recursive: true });
-  writeFileSync(join(symOwnerStack, "state.json"), '{"keep":true}');
+  writeFileSync(join(symOwnerStack, "state.json"), '{"keep":true,"storage_root":"/data"}');
   symlinkSync(
     join(externalDir, "provider_hub", "oci_owner_id"),
     join(symOwnerStack, "config", "bazarr", "provider_hub", "oci_owner_id"),
@@ -525,7 +526,7 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
   const realDir = join(aliasRoot, "real-stack ");
   const linkDir = join(aliasRoot, "link-stack ");
   mkdirSync(realDir, { recursive: true });
-  writeFileSync(join(realDir, "state.json"), "{}");
+  writeFileSync(join(realDir, "state.json"), '{"storage_root":"/data"}');
   symlinkSync(realDir, linkDir);
 
   // Direction A (with trailing space!): invoked via linkDir while container label holds realDir.
@@ -775,7 +776,7 @@ test("resetInstallDirForFresh and runUninstall --purge abort if installDir is re
   const realStack = join(aliasRoot, "real-stack");
   const aliasStack = join(aliasRoot, "alias-stack");
   mkdirSync(join(realStack, "config", "sonarr"), { recursive: true });
-  writeFileSync(join(realStack, "state.json"), "{}");
+  writeFileSync(join(realStack, "state.json"), '{"storage_root":"/data"}');
   writeFileSync(join(realStack, "config", "sonarr", "config.xml"), "<Config/>");
   symlinkSync(realStack, aliasStack);
 
@@ -915,4 +916,109 @@ test("resetInstallDirForFresh and runUninstall --purge refuse destructive purge 
   expect(dockerCalls).toBe(0);
   expect(readFileSync(join(nestedMedia, "movie.mkv"), "utf-8")).toBe("precious-media");
   expect(existsSync(join(stackDir, "state.json"))).toBe(true);
+});
+
+test("findMediaPurgeConflict and resetInstallDirForFresh catch relative and tilde media paths regardless of process.cwd()", async () => {
+  const root = makeTempDir("arrstack-rel-media-");
+  const stackDir = join(root, "my-stack");
+  const otherCwd = makeTempDir("arrstack-other-cwd-");
+  mkdirSync(join(stackDir, "config", "media"), { recursive: true });
+  writeFileSync(join(stackDir, "config", "media", "episode.mkv"), "keep-me");
+  writeFileSync(
+    join(stackDir, "state.json"),
+    JSON.stringify({ storage_root: "./config/media", extra_paths: [] }),
+  );
+
+  // Unit check: relative path resolves against installDir even when cwd is elsewhere.
+  const prevCwd = process.cwd();
+  try {
+    process.chdir(otherCwd);
+    expect(findMediaPurgeConflict(stackDir, ["./config/media"])).toContain("falls inside purge target");
+    expect(
+      findMediaPurgeConflict(join(homedir(), "arrstack"), ["~/arrstack/config/media"]),
+    ).toContain("falls inside purge target");
+
+    let dockerCalls = 0;
+    await expect(
+      resetInstallDirForFresh(stackDir, {
+        log: () => {},
+        warn: () => {},
+        execFn: async () => {
+          dockerCalls += 1;
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        },
+      }),
+    ).rejects.toThrow(/falls inside purge target/);
+    expect(dockerCalls).toBe(0);
+    expect(readFileSync(join(stackDir, "config", "media", "episode.mkv"), "utf-8")).toBe("keep-me");
+  } finally {
+    process.chdir(prevCwd);
+  }
+});
+
+test("resetInstallDirForFresh fails closed with ZERO Docker calls when existing state.json is corrupt, missing storage_root, unreadable, or a symlink", async () => {
+  let dockerCalls = 0;
+  const countExec = async () => {
+    dockerCalls += 1;
+    return { ok: true, code: 0, stdout: "", stderr: "" };
+  };
+
+  // Case 1: Malformed JSON state.json
+  const badJsonDir = makeTempDir("arrstack-badjson-");
+  mkdirSync(join(badJsonDir, "config", "media"), { recursive: true });
+  writeFileSync(join(badJsonDir, "config", "media", "film.mkv"), "precious");
+  writeFileSync(join(badJsonDir, "state.json"), "{truncated");
+  await expect(
+    resetInstallDirForFresh(badJsonDir, { execFn: countExec, log: () => {}, warn: () => {} }),
+  ).rejects.toThrow(/not valid JSON/);
+  expect(readFileSync(join(badJsonDir, "config", "media", "film.mkv"), "utf-8")).toBe("precious");
+
+  // Case 2: Valid JSON object missing storage_root
+  const missingRootFieldDir = makeTempDir("arrstack-nostorageroot-");
+  mkdirSync(join(missingRootFieldDir, "config"), { recursive: true });
+  writeFileSync(join(missingRootFieldDir, "state.json"), "{}");
+  await expect(
+    resetInstallDirForFresh(missingRootFieldDir, { execFn: countExec, log: () => {}, warn: () => {} }),
+  ).rejects.toThrow(/missing a valid storage_root/);
+
+  // Case 3: Symlinked state.json
+  const symStateRoot = makeTempDir("arrstack-symstate-");
+  const symStack = join(symStateRoot, "stack");
+  const extState = join(symStateRoot, "external-state.json");
+  mkdirSync(symStack, { recursive: true });
+  writeFileSync(extState, JSON.stringify({ storage_root: "/data" }));
+  symlinkSync(extState, join(symStack, "state.json"));
+  await expect(
+    resetInstallDirForFresh(symStack, { execFn: countExec, log: () => {}, warn: () => {} }),
+  ).rejects.toThrow(/could not safely read/);
+
+  // Case 4: Unreadable (mode 000) state.json
+  if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+    const lockedDir = makeTempDir("arrstack-lockedstate-");
+    const lockedState = join(lockedDir, "state.json");
+    writeFileSync(lockedState, JSON.stringify({ storage_root: "/data" }));
+    chmodSync(lockedState, 0o000);
+    restoreModes.push({ path: lockedState, mode: 0o600 });
+    await expect(
+      resetInstallDirForFresh(lockedDir, { execFn: countExec, log: () => {}, warn: () => {} }),
+    ).rejects.toThrow(/could not safely read/);
+  }
+
+  expect(dockerCalls).toBe(0);
+});
+
+test("purgeInstallDirDetailed only unlinks regular files matching STATE_TMP_FILE_RE and preserves unexpected directories", async () => {
+  const dir = makeTempDir("arrstack-tmp-dir-");
+  const tmpFile = join(dir, ".state.json.123.0123456789abcdef.tmp");
+  const tmpDir = join(dir, ".state.json.456.fedcba9876543210.tmp");
+  writeFileSync(tmpFile, "stale-temp");
+  mkdirSync(join(tmpDir, "media"), { recursive: true });
+  writeFileSync(join(tmpDir, "media", "video.mkv"), "do-not-delete");
+
+  const res = await purgeInstallDirDetailed(dir);
+  expect(existsSync(tmpFile)).toBe(false);
+  expect(res.removed).toContain(tmpFile);
+  expect(res.partial).toBe(true);
+  expect(res.preserved).toContain(tmpDir);
+  expect(readFileSync(join(tmpDir, "media", "video.mkv"), "utf-8")).toBe("do-not-delete");
 });

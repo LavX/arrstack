@@ -1,6 +1,7 @@
 import { join, resolve } from "node:path";
-import { readStateOrExplain } from "../state/store.js";
+import { formatStateReadError, parseStateOrExplain } from "../state/store.js";
 import { exec } from "../lib/exec.js";
+import { readRegularFileNoFollow } from "../lib/fs.js";
 import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
 import {
   assertInstallRootUnchanged,
@@ -22,24 +23,14 @@ export async function runUninstall(
   deps: UninstallDeps = {},
 ): Promise<void> {
   const run = deps.execFn ?? exec;
-  const state = readStateOrExplain(installDir);
-  if (!state) {
+
+  // Pin the intended install root FIRST, before reading state.json or checking
+  // media paths, so a concurrent root replacement cannot swap the directory
+  // between state validation and destructive teardown.
+  const pinResult = pinInstallRoot(installDir);
+  if (pinResult.status === "missing") {
     throw new Error(`No state.json found in ${installDir}. Nothing to uninstall.`);
   }
-
-  if (purge) {
-    const mediaConflict = findMediaPurgeConflict(installDir, [
-      state.storage_root,
-      ...(state.extra_paths ?? []),
-    ]);
-    if (mediaConflict) {
-      throw new Error(`Cannot proceed with uninstall --purge: ${mediaConflict}`);
-    }
-  }
-
-  // Pin the intended install root BEFORE stopping containers so a concurrent
-  // root replacement during Docker teardown cannot redirect OCI cleanup or purge.
-  const pinResult = pinInstallRoot(installDir);
   if (pinResult.status !== "ok") {
     throw new Error(
       `Cannot proceed with uninstall: could not safely pin install directory ${installDir}.`,
@@ -48,6 +39,32 @@ export async function runUninstall(
   const pinnedRoot = pinResult.root;
 
   try {
+    const statePath = join(installDir, "state.json");
+    let rawState: string | null;
+    try {
+      rawState = readRegularFileNoFollow(installDir, statePath, {
+        rootFd: pinnedRoot.fd,
+      });
+    } catch (err: any) {
+      throw formatStateReadError(err, statePath, installDir);
+    }
+    if (rawState === null) {
+      throw new Error(`No state.json found in ${installDir}. Nothing to uninstall.`);
+    }
+    const state = parseStateOrExplain(rawState, statePath, installDir);
+
+    if (purge) {
+      const mediaConflict = findMediaPurgeConflict(installDir, [
+        state.storage_root,
+        ...(state.extra_paths ?? []),
+      ]);
+      if (mediaConflict) {
+        throw new Error(`Cannot proceed with uninstall --purge: ${mediaConflict}`);
+      }
+    }
+
+    assertInstallRootUnchanged(pinnedRoot, installDir);
+
     // Stop Compose containers and confirm none remain before removing managed OCI
     // resources or purging config/ (for both ordinary uninstall and --purge).
     await ensureStackStopped(installDir, {

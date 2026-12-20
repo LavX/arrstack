@@ -13,10 +13,11 @@ Pick a path your user can write to (e.g. under $HOME), or run the
 installer with sudo if you want /srv/arrstack.
 ```
 **Cause.** The wizard was pointed at a system directory (`/srv`, `/opt`, `/mnt/...`) that your non-root user cannot write to. `createStorageLayout` refuses to fall back silently.
-**Fix.** Pick a path under your home dir, or run with elevated privileges:
+**Fix.** Re-run the wizard and pick a path under your home dir (preserving any existing configs), or create and `chown` the system path first:
 ```bash
-arrstack install --fresh                              # pick ~/arrstack/data
-sudo -E arrstack install --install-dir /opt/arrstack  # or run elevated
+arrstack install                                      # reconfigure in place and pick ~/arrstack/data
+sudo mkdir -p /srv/arrstack && sudo chown -R "$USER:$USER" /srv/arrstack
+arrstack install --install-dir /srv/arrstack          # or install into the chowned dir
 ```
 **Prevention.** Default to `~/arrstack/data`. System paths need `sudo` plus `chown -R $USER:$USER` first.
 
@@ -233,7 +234,7 @@ items:
 
 **Symptom.** `curl http://localhost:8096` works on the server, but `http://<server-ip>:8096` from your laptop times out.
 **Cause.** When `remote_access.mode` is `none`, ports bind to `127.0.0.1`. LAN mode binds to `0.0.0.0`.
-**Fix.** `arrstack install --fresh` and pick LAN mode. Or hand-edit `docker-compose.yml`, replacing `127.0.0.1:8096` with `0.0.0.0:8096`, then `docker compose up -d`.
+**Fix.** Run `arrstack install` (reconfigure in place without deleting `config/`) and pick LAN mode. Or hand-edit `docker-compose.yml`, replacing `127.0.0.1:8096` with `0.0.0.0:8096`, then `docker compose up -d`.
 
 ---
 

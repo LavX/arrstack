@@ -34,10 +34,10 @@ nvidia-ctk --version 2>/dev/null || echo "no nvidia-container-toolkit"
 
 ## Override in the wizard
 
-If detection got it wrong, or you want to disable acceleration:
+If detection got it wrong, or you want to disable acceleration (preserving existing configs and service databases):
 
 ```bash
-arrstack install --fresh
+arrstack install
 ```
 
 The GPU step in the wizard lets you pick `intel`, `amd`, `nvidia`, or `none` explicitly. For an existing install, hand-edit `state.json`:

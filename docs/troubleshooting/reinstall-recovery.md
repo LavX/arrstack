@@ -163,11 +163,20 @@ If resume fails at the same step, run `arrstack doctor` and look at the specific
 
 `arrstack doctor` or `install --resume` throws a zod validation error. `state.json` is not parseable or is missing required fields.
 
-First, back up BOTH `state.json` and `config/` to a directory **outside** `~/arrstack` (so destructive recovery cannot wipe your backup):
+Note that `arrstack install --fresh` refuses to purge when an existing `state.json` cannot be verified, so media locations are never left unguarded. Stop services first so SQLite databases are quiescent, then back up BOTH `state.json` and `config/` to a directory **outside** `~/arrstack`:
 ```bash
+# 1. Stop containers and verify none are running before copying SQLite databases
+docker compose -f ~/arrstack/docker-compose.yml down
+docker compose -f ~/arrstack/docker-compose.yml ps -a
+
+# 2. Check where your media lives (confirm nothing valuable is under ~/arrstack/config/ or ~/arrstack/caddy/)
+cat ~/arrstack/state.json
+
+# 3. Copy configs to an external backup directory and verify the copy
 mkdir -p ~/arrstack-recovery-backup
-cp ~/arrstack/state.json ~/arrstack-recovery-backup/state.json.broken
 cp -a ~/arrstack/config ~/arrstack-recovery-backup/config
+cp ~/arrstack/state.json ~/arrstack-recovery-backup/state.json.broken
+ls -la ~/arrstack-recovery-backup/config ~/arrstack-recovery-backup/state.json.broken
 ```
 
 Two paths:
@@ -177,8 +186,9 @@ Two paths:
 arrstack install --resume
 ```
 
-2. **Rebuild from scratch with `--fresh` (wipes `~/arrstack/config/`).** Only use this after backing up `~/arrstack/config` externally above, because `arrstack install --fresh` deletes `state.json`, `admin.txt`, `.env`, `docker-compose.yml`, and the entire `config/` tree before starting the wizard:
+2. **Rebuild from scratch with `--fresh` (wipes `~/arrstack/config/`).** Only use this after completing and verifying the stopped backup above and confirming your media is NOT under `config/` or `caddy/`. Move (do not leave) the broken `state.json` out of `~/arrstack` into your backup folder, then run `--fresh`:
 ```bash
+mv ~/arrstack/state.json ~/arrstack-recovery-backup/state.json.broken
 arrstack install --fresh
 # answer the wizard with values from ~/arrstack-recovery-backup/state.json.broken
 ```
@@ -201,27 +211,36 @@ Your media is untouched, so libraries re-scan without data loss.
 You accepted `~/arrstack` but meant `/srv/arrstack`. Note that the wizard's default media directory is `~/arrstack/data`, so **do not run `rm -rf ~/arrstack`** before checking or moving your media!
 
 ```bash
-# 1. Check where your media lives BEFORE purging state.json
+# 1. Stop containers and verify shutdown before backing up configs
+docker compose -f ~/arrstack/docker-compose.yml down
+docker compose -f ~/arrstack/docker-compose.yml ps -a
+
+# 2. Check where your media lives BEFORE purging state.json
 STORAGE_ROOT=$(jq -r .storage_root < ~/arrstack/state.json)
 echo "Media root: $STORAGE_ROOT"
 
-# 2. Stop containers and purge installer-owned files in ~/arrstack (preserves ~/arrstack/data)
+# 3. Back up config/ externally (and verify the copy) if you want to keep service databases
+mkdir -p ~/arrstack-relocate-backup
+cp -a ~/arrstack/config ~/arrstack-relocate-backup/config
+ls -la ~/arrstack-relocate-backup/config
+
+# 4. Purge installer-owned files in ~/arrstack (preserves ~/arrstack/data)
 arrstack uninstall --purge
 
-# 3. Create the new install dir
+# 5. Create the new install dir
 sudo mkdir -p /srv/arrstack
 sudo chown -R "$USER:$USER" /srv/arrstack
 
-# 4. If your media was at the default ~/arrstack/data, move it to /srv/arrstack/data
+# 6. If your media was at the default ~/arrstack/data, move it to /srv/arrstack/data
 #    (or leave it in place and point the wizard's storage_root at it)
 if [ "$STORAGE_ROOT" = "$HOME/arrstack/data" ] && [ -d "$HOME/arrstack/data" ]; then
   mv "$HOME/arrstack/data" /srv/arrstack/data
 fi
 
-# 5. Remove ~/arrstack ONLY if it is now empty
+# 7. Remove ~/arrstack ONLY if it is now empty
 rmdir ~/arrstack 2>/dev/null || true
 
-# 6. Install into the new directory
+# 8. Install into the new directory (set storage_root to /srv/arrstack/data in the wizard if you moved media there)
 arrstack install --fresh --install-dir /srv/arrstack
 ```
 

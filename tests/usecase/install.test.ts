@@ -1778,9 +1778,14 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     expect(readFileSync(completedCfg, "utf-8")).not.toContain("- opensubtitles");
   });
 
-  test("runInstall refuses storage_root or extra_paths placed inside a purgeable install-dir target (config/ or caddy/)", async () => {
+  test("runInstall refuses relative, tilde, or purge-overlapping storage_root and extra_paths", async () => {
     const installDir = mkdtempSync(join(tmpdir(), "arrstack-bad-media-"));
     dirs.push(installDir);
+    const noopDeps = {
+      getHostIpFn: async () => "127.0.0.1",
+      waitForHealthFn: async () => {},
+      execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+    };
 
     await expect(
       runInstall(
@@ -1789,13 +1794,33 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         }),
         "AdminPass123!",
         () => {},
-        {
-          getHostIpFn: async () => "127.0.0.1",
-          waitForHealthFn: async () => {},
-          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
-        },
+        noopDeps,
       ),
     ).rejects.toThrow(/falls inside purge target/);
+
+    await expect(
+      runInstall(
+        makeState(installDir, "./config/media", {
+          services_enabled: ["sonarr"],
+        }),
+        "AdminPass123!",
+        () => {},
+        noopDeps,
+      ),
+    ).rejects.toThrow(/must be an absolute path/);
+
+    await expect(
+      runInstall(
+        makeState(installDir, join(installDir, "data"), {
+          services_enabled: ["sonarr"],
+          extra_paths: ["~/arrstack/config/extra"],
+        }),
+        "AdminPass123!",
+        () => {},
+        noopDeps,
+      ),
+    ).rejects.toThrow(/must be an absolute path/);
+
     expect(existsSync(join(installDir, "state.json"))).toBe(false);
     expect(existsSync(join(installDir, "docker-compose.yml"))).toBe(false);
   });

@@ -272,6 +272,7 @@ export function atomicWriteFileExclusive(
   const buf = Buffer.from(content, "utf-8");
 
   let parentFd: number | null = null;
+  let parentOwned = false;
   let tmpOpPath: string;
   let destOpPath: string;
 
@@ -284,13 +285,14 @@ export function atomicWriteFileExclusive(
       throw new Error(`parent directory missing for ${targetPath}`);
     }
     parentFd = parent.fd;
+    parentOwned = parent.owned;
     const basePrefix = `/proc/self/fd/${parentFd}`;
     destOpPath = `${basePrefix}/${fileName}`;
     // Refuse replacing an existing symlink, directory, or FIFO at the destination.
     try {
       const existingSt = lstatSync(destOpPath);
       if (existingSt.isSymbolicLink() || !existingSt.isFile()) {
-        safeClose(parentFd);
+        if (parentOwned) safeClose(parentFd);
         throw new UnsafePathError(
           `refusing to replace symlink or non-regular file at ${targetPath}`,
         );
@@ -298,7 +300,7 @@ export function atomicWriteFileExclusive(
     } catch (err: any) {
       if (err instanceof UnsafePathError) throw err;
       if (!err || err.code !== "ENOENT") {
-        safeClose(parentFd);
+        if (parentOwned) safeClose(parentFd);
         throw err;
       }
     }
@@ -361,7 +363,7 @@ export function atomicWriteFileExclusive(
     }
     throw err;
   } finally {
-    safeClose(parentFd);
+    if (parentOwned) safeClose(parentFd);
   }
 }
 

@@ -73,7 +73,7 @@ import {
 import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
 import { configureBazarrProviderHub } from "../wiring/bazarr-providerhub.js";
 import { runRecyclarrSync } from "../wiring/recyclarr.js";
-import { findMediaPurgeConflict } from "./cleanup.js";
+import { findMediaPurgeConflict, validateAbsoluteMediaPaths } from "./cleanup.js";
 
 export type StepStatus = "pending" | "running" | "done" | "failed";
 export interface StepUpdate {
@@ -317,10 +317,12 @@ export async function runInstall(
   };
   const { state } = normalizeState(rawState);
   const installDir = state.install_dir;
-  const mediaConflict = findMediaPurgeConflict(installDir, [
-    state.storage_root,
-    ...(state.extra_paths ?? []),
-  ]);
+  const mediaPaths = [state.storage_root, ...(state.extra_paths ?? [])];
+  const relativeMediaErr = validateAbsoluteMediaPaths(mediaPaths);
+  if (relativeMediaErr) {
+    throw new Error(`Invalid storage configuration: ${relativeMediaErr}`);
+  }
+  const mediaConflict = findMediaPurgeConflict(installDir, mediaPaths);
   if (mediaConflict) {
     throw new Error(`Invalid storage configuration: ${mediaConflict}`);
   }

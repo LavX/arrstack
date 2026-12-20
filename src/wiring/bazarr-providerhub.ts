@@ -47,8 +47,12 @@ export interface ProviderHubOptions {
   // per-provider overrides.
   flaresolverrUrl?: string;
   // "install" provisions missing defaults (and enables providers it installs);
-  // "update" preserves user-disabled and user-removed providers.
+  // "update" preserves user-disabled and user-removed providers (including
+  // previously provisioned providers whose installation row Bazarr+ deleted
+  // after removal completed).
   mode?: "install" | "update";
+  // Default provider IDs previously provisioned for this install.
+  previouslyProvisioned?: string[];
   // Admin credentials for Bazarr+ 2.8+ password confirmation required by
   // POST /api/provider-hub/installations (form or basic auth).
   username?: string;
@@ -59,6 +63,10 @@ export interface ProviderHubOptions {
   readyTimeoutMs?: number;
   readyIntervalMs?: number;
   log?: (msg: string) => void;
+}
+
+export interface ProviderHubResult {
+  provisioned: string[];
 }
 
 interface CatalogEntry {
@@ -108,16 +116,14 @@ function compareSemver(a: string | undefined, b: string | undefined): number {
   return (a ?? "").localeCompare(b ?? "");
 }
 
-// Strict 3-tier trust ranking:
-// 2 = official catalog (source === "official")
-// 1 = other trusted catalog source
-// 0 = untrusted / community source
-function sourceTier(entry: CatalogEntry): number {
-  if (entry.source === "official") return 2;
-  if (entry.trusted === true) return 1;
-  const m = entry.manifest as { source?: { trusted?: boolean } } | undefined;
-  if (m?.source?.trusted === true) return 1;
-  return 0;
+// Unattended default provisioning strictly requires an explicitly trusted
+// official catalog entry (source === "official" and trusted === true).
+// Untrusted community entries are never auto-installed with stored admin creds.
+function isTrustedOfficialEntry(entry: CatalogEntry): boolean {
+  const m = entry.manifest as { source?: { id?: string; trusted?: boolean } } | undefined;
+  const isOfficial = entry.source === "official" || m?.source?.id === "official";
+  const isTrusted = entry.trusted === true || m?.source?.trusted === true;
+  return isOfficial && isTrusted;
 }
 
 function isEligibleEntry(entry: CatalogEntry): boolean {
@@ -126,13 +132,13 @@ function isEligibleEntry(entry: CatalogEntry): boolean {
   if (entry.compatible === false) return false;
   if (entry.installable === false) return false;
   if (entry.install_refusal) return false;
-  return true;
+  return isTrustedOfficialEntry(entry);
 }
 
-// Deterministically select the best eligible catalog entry per provider_id:
-// 1. Exclude blocked/incompatible entries.
-// 2. Strictly prefer source === "official" > other trusted > untrusted.
-// 3. Break ties by highest version, then source id, never by array ordering.
+// Deterministically select the best eligible, explicitly trusted official
+// catalog entry per provider_id:
+// 1. Exclude blocked, incompatible, non-official, or untrusted entries.
+// 2. Break ties by highest version, never by array ordering.
 export function selectCatalogEntries(entries: CatalogEntry[]): Map<string, CatalogEntry> {
   const best = new Map<string, CatalogEntry>();
   for (const entry of entries) {
@@ -142,24 +148,17 @@ export function selectCatalogEntries(entries: CatalogEntry[]): Map<string, Catal
       best.set(entry.provider_id, entry);
       continue;
     }
-    const existingTier = sourceTier(existing);
-    const candidateTier = sourceTier(entry);
-    if (candidateTier > existingTier) {
-      best.set(entry.provider_id, entry);
-      continue;
-    }
-    if (candidateTier < existingTier) continue;
     const verCmp = compareSemver(entry.version, existing.version);
     if (verCmp > 0) {
-      best.set(entry.provider_id, entry);
-    } else if (verCmp === 0 && (entry.source ?? "").localeCompare(existing.source ?? "") < 0) {
       best.set(entry.provider_id, entry);
     }
   }
   return best;
 }
 
-export async function configureBazarrProviderHub(opts: ProviderHubOptions): Promise<void> {
+export async function configureBazarrProviderHub(
+  opts: ProviderHubOptions,
+): Promise<ProviderHubResult> {
   const base = opts.base ?? "http://localhost:6767";
   const log = opts.log ?? (() => {});
   const mode = opts.mode ?? "install";
@@ -258,38 +257,39 @@ export async function configureBazarrProviderHub(opts: ProviderHubOptions): Prom
     return res;
   };
 
+  const previouslyProvisioned = new Set<string>(opts.previouslyProvisioned ?? []);
+  const provisioned = new Set<string>(previouslyProvisioned);
+
   for (const target of targets) {
     try {
       const rows = await listProviderRows(base, headers);
       const existing = rows.get(target.id);
 
       // Respect explicit user removal: never reinstall a provider the user
-      // deliberately removed.
+      // deliberately removed, whether Bazarr+ still holds a transient "removed"
+      // row or has already deleted the row after removal completed.
       if (existing && existing.state === "removed") {
+        provisioned.add(target.id);
         log(`Provider Hub: ${target.id} was removed by user; preserving choice`);
         continue;
       }
+      if (!existing && mode === "update" && previouslyProvisioned.has(target.id)) {
+        log(
+          `Provider Hub: ${target.id} was previously provisioned and removed by user; preserving choice`,
+        );
+        continue;
+      }
 
-      // Treat "active", "staged" (pending-restart update), "draining", or legacy
-      // undefined state as already installed.
+      // Treat "active", "staged" (pending-restart update), or legacy undefined
+      // state as already installed.
       const alreadyInstalled =
         existing !== undefined &&
         (existing.state === undefined ||
           existing.state === "active" ||
-          existing.state === "staged" ||
-          existing.state === "draining");
-
-      if (
-        existing &&
-        (existing.state === "pending" ||
-          existing.state === "installing" ||
-          existing.state === "running")
-      ) {
-        log(`Provider Hub: ${target.id} is already installing (${existing.state}); skipping`);
-        continue;
-      }
+          existing.state === "staged");
 
       if (alreadyInstalled) {
+        provisioned.add(target.id);
         // In update/reconfigure mode, never re-enable user-disabled providers
         // or touch config. In fresh install mode, only enable if explicitly
         // disabled (fresh 2.8+ boots already seed enabled_providers as enabled).
@@ -308,11 +308,12 @@ export async function configureBazarrProviderHub(opts: ProviderHubOptions): Prom
         continue;
       }
 
-      // Not yet installed (or previously failed): install from the official catalog.
+      // Not yet installed (or previously failed): install strictly from an
+      // explicitly trusted official catalog entry.
       const entry = catalogById.get(target.id);
       const installBody = buildInstallPayload(entry);
       if (!installBody) {
-        log(`Provider Hub: ${target.id} is not in the catalog; skipping`);
+        log(`Provider Hub: ${target.id} has no eligible official catalog entry; skipping`);
         continue;
       }
 
@@ -331,6 +332,7 @@ export async function configureBazarrProviderHub(opts: ProviderHubOptions): Prom
         jobId,
         wasPreviouslyFailed,
       );
+      provisioned.add(target.id);
 
       if (preserveDisabled) {
         log(`Provider Hub: ${target.id} reinstalled (preserved disabled state)`);
@@ -352,6 +354,8 @@ export async function configureBazarrProviderHub(opts: ProviderHubOptions): Prom
       );
     }
   }
+
+  return { provisioned: [...provisioned] };
 }
 
 function buildInstallPayload(entry: CatalogEntry | undefined): Record<string, unknown> | null {
@@ -496,17 +500,8 @@ async function establishConfirmedSession(
   return extraHeaders;
 }
 
-const VALID_PROVIDER_STATES = new Set([
-  "active",
-  "staged",
-  "failed",
-  "removed",
-  "installing",
-  "pending",
-  "running",
-  "draining",
-  "retired",
-]);
+// Exact installation row states written by Bazarr+ Provider Hub.
+const VALID_PROVIDER_STATES = new Set(["active", "staged", "failed", "removed"]);
 
 async function listProviderRows(
   base: string,

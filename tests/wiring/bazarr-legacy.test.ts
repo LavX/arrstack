@@ -1,67 +1,87 @@
 import { describe, expect, test, afterEach } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   captureOwnedLegacyTranslatorContainers,
-  normalizeComposeProjectName,
-  resolveExpectedComposeProjects,
+  resolveComposeProjectName,
   verifyLegacyTranslatorContainersRemoved,
   type LegacyExecFn,
 } from "../../src/wiring/bazarr-legacy.js";
 
 describe("legacy translator container ownership verification", () => {
   let dir = "";
-  const origEnv = process.env.COMPOSE_PROJECT_NAME;
 
   afterEach(() => {
-    if (origEnv === undefined) {
-      delete process.env.COMPOSE_PROJECT_NAME;
-    } else {
-      process.env.COMPOSE_PROJECT_NAME = origEnv;
-    }
     if (dir) rmSync(dir, { recursive: true, force: true });
     dir = "";
   });
 
-  test("captures only ai-subtitle-translator containers matching BOTH exact Compose project name AND working_dir", async () => {
+  test("resolves the single exact Compose project name via docker compose config --format json and fails closed on errors", async () => {
     dir = mkdtempSync(join(tmpdir(), "arrstack-legacy-"));
-    const expectedProj = normalizeComposeProjectName(basename(dir));
-    const execFn: LegacyExecFn = async () => ({
+    writeFileSync(join(dir, "docker-compose.yml"), "services: {}\n");
+
+    const okExec: LegacyExecFn = async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "my-exact-stack" }), stderr: "" };
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    };
+    expect(await resolveComposeProjectName(dir, okExec)).toEqual({
       ok: true,
-      code: 0,
-      stdout: [
-        `owned123\t${expectedProj}\tai-subtitle-translator\t${dir}`,
-        // Foreign Compose project sharing the exact same working directory must be rejected.
-        `foreign999\tforeign\tai-subtitle-translator\t${dir}`,
-        `other456\t${expectedProj}\tai-subtitle-translator\t/srv/other-stack`,
-        `noproj789\t\tai-subtitle-translator\t${dir}`,
-        `wrongsvc\t${expectedProj}\tbazarr\t${dir}`,
-      ].join("\n"),
-      stderr: "",
+      name: "my-exact-stack",
     });
 
-    const snap = await captureOwnedLegacyTranslatorContainers(dir, execFn);
-    expect(snap).toEqual({ ok: true, containerIds: ["owned123"] });
+    const failExec: LegacyExecFn = async () => ({
+      ok: false,
+      code: 1,
+      stdout: "",
+      stderr: "compose invalid",
+    });
+    const failed = await resolveComposeProjectName(dir, failExec);
+    expect(failed.ok).toBe(false);
   });
 
-  test("honors top-level name: in docker-compose.yml and COMPOSE_PROJECT_NAME", () => {
+  test("captures only ai-subtitle-translator containers matching BOTH exact Compose project name AND working_dir", async () => {
     dir = mkdtempSync(join(tmpdir(), "arrstack-legacy-"));
-    writeFileSync(join(dir, "docker-compose.yml"), "name: Custom_Stack\nservices: {}\n");
-    expect([...resolveExpectedComposeProjects(dir)]).toEqual(["custom_stack"]);
+    writeFileSync(join(dir, "docker-compose.yml"), "services: {}\n");
 
-    process.env.COMPOSE_PROJECT_NAME = "Env-Override!";
-    expect([...resolveExpectedComposeProjects(dir)]).toEqual(["env-override"]);
+    const execFn: LegacyExecFn = async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      return {
+        ok: true,
+        code: 0,
+        stdout: [
+          `owned123\tarrstack\tai-subtitle-translator\t${dir}`,
+          // Foreign Compose project sharing the exact same working directory must be rejected.
+          `foreign999\tforeign\tai-subtitle-translator\t${dir}`,
+          "other456\tarrstack\tai-subtitle-translator\t/srv/other-stack",
+          `noproj789\t\tai-subtitle-translator\t${dir}`,
+          `wrongsvc\tarrstack\tbazarr\t${dir}`,
+        ].join("\n"),
+        stderr: "",
+      };
+    };
+
+    const snap = await captureOwnedLegacyTranslatorContainers(dir, execFn);
+    expect(snap).toEqual({ ok: true, projectName: "arrstack", containerIds: ["owned123"] });
   });
 
   test("returns ok=false when docker ps fails", async () => {
     dir = mkdtempSync(join(tmpdir(), "arrstack-legacy-"));
-    const execFn: LegacyExecFn = async () => ({
-      ok: false,
-      code: 1,
-      stdout: "",
-      stderr: "permission denied",
-    });
+    writeFileSync(join(dir, "docker-compose.yml"), "services: {}\n");
+
+    const execFn: LegacyExecFn = async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      return { ok: false, code: 1, stdout: "", stderr: "permission denied" };
+    };
 
     const snap = await captureOwnedLegacyTranslatorContainers(dir, execFn);
     expect(snap.ok).toBe(false);
@@ -71,12 +91,22 @@ describe("legacy translator container ownership verification", () => {
 
   test("verifyLegacyTranslatorContainersRemoved requires every captured ID to be gone", async () => {
     dir = mkdtempSync(join(tmpdir(), "arrstack-legacy-"));
+    writeFileSync(join(dir, "docker-compose.yml"), "services: {}\n");
 
-    const goneExec: LegacyExecFn = async () => ({ ok: true, code: 0, stdout: "", stderr: "" });
+    const goneExec: LegacyExecFn = async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    };
     expect(await verifyLegacyTranslatorContainersRemoved(dir, ["owned123"], goneExec)).toBe(true);
 
     const stillThereExec: LegacyExecFn = async (cmd) => {
       const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
       if (argv.includes("id=owned123")) {
         return { ok: true, code: 0, stdout: "owned123\n", stderr: "" };
       }

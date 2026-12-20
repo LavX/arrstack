@@ -157,25 +157,61 @@ describe("configureBazarrLanguages", () => {
     expect(settingsPostCount).toBe(0);
   });
 
-  test("fails closed with ZERO settings POSTs on malformed profile items (items: null), duplicate profileId, or non-200", async () => {
+  test("fails closed with ZERO settings POSTs on malformed or truncated profiles (items: null, missing filter/cutoff fields, duplicate profileId, or non-200)", async () => {
+    const validBase = {
+      profileId: 1,
+      name: "Custom",
+      cutoff: null,
+      items: [],
+      mustContain: [],
+      mustNotContain: [],
+      originalFormat: null,
+      tag: null,
+    };
     const badResponses: Array<{ status: number; body: unknown; pattern: RegExp }> = [
       {
         status: 200,
-        body: [{ profileId: 1, name: "Custom", items: null }],
+        body: [{ ...validBase, items: null }],
         pattern: /Malformed profile items/,
       },
       {
         status: 200,
-        body: [{ profileId: 1, name: "Custom", items: [{ id: 1 }] }],
+        body: [{ ...validBase, items: [{ id: 1 }] }],
         pattern: /Malformed profile item fields/,
       },
       {
         status: 200,
         body: [
-          { profileId: 1, name: "A", items: [] },
-          { profileId: 1, name: "B", items: [] },
+          { ...validBase, profileId: 1, name: "A" },
+          { ...validBase, profileId: 1, name: "B" },
         ],
         pattern: /Duplicate profileId/,
+      },
+      {
+        // Truncated profile missing mustContain/mustNotContain/cutoff/originalFormat/tag.
+        status: 200,
+        body: [{ profileId: 1, name: "Truncated", items: [] }],
+        pattern: /Malformed profile cutoff/,
+      },
+      {
+        status: 200,
+        body: [{ ...validBase, mustContain: "not-an-array" }],
+        pattern: /Malformed profile mustContain/,
+      },
+      {
+        status: 200,
+        body: [{ ...validBase, mustNotContain: [123] }],
+        pattern: /Malformed profile mustNotContain/,
+      },
+      {
+        status: 200,
+        body: [{ ...validBase, originalFormat: "bad" }],
+        pattern: /Malformed profile originalFormat/,
+      },
+      {
+        status: 200,
+        body: [{ ...validBase, tag: 42 }],
+        pattern: /Malformed profile tag/,
       },
       {
         status: 204,
@@ -415,6 +451,27 @@ describe("confirmLegacyTranslatorStopped", () => {
     });
     expect(res).toBe("confirmed");
     expect(polls).toBe(2);
+  });
+
+  test("does NOT return 'none' when a clean 200 empty read is followed by 503 errors through the deadline", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      return new Response("service unavailable", { status: 503 });
+    }) as any;
+
+    await expect(
+      confirmLegacyTranslatorStopped({
+        apiKey: "K",
+        base: "http://bz.test",
+        pollTimeoutMs: 60,
+        pollIntervalMs: 5,
+      }),
+    ).rejects.toThrow(/503/);
+    expect(calls).toBeGreaterThanOrEqual(2);
   });
 
   test("enforces the total deadline through the confirmation POST (aborts delayed POST)", async () => {

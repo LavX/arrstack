@@ -53,12 +53,14 @@ import { isNordVpnToken, resolveVpnWireguardKey } from "../wiring/nordvpn.js";
 import { setupJellyfin } from "../wiring/jellyfin.js";
 import { linkJellyseerr } from "../wiring/jellyseerr.js";
 import {
+  BazarrSettingsReadValidationError,
   configureBazarrLanguages,
   confirmLegacyTranslatorStopped,
   findLegacyTranslatorNotice,
 } from "../wiring/bazarr.js";
 import {
   captureOwnedLegacyTranslatorContainers,
+  getBazarrContainerStartedAtMs,
   verifyLegacyTranslatorContainersRemoved,
 } from "../wiring/bazarr-legacy.js";
 import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
@@ -292,6 +294,10 @@ export async function runInstall(
   let bazarrConfigMerged = false;
   let bazarrConfigMergedAtMs = 0;
   let legacyConfirmPending = Boolean(state.bazarr_legacy_translator_confirm_pending);
+  let legacyRemovedAtMs: number | null = null;
+  let bazarrProvidersProvisioned: string[] | undefined = state.bazarr_providers_provisioned
+    ? [...state.bazarr_providers_provisioned]
+    : undefined;
 
   mkdirSync(installDir, { recursive: true });
   const log = createLogger(logPath);
@@ -688,15 +694,21 @@ export async function runInstall(
         preLegacy.containerIds,
         d.execFn,
       );
-      if (removedOwnedLegacy && !legacyConfirmPending) {
-        legacyConfirmPending = true;
-        writeState(installDir, {
-          ...state,
-          api_keys: apiKeys,
-          secrets,
-          bazarr_legacy_translator_confirm_pending: true,
-          install_started_at: installStartedAt,
-        });
+      if (removedOwnedLegacy) {
+        legacyRemovedAtMs = d.now();
+        if (!legacyConfirmPending) {
+          legacyConfirmPending = true;
+          writeState(installDir, {
+            ...state,
+            api_keys: apiKeys,
+            secrets,
+            bazarr_legacy_translator_confirm_pending: true,
+            ...(bazarrProvidersProvisioned
+              ? { bazarr_providers_provisioned: bazarrProvidersProvisioned }
+              : {}),
+            install_started_at: installStartedAt,
+          });
+        }
       }
     }
 
@@ -705,24 +717,10 @@ export async function runInstall(
     // already running prior to the merge; if `up -d` just created or recreated
     // it after our merge, avoid interrupting its first boot with SIGTERM.
     if (bazarrConfigMerged && state.services_enabled.includes("bazarr")) {
-      let alreadyRestartedAfterMerge = false;
-      let startedAtKnown = false;
-      const cidRes = await d.execFn(
-        ["docker", "compose", "-f", composeFile, "ps", "-q", "bazarr"],
-        { timeoutMs: 15_000 },
-      );
-      const cid = cidRes.ok ? cidRes.stdout.trim() : "";
-      if (cid) {
-        const inspectRes = await d.execFn(
-          ["docker", "inspect", "--format", "{{.State.StartedAt}}", cid],
-          { timeoutMs: 15_000 },
-        );
-        const startedAtMs = inspectRes.ok ? Date.parse(inspectRes.stdout.trim()) : Number.NaN;
-        if (Number.isFinite(startedAtMs)) {
-          startedAtKnown = true;
-          alreadyRestartedAfterMerge = startedAtMs >= bazarrConfigMergedAtMs;
-        }
-      }
+      const startedAtMs = await getBazarrContainerStartedAtMs(installDir, d.execFn);
+      const startedAtKnown = startedAtMs !== null;
+      const alreadyRestartedAfterMerge =
+        startedAtMs !== null && startedAtMs >= bazarrConfigMergedAtMs;
       if (alreadyRestartedAfterMerge) {
         log.info("bazarr-restart", "bazarr started after config merge; skipping redundant restart");
       } else {
@@ -797,9 +795,10 @@ export async function runInstall(
   // so the activeProfileId=1 and activeDirectory exist on the arr side).
   // Moved to run after Sonarr/Radarr configuration below.
 
-  // Step 12b2: Bazarr languages + default profile. Kept non-fatal on strict
-  // read-validation rejects so zero POSTs are made without aborting the rest
-  // of the install or skipping legacy confirmation below.
+  // Step 12b2: Bazarr languages + default profile. Only schema/payload read
+  // validation errors are non-fatal (protecting existing settings with zero
+  // POSTs); authentication, readiness, network, and POST failures still fail
+  // the install loudly.
   if (has("bazarr")) {
     await runStep("Configuring Bazarr languages and profile", onStep, log, async () => {
       try {
@@ -808,10 +807,14 @@ export async function runInstall(
           languages: state.subtitle_languages,
         });
       } catch (err) {
-        log.warn(
-          "bazarr-languages",
-          `skipped language/profile update (existing settings untouched): ${(err as Error).message}`,
-        );
+        if (err instanceof BazarrSettingsReadValidationError) {
+          log.warn(
+            "bazarr-languages",
+            `skipped language/profile update (existing settings untouched): ${err.message}`,
+          );
+          return;
+        }
+        throw err;
       }
     });
 
@@ -824,11 +827,23 @@ export async function runInstall(
             pollIntervalMs: d.legacyConfirmIntervalMs,
             log: (m) => log.info("bazarr-migration", m),
           });
-          if (confirmRes === "confirmed" || confirmRes === "none") {
+          let shouldClear = confirmRes === "confirmed";
+          if (confirmRes === "none") {
+            if (legacyRemovedAtMs === null) {
+              shouldClear = true;
+            } else {
+              const startedAtMs = await getBazarrContainerStartedAtMs(installDir, d.execFn);
+              shouldClear = startedAtMs !== null && startedAtMs >= legacyRemovedAtMs;
+            }
+          }
+          if (shouldClear) {
             legacyConfirmPending = false;
             const { bazarr_legacy_translator_confirm_pending: _cleared, ...restState } = state;
             writeState(installDir, {
               ...restState,
+              ...(bazarrProvidersProvisioned
+                ? { bazarr_providers_provisioned: bazarrProvidersProvisioned }
+                : {}),
               api_keys: apiKeys,
               secrets,
               install_started_at: installStartedAt,
@@ -861,13 +876,15 @@ export async function runInstall(
       Boolean(state.install_completed_at) || bazarrConfigMerged ? "update" : "install";
     await runStep("Installing Bazarr subtitle providers (Provider Hub)", onStep, log, async () => {
       try {
-        await configureBazarrProviderHub({
+        const hubRes = await configureBazarrProviderHub({
           apiKey: apiKeys["bazarr"] ?? "",
           mode: hubMode,
+          previouslyProvisioned: bazarrProvidersProvisioned,
           username: state.admin.username,
           password: adminPassword,
           log: (m) => log.info("provider-hub", m),
         });
+        bazarrProvidersProvisioned = hubRes.provisioned;
       } catch (err) {
         log.warn("provider-hub", `skipped: ${(err as Error).message}`);
       }
@@ -1032,6 +1049,9 @@ export async function runInstall(
     const finalState: State = {
       ...baseState,
       ...(legacyConfirmPending ? { bazarr_legacy_translator_confirm_pending: true } : {}),
+      ...(bazarrProvidersProvisioned
+        ? { bazarr_providers_provisioned: bazarrProvidersProvisioned }
+        : {}),
       api_keys: apiKeys,
       secrets,
       install_started_at: installStartedAt,

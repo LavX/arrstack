@@ -110,9 +110,20 @@ export async function waitForBazarrApiReady(
   );
 }
 
+export class BazarrSettingsReadValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "BazarrSettingsReadValidationError";
+  }
+}
+
+function isValidStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
 // Fail closed: POST /api/system/settings deletes any language profile omitted
-// from languages-profiles and replaces each profile's items list. Never fall
-// back to [] on a failed, non-200, or malformed read.
+// from languages-profiles and overwrites each profile's items and filter
+// fields. Never fall back to defaults on a failed, non-200, or malformed read.
 async function fetchExistingProfiles(
   base: string,
   apiKey: string,
@@ -129,14 +140,14 @@ async function fetchExistingProfiles(
   }
   const body = (await res.json()) as unknown;
   if (!Array.isArray(body)) {
-    throw new Error(
+    throw new BazarrSettingsReadValidationError(
       "Unexpected response from /api/system/languages/profiles (expected array); aborting settings update.",
     );
   }
   const seenIds = new Set<number>();
   for (const row of body) {
     if (!row || typeof row !== "object" || Array.isArray(row)) {
-      throw new Error(
+      throw new BazarrSettingsReadValidationError(
         "Malformed profile entry in /api/system/languages/profiles; aborting settings update.",
       );
     }
@@ -146,29 +157,72 @@ async function fetchExistingProfiles(
       !Number.isInteger(p.profileId) ||
       !Number.isFinite(p.profileId)
     ) {
-      throw new Error(
+      throw new BazarrSettingsReadValidationError(
         "Malformed profileId in /api/system/languages/profiles; aborting settings update.",
       );
     }
     if (seenIds.has(p.profileId)) {
-      throw new Error(
+      throw new BazarrSettingsReadValidationError(
         `Duplicate profileId ${p.profileId} in /api/system/languages/profiles; aborting settings update.`,
       );
     }
     seenIds.add(p.profileId);
     if (typeof p.name !== "string" || p.name.trim().length === 0) {
-      throw new Error(
+      throw new BazarrSettingsReadValidationError(
         `Malformed profile name for profileId ${p.profileId} in /api/system/languages/profiles; aborting settings update.`,
       );
     }
+    // Validate every destructive round-trip field required by POST /api/system/settings.
+    if (
+      !Object.prototype.hasOwnProperty.call(p, "cutoff") ||
+      (p.cutoff !== null && (typeof p.cutoff !== "number" || !Number.isInteger(p.cutoff)))
+    ) {
+      throw new BazarrSettingsReadValidationError(
+        `Malformed profile cutoff for profileId ${p.profileId} in /api/system/languages/profiles; aborting settings update.`,
+      );
+    }
+    if (
+      !Object.prototype.hasOwnProperty.call(p, "mustContain") ||
+      !isValidStringArray(p.mustContain)
+    ) {
+      throw new BazarrSettingsReadValidationError(
+        `Malformed profile mustContain for profileId ${p.profileId} in /api/system/languages/profiles; aborting settings update.`,
+      );
+    }
+    if (
+      !Object.prototype.hasOwnProperty.call(p, "mustNotContain") ||
+      !isValidStringArray(p.mustNotContain)
+    ) {
+      throw new BazarrSettingsReadValidationError(
+        `Malformed profile mustNotContain for profileId ${p.profileId} in /api/system/languages/profiles; aborting settings update.`,
+      );
+    }
+    if (
+      !Object.prototype.hasOwnProperty.call(p, "originalFormat") ||
+      (p.originalFormat !== null &&
+        typeof p.originalFormat !== "boolean" &&
+        (typeof p.originalFormat !== "number" || !Number.isInteger(p.originalFormat)))
+    ) {
+      throw new BazarrSettingsReadValidationError(
+        `Malformed profile originalFormat for profileId ${p.profileId} in /api/system/languages/profiles; aborting settings update.`,
+      );
+    }
+    if (
+      !Object.prototype.hasOwnProperty.call(p, "tag") ||
+      (p.tag !== null && typeof p.tag !== "string")
+    ) {
+      throw new BazarrSettingsReadValidationError(
+        `Malformed profile tag for profileId ${p.profileId} in /api/system/languages/profiles; aborting settings update.`,
+      );
+    }
     if (!Array.isArray(p.items)) {
-      throw new Error(
+      throw new BazarrSettingsReadValidationError(
         `Malformed profile items for profileId ${p.profileId} in /api/system/languages/profiles; aborting settings update.`,
       );
     }
     for (const item of p.items) {
       if (!item || typeof item !== "object" || Array.isArray(item)) {
-        throw new Error(
+        throw new BazarrSettingsReadValidationError(
           `Malformed profile item in profileId ${p.profileId}; aborting settings update.`,
         );
       }
@@ -179,7 +233,7 @@ async function fetchExistingProfiles(
         typeof it.language !== "string" ||
         it.language.trim().length === 0
       ) {
-        throw new Error(
+        throw new BazarrSettingsReadValidationError(
           `Malformed profile item fields in profileId ${p.profileId}; aborting settings update.`,
         );
       }
@@ -206,14 +260,14 @@ async function fetchExistingEnabledLanguages(
   }
   const body = (await res.json()) as unknown;
   if (!Array.isArray(body)) {
-    throw new Error(
+    throw new BazarrSettingsReadValidationError(
       "Unexpected response from /api/system/languages (expected array); aborting settings update.",
     );
   }
   const codes: string[] = [];
   for (const row of body) {
     if (!row || typeof row !== "object" || Array.isArray(row)) {
-      throw new Error(
+      throw new BazarrSettingsReadValidationError(
         "Malformed language entry in /api/system/languages; aborting settings update.",
       );
     }
@@ -223,7 +277,7 @@ async function fetchExistingEnabledLanguages(
       r.code2.trim().length === 0 ||
       typeof r.enabled !== "boolean"
     ) {
-      throw new Error(
+      throw new BazarrSettingsReadValidationError(
         "Malformed language entry fields in /api/system/languages; aborting settings update.",
       );
     }
@@ -409,11 +463,22 @@ export async function confirmLegacyTranslatorStopped(
   if (deadline === null) {
     notice = await findLegacyTranslatorNotice(base, opts.apiKey, REQ_TIMEOUT_MS);
   } else {
+    // Reserve up to 6s inside the total deadline for the confirmation POST
+    // (Bazarr+'s confirm() probes the sidecar for up to 5s) so a late notice
+    // never starves the POST while keeping total runtime within pollTimeoutMs.
+    const postReserveMs = Math.min(6_000, Math.floor(pollTimeoutMs / 2));
+    const pollStopAt = deadline - postReserveMs;
     let lastError: Error | null = null;
-    let sawCleanEmpty = false;
+    let hadReadError = false;
+    let attempt = 0;
+
     while (!notice) {
-      const remaining = deadline - Date.now();
+      const now = Date.now();
+      const budgetUntil = attempt === 0 ? deadline : pollStopAt;
+      const remaining = budgetUntil - now;
       if (remaining <= 0) break;
+      attempt += 1;
+
       try {
         notice = await findLegacyTranslatorNotice(
           base,
@@ -421,22 +486,23 @@ export async function confirmLegacyTranslatorStopped(
           Math.min(REQ_TIMEOUT_MS, remaining),
         );
         if (notice) break;
-        sawCleanEmpty = true;
-        lastError = null;
       } catch (err) {
         const e = err instanceof Error ? err : new Error(String(err));
         // Fail fast on authentication errors rather than spinning until deadline.
         if (/\bHTTP (401|403)\b/.test(e.message)) {
           throw e;
         }
+        hadReadError = true;
         lastError = e;
       }
-      const sleepMs = Math.min(pollIntervalMs, deadline - Date.now());
+      const sleepMs = Math.min(pollIntervalMs, pollStopAt - Date.now());
       if (sleepMs <= 0) break;
       await new Promise((r) => setTimeout(r, sleepMs));
     }
-    if (!notice && lastError && !sawCleanEmpty) {
-      throw lastError;
+    // Require an uninterrupted clean polling window before returning "none"
+    // so callers never clear a pending flag after transient 5xx/network errors.
+    if (!notice && hadReadError) {
+      throw lastError ?? new Error("Bazarr announcement polling failed during confirmation window");
     }
   }
   if (!notice) return "none";

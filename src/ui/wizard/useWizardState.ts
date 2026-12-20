@@ -207,6 +207,9 @@ export function buildStateFromWizard(
     ...(existing?.bazarr_legacy_translator_confirm_pending
       ? { bazarr_legacy_translator_confirm_pending: true }
       : {}),
+    ...(existing?.bazarr_providers_provisioned
+      ? { bazarr_providers_provisioned: [...existing.bazarr_providers_provisioned] }
+      : {}),
     api_keys: apiKeys,
     // Carry persisted long-lived secrets forward so reconfigure/resume doesn't
     // rotate the Bazarr/translator AES key or the Flask secret. install.ts

@@ -1,9 +1,8 @@
 import { test, expect, afterEach } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runUpdate, type UpdateDeps } from "../../src/usecase/update.js";
-import { normalizeComposeProjectName } from "../../src/wiring/bazarr-legacy.js";
 import { writeState, readState } from "../../src/state/store.js";
 import type { State } from "../../src/state/schema.js";
 
@@ -444,12 +443,14 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verifie
       },
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
         if (argv[1] === "ps" && argv.includes("label=com.docker.compose.service=ai-subtitle-translator") && !upRan) {
-          const proj = normalizeComposeProjectName(basename(ownedDir));
           return {
             ok: true,
             code: 0,
-            stdout: `ctr-legacy-1\t${proj}\tai-subtitle-translator\t${ownedDir}\n`,
+            stdout: `ctr-legacy-1\tarrstack\tai-subtitle-translator\t${ownedDir}\n`,
             stderr: "",
           };
         }
@@ -535,12 +536,14 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verifie
       },
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
         if (argv[1] === "ps" && argv.includes("label=com.docker.compose.service=ai-subtitle-translator") && !retryUpRan) {
-          const proj = normalizeComposeProjectName(basename(retryDir));
           return {
             ok: true,
             code: 0,
-            stdout: `ctr-retry-1\t${proj}\tai-subtitle-translator\t${retryDir}\n`,
+            stdout: `ctr-retry-1\tarrstack\tai-subtitle-translator\t${retryDir}\n`,
             stderr: "",
           };
         }

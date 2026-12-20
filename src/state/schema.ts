@@ -67,6 +67,11 @@ export const StateSchema = z.object({
   // legacy-translator-stopped announcement. Preserves retry authorization if
   // the initial confirmation attempt fails (e.g. slow first boot or 401/5xx).
   bazarr_legacy_translator_confirm_pending: z.boolean().optional(),
+  // Default Bazarr+ Subtitle Hub provider IDs that arrstack has already
+  // provisioned for this install. Bazarr+ deletes installation rows after
+  // removal completes, so update/reconfigure uses this list to avoid
+  // silently reinstalling providers the user deliberately removed.
+  bazarr_providers_provisioned: z.array(z.string()).optional(),
   api_keys: z.record(z.string(), z.string()),
   // Long-lived generated secrets that are NOT service API keys but must still
   // survive reconfigure/resume. Rotating the Flask secret would invalidate all

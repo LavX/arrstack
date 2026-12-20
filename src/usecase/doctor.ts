@@ -175,12 +175,24 @@ export async function runDoctor(installDir: string): Promise<void> {
   if (state.services_enabled.includes("bazarr")) {
     const checkOci = Boolean(state.bazarr_managed_containers);
     const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
-    const liveBazarrApiKey = existsSync(bazarrConfigPath)
-      ? readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"))
-      : undefined;
+    let liveBazarrApiKey: string | undefined;
+    let bazarrConfigReadError: string | undefined;
+    if (existsSync(bazarrConfigPath)) {
+      try {
+        liveBazarrApiKey = readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"));
+      } catch (err: any) {
+        bazarrConfigReadError = err?.message ?? String(err);
+      }
+    }
     const bazarrApiKey = liveBazarrApiKey ?? state.api_keys["bazarr"];
-    if (checkOci || bazarrApiKey) {
+    if (checkOci || bazarrApiKey || bazarrConfigReadError) {
       section("Bazarr+ runtime");
+    }
+    if (bazarrConfigReadError) {
+      warn(
+        "Bazarr+ config",
+        `could not read ${bazarrConfigPath} (${bazarrConfigReadError}); falling back to stored API key`,
+      );
     }
     if (checkOci) {
       const ping = await exec(

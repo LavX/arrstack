@@ -1,6 +1,5 @@
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
-import YAML from "yaml";
+import { existsSync, realpathSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { exec, type ExecResult } from "../lib/exec.js";
 
 export type LegacyExecFn = (
@@ -10,18 +9,9 @@ export type LegacyExecFn = (
 
 export interface LegacyTranslatorOwnershipSnapshot {
   ok: boolean;
+  projectName: string | null;
   containerIds: string[];
   error?: string;
-}
-
-// Match Docker Compose's NormalizeName rule: lowercase, strip non-[a-z0-9_-],
-// strip leading non-[a-z0-9].
-export function normalizeComposeProjectName(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]/g, "")
-    .replace(/^[^a-z0-9]+/, "");
 }
 
 function acceptedWorkingDirs(installDir: string): Set<string> {
@@ -36,53 +26,58 @@ function acceptedWorkingDirs(installDir: string): Set<string> {
   return dirs;
 }
 
-// Resolve the exact Compose project name(s) that `docker compose -f <installDir>/docker-compose.yml`
-// operates under:
-// 1. COMPOSE_PROJECT_NAME env var if set
-// 2. top-level `name:` in docker-compose.yml if present
-// 3. normalized basename of installDir (and its realpath if symlinked)
-export function resolveExpectedComposeProjects(installDir: string): Set<string> {
-  const envName = process.env.COMPOSE_PROJECT_NAME?.trim();
-  if (envName) {
-    const normalized = normalizeComposeProjectName(envName);
-    return normalized ? new Set([normalized]) : new Set();
+// Resolve the SINGLE authoritative Compose project name directly from Docker
+// Compose (`docker compose -f <file> config --format json`), incorporating
+// .env overrides, COMPOSE_PROJECT_NAME, interpolated top-level `name:`, and
+// Compose's own directory resolution. Fails closed if Compose cannot resolve it.
+export async function resolveComposeProjectName(
+  installDir: string,
+  execFn: LegacyExecFn = exec,
+): Promise<{ ok: true; name: string } | { ok: false; error: string }> {
+  const composeFile = join(installDir, "docker-compose.yml");
+  if (!existsSync(composeFile)) {
+    return { ok: false, error: `compose file not found at ${composeFile}` };
   }
-
-  const composePath = join(installDir, "docker-compose.yml");
-  if (existsSync(composePath)) {
-    try {
-      const parsed = YAML.parse(readFileSync(composePath, "utf-8")) as { name?: unknown } | null;
-      if (typeof parsed?.name === "string" && parsed.name.trim()) {
-        const normalized = normalizeComposeProjectName(parsed.name);
-        if (normalized) return new Set([normalized]);
-      }
-    } catch {
-      // Fall back to directory-derived name if compose YAML cannot be parsed.
+  const res = await execFn(
+    ["docker", "compose", "-f", composeFile, "config", "--format", "json"],
+    { timeoutMs: 15_000 },
+  );
+  if (!res.ok) {
+    return {
+      ok: false,
+      error: res.stderr.trim() || `docker compose config exited with ${res.code}`,
+    };
+  }
+  try {
+    const parsed = JSON.parse(res.stdout) as { name?: unknown };
+    const name = typeof parsed?.name === "string" ? parsed.name.trim() : "";
+    if (!name) {
+      return { ok: false, error: "docker compose config output did not contain a project name" };
     }
+    return { ok: true, name };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `could not parse docker compose config JSON: ${(err as Error).message}`,
+    };
   }
-
-  const names = new Set<string>();
-  for (const dir of acceptedWorkingDirs(installDir)) {
-    const normalized = normalizeComposeProjectName(basename(dir));
-    if (normalized) names.add(normalized);
-  }
-  return names;
 }
 
-// Capture containers currently owned by THIS Compose project for the retired
-// ai-subtitle-translator service. Requires non-empty container ID, exact
-// Compose project name match, exact service label ("ai-subtitle-translator"),
-// and Compose project working_dir matching this installDir.
+// Capture containers currently owned by THIS exact Compose project for the
+// retired ai-subtitle-translator service. Requires exact Compose project name
+// equality (from `docker compose config --format json`), exact service label
+// ("ai-subtitle-translator"), and Compose working_dir matching installDir.
 export async function captureOwnedLegacyTranslatorContainers(
   installDir: string,
   execFn: LegacyExecFn = exec,
 ): Promise<LegacyTranslatorOwnershipSnapshot> {
-  const expectedProjects = resolveExpectedComposeProjects(installDir);
-  if (expectedProjects.size === 0) {
+  const proj = await resolveComposeProjectName(installDir, execFn);
+  if (!proj.ok) {
     return {
       ok: false,
+      projectName: null,
       containerIds: [],
-      error: `could not determine Compose project name for ${installDir}`,
+      error: proj.error,
     };
   }
 
@@ -93,6 +88,8 @@ export async function captureOwnedLegacyTranslatorContainers(
       "-a",
       "--no-trunc",
       "--filter",
+      `label=com.docker.compose.project=${proj.name}`,
+      "--filter",
       "label=com.docker.compose.service=ai-subtitle-translator",
       "--format",
       '{{.ID}}\t{{.Label "com.docker.compose.project"}}\t{{.Label "com.docker.compose.service"}}\t{{.Label "com.docker.compose.project.working_dir"}}',
@@ -102,6 +99,7 @@ export async function captureOwnedLegacyTranslatorContainers(
   if (!res.ok) {
     return {
       ok: false,
+      projectName: proj.name,
       containerIds: [],
       error: res.stderr.trim() || `docker ps exited with ${res.code}`,
     };
@@ -117,7 +115,7 @@ export async function captureOwnedLegacyTranslatorContainers(
     const [id, project, service, workingDir] = parts.map((p) => p.trim());
     if (
       !id ||
-      !expectedProjects.has(project) ||
+      project !== proj.name ||
       service !== "ai-subtitle-translator" ||
       !workingDir
     ) {
@@ -129,12 +127,12 @@ export async function captureOwnedLegacyTranslatorContainers(
       containerIds.push(id);
     }
   }
-  return { ok: true, containerIds };
+  return { ok: true, projectName: proj.name, containerIds };
 }
 
 // Verify after `docker compose up -d --remove-orphans` that every captured
 // legacy translator container ID was actually removed AND no container for
-// this Compose project's ai-subtitle-translator service remains.
+// this exact Compose project's ai-subtitle-translator service remains.
 export async function verifyLegacyTranslatorContainersRemoved(
   installDir: string,
   capturedIds: string[],
@@ -158,4 +156,25 @@ export async function verifyLegacyTranslatorContainersRemoved(
   }
 
   return true;
+}
+
+// Inspect the bazarr container's StartedAt timestamp (ms since epoch) if available.
+export async function getBazarrContainerStartedAtMs(
+  installDir: string,
+  execFn: LegacyExecFn = exec,
+): Promise<number | null> {
+  const composeFile = join(installDir, "docker-compose.yml");
+  const cidRes = await execFn(
+    ["docker", "compose", "-f", composeFile, "ps", "-q", "bazarr"],
+    { timeoutMs: 15_000 },
+  );
+  const cid = cidRes.ok ? cidRes.stdout.trim() : "";
+  if (!cid) return null;
+  const inspectRes = await execFn(
+    ["docker", "inspect", "--format", "{{.State.StartedAt}}", cid],
+    { timeoutMs: 15_000 },
+  );
+  if (!inspectRes.ok) return null;
+  const parsed = Date.parse(inspectRes.stdout.trim());
+  return Number.isFinite(parsed) ? parsed : null;
 }

@@ -414,11 +414,13 @@ describe("buildStateFromWizard", () => {
     expect(withoutBazarr.services_enabled).not.toContain("bazarr-docker-proxy");
   });
 
-  test("preserves bazarr_legacy_translator_confirm_pending across wizard reconfigure", () => {
+  test("preserves bazarr_legacy_translator_confirm_pending and bazarr_providers_provisioned across wizard reconfigure", () => {
     const existing = buildStateFromWizard(makeWizardState());
     existing.bazarr_legacy_translator_confirm_pending = true;
+    existing.bazarr_providers_provisioned = ["opensubtitles", "addic7ed"];
     const rebuilt = buildStateFromWizard(makeWizardState(), existing);
     expect(rebuilt.bazarr_legacy_translator_confirm_pending).toBe(true);
+    expect(rebuilt.bazarr_providers_provisioned).toEqual(["opensubtitles", "addic7ed"]);
   });
 
   test("installer_version is a non-empty string", () => {

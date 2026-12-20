@@ -20,7 +20,10 @@ function fakeCatalog(opts: { canonical?: boolean } = {}) {
             trusted: true,
             manifest: { provider_id: id },
           }
-        : { provider_id: id, manifest: { provider_id: id } },
+        : {
+            provider_id: id,
+            manifest: { provider_id: id, source: { id: "official", trusted: true } },
+          },
     ),
   };
 }
@@ -181,19 +184,26 @@ describe("providerHubTargets", () => {
 });
 
 describe("selectCatalogEntries", () => {
-  test("strictly prefers source='official' over trusted third-party catalogs and skips blocked entries", () => {
+  test("requires explicitly trusted official entries and excludes community, untrusted, and blocked entries", () => {
     const selected = selectCatalogEntries([
       { source: "official", provider_id: "opensubtitles", version: "0.1.17", trusted: true },
       { source: "trusted-third-party", provider_id: "opensubtitles", version: "9.9.9", trusted: true },
       { source: "community-fork", provider_id: "opensubtitles", version: "10.0.0", trusted: false },
       { source: "official", provider_id: "addic7ed", version: "0.2.0", trusted: true, blocked_reason: "revoked" },
       { source: "official", provider_id: "addic7ed", version: "0.1.7", trusted: true },
-      { source: "official", provider_id: "yifysubtitles", version: "0.1.6", compatible: false },
+      { source: "official", provider_id: "yifysubtitles", version: "0.1.6", trusted: true, compatible: false },
+      // Untrusted-only entry must never be eligible.
+      { source: "community", provider_id: "embeddedsubtitles", version: "2.0.0", trusted: false },
+      // Blocked official entry with untrusted alternative must leave provider unselectable.
+      { source: "official", provider_id: "opensubtitlescom", version: "1.0.0", trusted: true, blocked: true },
+      { source: "community", provider_id: "opensubtitlescom", version: "1.1.0", trusted: false },
     ]);
     expect(selected.get("opensubtitles")?.source).toBe("official");
     expect(selected.get("opensubtitles")?.version).toBe("0.1.17");
     expect(selected.get("addic7ed")?.version).toBe("0.1.7");
     expect(selected.get("yifysubtitles")).toBeUndefined();
+    expect(selected.get("embeddedsubtitles")).toBeUndefined();
+    expect(selected.get("opensubtitlescom")).toBeUndefined();
   });
 });
 
@@ -601,6 +611,81 @@ describe("configureBazarrProviderHub", () => {
     }
   });
 
+  test("does NOT reinstall a previously provisioned provider after user removes it and Bazarr+ deletes its row", async () => {
+    // 1. Initial install provisions all 5 defaults.
+    const { fetchFn, calls, rows } = makeStatefulFetch({ authMode: "none" });
+    globalThis.fetch = fetchFn as any;
+
+    const first = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "install",
+      base: "http://bz.test",
+      pollTimeoutMs: 500,
+      pollIntervalMs: 5,
+    });
+    expect(first.provisioned).toEqual(expect.arrayContaining(IDS));
+
+    // 2. User removes addic7ed and restarts Bazarr+, which deletes the row completely.
+    rows.delete("addic7ed");
+    const callsBeforeUpdate = calls.length;
+
+    // 3. Subsequent update passes previouslyProvisioned -> must NOT reinstall addic7ed!
+    const second = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: first.provisioned,
+      base: "http://bz.test",
+      pollTimeoutMs: 500,
+      pollIntervalMs: 5,
+    });
+    const updateCalls = calls.slice(callsBeforeUpdate);
+    expect(updateCalls.filter((c) => c.method === "POST" || c.method === "PATCH")).toHaveLength(0);
+    expect(rows.has("addic7ed")).toBe(false);
+    expect(second.provisioned).toContain("addic7ed");
+  });
+
+  test("refuses unattended installation when catalog only has untrusted or blocked official entries", async () => {
+    const mutations: string[] = [];
+    const logs: string[] = [];
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) {
+        return new Response(
+          JSON.stringify({
+            entries: [
+              // Untrusted-only community entry.
+              { source: "community", provider_id: "opensubtitles", version: "1.0.0", trusted: false },
+              // Blocked official entry + untrusted alternative.
+              { source: "official", provider_id: "addic7ed", version: "1.0.0", trusted: true, blocked: true },
+              { source: "community", provider_id: "addic7ed", version: "1.1.0", trusted: false },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      if (init.method === "POST" || init.method === "PATCH") {
+        mutations.push(`${init.method} ${u}`);
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "install",
+      username: "admin",
+      password: "pw",
+      base: "http://bz.test",
+      log: (m) => logs.push(m),
+    });
+
+    expect(mutations).toHaveLength(0);
+    expect(logs.some((l) => l.includes("no eligible official catalog entry"))).toBe(true);
+  });
+
   test("falls back to { manifest } payload for older catalogs lacking source/version", async () => {
     const { fetchFn, calls } = makeStatefulFetch({ canonicalCatalog: false, authMode: "none" });
     globalThis.fetch = fetchFn as any;
@@ -614,7 +699,9 @@ describe("configureBazarrProviderHub", () => {
 
     const installs = calls.filter((c) => c.method === "POST" && c.url.endsWith("/installations"));
     expect(installs).toHaveLength(5);
-    expect(installs[0].body).toEqual({ manifest: { provider_id: "opensubtitles" } });
+    expect(installs[0].body).toEqual({
+      manifest: { provider_id: "opensubtitles", source: { id: "official", trusted: true } },
+    });
   });
 
   test("a per-provider failure warns and does not throw", async () => {
@@ -630,7 +717,7 @@ describe("configureBazarrProviderHub", () => {
         pollIntervalMs: 5,
         log: (m) => warnings.push(m),
       }),
-    ).resolves.toBeUndefined();
+    ).resolves.toEqual({ provisioned: [] });
     expect(warnings.some((w) => w.toLowerCase().includes("opensubtitles"))).toBe(true);
     expect(warnings.length).toBeGreaterThanOrEqual(5);
   });

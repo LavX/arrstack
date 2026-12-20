@@ -26,6 +26,7 @@ import {
 } from "../wiring/bazarr.js";
 import {
   captureOwnedLegacyTranslatorContainers,
+  getBazarrContainerStartedAtMs,
   verifyLegacyTranslatorContainersRemoved,
 } from "../wiring/bazarr-legacy.js";
 import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
@@ -115,11 +116,18 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     const prevCaddyExisted = existsSync(caddyfilePath);
     const prevCompose = prevComposeExisted ? readFileSync(composeFile, "utf-8") : null;
     const prevCaddy = prevCaddyExisted ? readFileSync(caddyfilePath, "utf-8") : null;
-    // Capture any plaintext rotated Bazarr API key BEFORE `docker compose up`
-    // starts Bazarr+ 2.8+, which encrypts auth.apikey to enc:v1:... on boot.
-    const preDeployBazarrApiKey = existsSync(bazarrConfigPath)
-      ? readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"))
-      : undefined;
+    // Capture any live Bazarr API key (plaintext or Fernet-encrypted) BEFORE
+    // `docker compose up` starts Bazarr+ 2.8+. Guard against 0600 EACCES.
+    let preDeployBazarrApiKey: string | undefined;
+    if (existsSync(bazarrConfigPath)) {
+      try {
+        preDeployBazarrApiKey = readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"));
+      } catch (err: any) {
+        logAndEcho(
+          `[update]   warning: could not read ${bazarrConfigPath} (${err?.message ?? err}); using stored API key`,
+        );
+      }
+    }
     // Capture pre-deploy container ownership proof for ai-subtitle-translator
     // before `up -d --remove-orphans` removes it.
     const preLegacy = await captureOwnedLegacyTranslatorContainers(installDir, d.execFn);
@@ -201,12 +209,16 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       throw err;
     }
 
-    // Sync rotated plaintext Bazarr API key from config.yaml if present. Prefer
-    // a post-deploy plaintext value, falling back to the pre-deploy plaintext
-    // capture if Bazarr+ 2.8+ encrypted the file on startup during `up -d`.
-    const postDeployBazarrApiKey = existsSync(bazarrConfigPath)
-      ? readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"))
-      : undefined;
+    // Sync rotated Bazarr API key from config.yaml if readable. Prefer a
+    // post-deploy value, falling back to the pre-deploy capture.
+    let postDeployBazarrApiKey: string | undefined;
+    if (existsSync(bazarrConfigPath)) {
+      try {
+        postDeployBazarrApiKey = readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"));
+      } catch {
+        // Already warned pre-deploy if unreadable.
+      }
+    }
     const liveBazarrApiKey = postDeployBazarrApiKey ?? preDeployBazarrApiKey;
     let activeState = reconciled.state;
     let stateNeedsWrite = reconciled.changed;
@@ -228,6 +240,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
         preLegacy.containerIds,
         d.execFn,
       ));
+    const legacyRemovedAtMs = removedOwnedLegacy ? d.now() : null;
     let legacyConfirmPending =
       Boolean(activeState.bazarr_legacy_translator_confirm_pending) || removedOwnedLegacy;
     if (legacyConfirmPending && !activeState.bazarr_legacy_translator_confirm_pending) {
@@ -284,13 +297,28 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       const creds = readAdminCredentials(installDir);
       const bazarrApiKey = activeState.api_keys["bazarr"] ?? "";
       try {
-        await configureBazarrProviderHub({
+        const hubRes = await configureBazarrProviderHub({
           apiKey: bazarrApiKey,
           mode: "update",
+          previouslyProvisioned: activeState.bazarr_providers_provisioned,
           username: creds?.username ?? activeState.admin.username,
           password: creds?.password,
           log: (m) => logAndEcho(`[update]   ${m}`),
         });
+        const prevList = activeState.bazarr_providers_provisioned ?? [];
+        const changedList =
+          hubRes.provisioned.length !== prevList.length ||
+          hubRes.provisioned.some((id, i) => prevList[i] !== id);
+        if (changedList) {
+          activeState = {
+            ...activeState,
+            bazarr_providers_provisioned: hubRes.provisioned,
+          };
+          writeState(installDir, {
+            ...activeState,
+            last_updated_at: new Date().toISOString(),
+          });
+        }
       } catch (err) {
         logAndEcho(`[update]   Provider Hub wiring skipped: ${(err as Error).message}`);
       }
@@ -302,7 +330,16 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
             pollIntervalMs: d.legacyConfirmIntervalMs,
             log: (m) => logAndEcho(`[update]   ${m}`),
           });
-          if (confirmRes === "confirmed" || confirmRes === "none") {
+          let shouldClear = confirmRes === "confirmed";
+          if (confirmRes === "none") {
+            if (legacyRemovedAtMs === null) {
+              shouldClear = true;
+            } else {
+              const startedAtMs = await getBazarrContainerStartedAtMs(installDir, d.execFn);
+              shouldClear = startedAtMs !== null && startedAtMs >= legacyRemovedAtMs;
+            }
+          }
+          if (shouldClear) {
             const { bazarr_legacy_translator_confirm_pending: _cleared, ...rest } = activeState;
             activeState = rest;
             legacyConfirmPending = false;

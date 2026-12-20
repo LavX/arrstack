@@ -1,6 +1,6 @@
 import { describe, test, expect, afterEach } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   getHostIp,
@@ -11,7 +11,6 @@ import {
   type StepUpdate,
 } from "../../src/usecase/install.js";
 import { readState } from "../../src/state/store.js";
-import { normalizeComposeProjectName } from "../../src/wiring/bazarr-legacy.js";
 import type { State } from "../../src/state/schema.js";
 
 // Import the unexported runStep via a local re-implementation for isolation
@@ -494,7 +493,6 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
 
     const dockerCalls: string[][] = [];
     let upRan = false;
-    const expectedProj = normalizeComposeProjectName(basename(installDir));
     const deps: Partial<InstallDeps> = {
       getHostIpFn: async () => "127.0.0.1",
       waitForHealthFn: async () => {},
@@ -504,6 +502,9 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
         dockerCalls.push(argv);
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
         if (argv.includes("up")) {
           upRan = true;
           return { ok: true, code: 0, stdout: "", stderr: "" };
@@ -512,7 +513,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           return {
             ok: true,
             code: 0,
-            stdout: `old-sidecar\t${expectedProj}\tai-subtitle-translator\t${installDir}\n`,
+            stdout: `old-sidecar\tarrstack\tai-subtitle-translator\t${installDir}\n`,
             stderr: "",
           };
         }
@@ -563,5 +564,32 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
     });
     expect(readState(installDir)?.bazarr_legacy_translator_confirm_pending).toBeUndefined();
+  });
+
+  test("runInstall still rejects loudly on HTTP 401 in Bazarr language step (does not swallow auth errors)", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
+    dirs.push(installDir, storageDir);
+
+    globalThis.fetch = (async (url: any) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    const deps: Partial<InstallDeps> = {
+      getHostIpFn: async () => "127.0.0.1",
+      waitForHealthFn: async () => {},
+      legacyConfirmTimeoutMs: 20,
+      legacyConfirmIntervalMs: 5,
+      bazarrPingWaitMs: 20,
+      execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+    };
+
+    await expect(
+      runInstall(makeState(installDir, storageDir), "AdminPass123!", () => {}, deps),
+    ).rejects.toThrow(/3 consecutive HTTP 401/);
   });
 });

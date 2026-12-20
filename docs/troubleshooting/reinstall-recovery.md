@@ -189,11 +189,12 @@ Note that `arrstack install --fresh` refuses to purge when an existing `state.js
   # 3. Inspect state.json to confirm media is NOT under ~/arrstack/config/ or ~/arrstack/caddy/
   cat "$INSTALL_DIR/state.json"
 
-  # 4. Create the unique backup dir inside the guarded block, copy, and verify recursively
+  # 4. Create the unique backup dir inside the guarded block, copy (with sudo for root-owned Caddy state), and verify recursively
   BACKUP_DIR=$(mktemp -d "$HOME/arrstack-recovery-$(date +%Y%m%d-%H%M%S)-XXXXXX")
-  cp -a "$INSTALL_DIR/config" "${BACKUP_DIR:?}/config"
+  sudo cp -a "$INSTALL_DIR/config" "${BACKUP_DIR:?}/config"
   cp "$INSTALL_DIR/state.json" "${BACKUP_DIR:?}/state.json.broken"
-  diff -rq "$INSTALL_DIR/config" "${BACKUP_DIR:?}/config"
+  cmp -s "$INSTALL_DIR/state.json" "${BACKUP_DIR:?}/state.json.broken"
+  sudo diff -rq "$INSTALL_DIR/config" "${BACKUP_DIR:?}/config"
   touch "${BACKUP_DIR:?}/.verified"
   echo "Verified backup in: $BACKUP_DIR"
 )
@@ -230,16 +231,22 @@ Your media is untouched, so libraries re-scan without data loss.
 
 ### Wrong install dir picked during wizard
 
-You accepted `~/arrstack` but meant `/srv/arrstack`. Note that the wizard's default media directory is `~/arrstack/data`, so **do not run `rm -rf ~/arrstack`** before checking or moving your media! The guarded subshell below refuses an existing non-empty destination BEFORE touching anything, uses `arrstack uninstall` (which enforces Compose project ownership checks), backs up `config/` into a unique `mktemp -d` directory, verifies the copy with `diff -rq`, and ONLY runs `arrstack uninstall --purge` and the new install if every preceding step succeeds:
+You accepted `~/arrstack` but meant `/srv/arrstack`. Note that the wizard's default media directory is `~/arrstack/data`, so **do not run `rm -rf ~/arrstack`** before checking or moving your media! The guarded subshell below refuses symlink, non-directory, unreadable, or non-empty destinations BEFORE touching anything, uses `arrstack uninstall` (which enforces Compose project ownership checks), backs up and verifies `state.json`, `admin.txt`, and `config/` (using `sudo` for root-owned Caddy state) into a unique `mktemp -d` directory, and ONLY runs `arrstack uninstall --purge` and the new install if every preceding step succeeds:
 
 ```bash
 (
   set -euo pipefail
+  DEST=/srv/arrstack
 
-  # 1. Refuse an existing non-empty destination BEFORE modifying the current stack
-  if [ -d /srv/arrstack ] && [ -n "$(ls -A /srv/arrstack)" ]; then
-    echo "Refusing to proceed: /srv/arrstack already exists and is not empty." >&2
+  # 1. Refuse symlink, non-directory, unreadable, or non-empty destination BEFORE modifying the current stack
+  if [[ -L "$DEST" ]]; then
+    echo "Refusing symlink destination: $DEST" >&2
     exit 1
+  fi
+  if [[ -e "$DEST" ]]; then
+    [[ -d "$DEST" ]] || { echo "Refusing non-directory destination: $DEST" >&2; exit 1; }
+    CONTENTS=$(ls -A -- "$DEST")
+    [[ -z "$CONTENTS" ]] || { echo "Refusing non-empty destination: $DEST" >&2; exit 1; }
   fi
 
   # 2. Capture storage_root BEFORE purging state.json
@@ -249,30 +256,36 @@ You accepted `~/arrstack` but meant `/srv/arrstack`. Note that the wizard's defa
   # 3. Guarded stop (checks Compose project ownership and confirms zero containers remain)
   arrstack uninstall
 
-  # 4. Back up config/ to a unique directory and verify recursively BEFORE any purge
+  # 4. Back up and verify state.json, admin.txt, and config/ (with sudo for root-owned Caddy state) BEFORE any purge
   BACKUP_DIR=$(mktemp -d "$HOME/arrstack-relocate-$(date +%Y%m%d-%H%M%S)-XXXXXX")
-  cp -a ~/arrstack/config "${BACKUP_DIR:?}/config"
-  diff -rq ~/arrstack/config "${BACKUP_DIR:?}/config"
+  cp -p ~/arrstack/state.json "${BACKUP_DIR:?}/state.json"
+  cmp -s ~/arrstack/state.json "${BACKUP_DIR:?}/state.json"
+  if [[ -f ~/arrstack/admin.txt ]]; then
+    cp -p ~/arrstack/admin.txt "${BACKUP_DIR:?}/admin.txt"
+    cmp -s ~/arrstack/admin.txt "${BACKUP_DIR:?}/admin.txt"
+  fi
+  sudo cp -a ~/arrstack/config "${BACKUP_DIR:?}/config"
+  sudo diff -rq ~/arrstack/config "${BACKUP_DIR:?}/config"
   echo "Verified backup in: $BACKUP_DIR"
 
   # 5. Purge installer-owned files in ~/arrstack (preserves ~/arrstack/data)
   arrstack uninstall --purge
 
-  # 6. Create the new install dir
-  sudo mkdir -p /srv/arrstack
-  sudo chown -R "$USER:$USER" /srv/arrstack
+  # 6. Create the new install dir (non-recursive chown on the verified-empty destination)
+  sudo mkdir -p "$DEST"
+  sudo chown "$USER:$USER" "$DEST"
 
   # 7. If your media was at the default ~/arrstack/data, move it to /srv/arrstack/data
   #    (or leave it in place and point the wizard's storage_root at it)
-  if [ "$STORAGE_ROOT" = "$HOME/arrstack/data" ] && [ -d "$HOME/arrstack/data" ]; then
-    mv "$HOME/arrstack/data" /srv/arrstack/data
+  if [[ "$STORAGE_ROOT" = "$HOME/arrstack/data" && -d "$HOME/arrstack/data" ]]; then
+    mv "$HOME/arrstack/data" "$DEST/data"
   fi
 
   # 8. Remove ~/arrstack ONLY if it is now empty
   rmdir ~/arrstack 2>/dev/null || true
 
   # 9. Install into the new directory (set storage_root to /srv/arrstack/data in the wizard if you moved media there)
-  arrstack install --fresh --install-dir /srv/arrstack
+  arrstack install --fresh --install-dir "$DEST"
 )
 ```
 

@@ -48,6 +48,14 @@ interface DataMount {
 
 const UNSAFE_SHORT_MOUNT_RE = /[:$#"'\\`[\]{},\n\r\t]|\p{Cc}/u;
 
+function yamlDoubleQuote(s: string): string {
+  // JSON.stringify leaves DEL (U+007F) and C1 control chars (U+0080-U+009F)
+  // raw, which YAML 1.2 rejects; escape them to \uXXXX so YAML stays valid.
+  return JSON.stringify(s).replace(/[\u007f-\u009f]/g, (ch) =>
+    `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
 function finalizeMount(mount: { src: string; dst: string; mode?: "ro" }): DataMount {
   // Escape literal '$' as '$$' so Docker Compose never interpolates variables
   // inside bind-mount paths (including installDir or legacy paths).
@@ -65,8 +73,8 @@ function finalizeMount(mount: { src: string; dst: string; mode?: "ro" }): DataMo
     src: safeSrc,
     dst: safeDst,
     longSyntax: true,
-    quotedSrc: JSON.stringify(safeSrc),
-    quotedDst: JSON.stringify(safeDst),
+    quotedSrc: yamlDoubleQuote(safeSrc),
+    quotedDst: yamlDoubleQuote(safeDst),
   };
 }
 

@@ -1062,6 +1062,26 @@ test("runUpdate rejects Compose-interpolated media paths ($) with ZERO Docker ca
   expect(badExec).toBe(0);
   expect(badCalls).toHaveLength(0);
 
+  // Case 1c: Invalid install directory containing '$' or ':' -> abort with ZERO capture/Docker calls!
+  const parentRoot = makeInstallDir(false, false);
+  for (const badDirName of ["stack$bad", "stack:1"]) {
+    const invalidInstallDir = join(parentRoot, badDirName);
+    mkdirSync(invalidInstallDir, { recursive: true });
+    writeFileSync(join(invalidInstallDir, "docker-compose.yml"), "services:\n  sonarr:\n    image: x\n");
+    writeState(invalidInstallDir, {
+      ...VALID_STATE,
+      install_dir: invalidInstallDir,
+      storage_root: "/mnt/media",
+      services_enabled: ["sonarr"],
+    });
+    await expect(silently(() => runUpdate(invalidInstallDir, badDeps))).rejects.toThrow(
+      /Invalid install directory/,
+    );
+  }
+  expect(badCapture).toBe(0);
+  expect(badExec).toBe(0);
+  expect(badCalls).toHaveLength(0);
+
   // Case 2: Foreign container sharing Compose project name -> abort BEFORE `docker compose up -d --remove-orphans`!
   const collisionDir = makeInstallDir(true, false);
   writeState(collisionDir, {

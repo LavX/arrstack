@@ -11,6 +11,7 @@ import {
   ociOwnerIdPath,
   pinInstallRoot,
   purgeInstallDirDetailed,
+  validateInstallDirPath,
 } from "./cleanup.js";
 
 export interface UninstallDeps {
@@ -23,6 +24,13 @@ export async function runUninstall(
   deps: UninstallDeps = {},
 ): Promise<void> {
   const run = deps.execFn ?? exec;
+
+  if (purge) {
+    const installDirErr = validateInstallDirPath(installDir);
+    if (installDirErr) {
+      throw new Error(`Cannot proceed with uninstall --purge: ${installDirErr}`);
+    }
+  }
 
   // Pin the intended install root FIRST, before reading state.json or checking
   // media paths, so a concurrent root replacement cannot swap the directory

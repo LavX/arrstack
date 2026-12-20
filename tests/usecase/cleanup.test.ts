@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import {
   assertNoForeignProjectContainers,
+  ensureStackStopped,
   findMediaPurgeConflict,
   purgeInstallDir,
   purgeInstallDirDetailed,
@@ -561,13 +562,13 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
   //    BOTH directions (invoked via symlink when container has realpath, AND invoked via realpath
   //    when container was originally started under the symlink alias), AND preserves trailing spaces!
   const aliasRoot = makeTempDir("arrstack-alias-");
-  const realDir = join(aliasRoot, "real-stack ");
-  const linkDir = join(aliasRoot, "link-stack ");
+  const realDir = join(aliasRoot, "real-stack");
+  const linkDir = join(aliasRoot, "link-stack");
   mkdirSync(realDir, { recursive: true });
   writeFileSync(join(realDir, "state.json"), '{"storage_root":"/data"}');
   symlinkSync(realDir, linkDir);
 
-  // Direction A (with trailing space!): invoked via linkDir while container label holds realDir.
+  // Direction A: invoked via linkDir while container label holds realDir.
   await expect(
     resetInstallDirForFresh(linkDir, {
       log: () => {},
@@ -587,7 +588,7 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
     }),
   ).rejects.toThrow(/project containers still exist/);
 
-  // Direction B (reverse alias with trailing space!): invoked via realDir while container label holds linkDir!
+  // Direction B (reverse alias): invoked via realDir while container label holds linkDir!
   await expect(
     resetInstallDirForFresh(realDir, {
       log: () => {},
@@ -599,6 +600,31 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
             ok: true,
             code: 0,
             stdout: JSON.stringify({ id: "link-path-ctr", dir: linkDir }),
+            stderr: "",
+          };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    }),
+  ).rejects.toThrow(/project containers still exist/);
+
+  // Trailing-space preservation in JSON docker ps working_dir labels (via ensureStackStopped):
+  const spaceReal = join(aliasRoot, "space-stack ");
+  const spaceLink = join(aliasRoot, "space-link ");
+  mkdirSync(spaceReal, { recursive: true });
+  writeFileSync(join(spaceReal, "state.json"), '{"storage_root":"/data"}');
+  symlinkSync(spaceReal, spaceLink);
+  await expect(
+    ensureStackStopped(spaceLink, {
+      log: () => {},
+      warn: () => {},
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project.working_dir")) {
+          return {
+            ok: true,
+            code: 0,
+            stdout: JSON.stringify({ id: "space-path-ctr", dir: spaceReal }),
             stderr: "",
           };
         }
@@ -1284,6 +1310,50 @@ test("findMediaPurgeConflict catches symlinked derived media subdirectories poin
       /Cannot verify media path/,
     );
     expect(dockerCalls).toBe(0);
+  }
+});
+
+test("resetInstallDirForFresh and runUninstall --purge reject invalid installDir (':' or '$') with ZERO Docker calls and zero deletions", async () => {
+  const root = makeTempDir("arrstack-bad-instdir-");
+  for (const badName of ["stack:1", "stack$bad"]) {
+    const badDir = join(root, badName);
+    mkdirSync(join(badDir, "config", "sonarr"), { recursive: true });
+    writeFileSync(join(badDir, "config", "sonarr", "config.xml"), "<Keep/>");
+    writeState(badDir, {
+      schema_version: 1,
+      installer_version: "1.2.3",
+      install_dir: badDir,
+      storage_root: "/mnt/media",
+      extra_paths: [],
+      admin: { username: "admin" },
+      services_enabled: ["sonarr"],
+      gpu: { vendor: "none" },
+      remote_access: { mode: "none" },
+      local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
+      vpn: { enabled: false },
+      timezone: "UTC",
+      puid: 1000,
+      pgid: 1000,
+      subtitle_languages: ["en"],
+      api_keys: {},
+      secrets: {},
+    });
+
+    let dockerCalls = 0;
+    const countExec = async () => {
+      dockerCalls += 1;
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    };
+
+    await expect(
+      resetInstallDirForFresh(badDir, { execFn: countExec, log: () => {}, warn: () => {} }),
+    ).rejects.toThrow(/Install directory path/);
+    await expect(runUninstall(badDir, true, { execFn: countExec })).rejects.toThrow(
+      /Install directory path/,
+    );
+    expect(dockerCalls).toBe(0);
+    expect(existsSync(join(badDir, "state.json"))).toBe(true);
+    expect(readFileSync(join(badDir, "config", "sonarr", "config.xml"), "utf-8")).toBe("<Keep/>");
   }
 });
 

@@ -476,5 +476,20 @@ describe("healthchecks + deunhealth reboot self-heal", () => {
       target: "/etc/caddy/Caddyfile",
       read_only: true,
     });
+
+    // Defense-in-depth: DEL (U+007F) and C1 (U+0085) control characters are escaped to \uXXXX so YAML stays valid.
+    const ctrlOut = renderCompose(getServices(["sonarr"]), {
+      ...baseOpts,
+      storageRoot: "/srv/media\u007f\u0085dir",
+    });
+    expect(ctrlOut).toContain("\\u007f\\u0085");
+    const ctrlParsed = YAML.parse(ctrlOut) as {
+      services: { sonarr: { volumes: Array<string | { type: string; source: string; target: string }> } };
+    };
+    expect(ctrlParsed.services.sonarr.volumes).toContainEqual({
+      type: "bind",
+      source: "/srv/media\u007f\u0085dir",
+      target: "/data",
+    });
   });
 });

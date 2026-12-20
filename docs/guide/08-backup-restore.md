@@ -124,11 +124,11 @@ tar -xzf /mnt/backup/arrstack-configs/arrstack-configs-2026-04-16.tar.gz -C ~/
 # Reinstall the binary if missing
 curl -fsSL https://lavx.github.io/arrstack/install.sh | bash
 
-# Rebuild compose and bring up
-arrstack install --resume
+# Rebuild compose and bring up (use --yes to skip the interactive wizard)
+arrstack install --resume --yes
 ```
 
-`--resume` detects the restored `state.json` and skips straight to compose generation and container start. The arr SQLite DBs under `config/` are already seeded, the wizard does not re-seed them.
+`--resume` loads the restored `state.json` into the interactive wizard so you can review or adjust settings before regenerating Compose and starting containers; add `--yes` (`arrstack install --resume --yes`) for unattended recovery that skips the wizard and goes straight to Compose generation and container start. The arr SQLite DBs under `config/` are already seeded, and the installer does not re-seed them.
 
 ### New host, lift and shift
 

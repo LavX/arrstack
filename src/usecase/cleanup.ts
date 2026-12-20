@@ -1073,6 +1073,14 @@ export async function resetInstallDirForFresh(
   const log = opts.log ?? console.log;
   const warn = opts.warn ?? console.warn;
 
+  // Validate installDir BEFORE pinning or mutating anything so an invalid
+  // install directory (e.g. containing ':' or '$') never purges existing
+  // configs only to be rejected by runInstall afterwards.
+  const installDirErr = validateInstallDirPath(installDir);
+  if (installDirErr) {
+    throw new Error(`Cannot continue fresh install: ${installDirErr}`);
+  }
+
   // Pin the intended install root BEFORE preflight, Docker teardown, and OCI
   // cleanup so a concurrent root replacement during teardown cannot redirect
   // OCI cleanup or purge onto another directory. Never enter destructive

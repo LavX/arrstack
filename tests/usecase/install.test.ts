@@ -253,6 +253,14 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     dirs = [];
   });
 
+  const mockExecOk = async (cmd: string | string[]) => {
+    const argv = Array.isArray(cmd) ? cmd : [cmd];
+    if (argv.includes("config") && argv.includes("--format")) {
+      return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+    }
+    return { ok: true, code: 0, stdout: "", stderr: "" };
+  };
+
   function makeState(installDir: string, storageRoot: string, overrides: Partial<State> = {}): State {
     return {
       schema_version: 1,
@@ -374,6 +382,9 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
         dockerCalls.push(argv);
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
         if (argv.includes("ps") && argv.includes("bazarr")) {
           return { ok: true, code: 0, stdout: `${selfCid}\n`, stderr: "" };
         }
@@ -474,7 +485,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       legacyConfirmTimeoutMs: 20,
       legacyConfirmIntervalMs: 5,
       bazarrPingWaitMs: 20,
-      execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      execFn: mockExecOk,
     };
 
     await runInstall(
@@ -607,7 +618,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     languageReadBad = false;
     await runInstall(stateAfterRun1, "AdminPass123!", () => {}, {
       ...deps,
-      execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      execFn: mockExecOk,
     });
     expect(confirmAttempt).toBe(2);
     expect(readState(installDir)?.bazarr_legacy_translator_confirm_pending).toBeUndefined();
@@ -624,6 +635,9 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       now: () => fixedNow3,
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
         if (argv.includes("ps") && argv.includes("bazarr")) {
           return { ok: true, code: 0, stdout: "bz-cid\n", stderr: "" };
         }
@@ -642,6 +656,9 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       now: () => fixedNow3 + 10_000,
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
         if (argv.includes("ps") && argv.includes("bazarr")) {
           return { ok: true, code: 0, stdout: "bz-cid\n", stderr: "" };
         }
@@ -714,7 +731,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         legacyConfirmTimeoutMs: 20,
         legacyConfirmIntervalMs: 5,
         bazarrPingWaitMs: 20,
-        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        execFn: mockExecOk,
       },
     );
 
@@ -742,7 +759,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       legacyConfirmTimeoutMs: 20,
       legacyConfirmIntervalMs: 5,
       bazarrPingWaitMs: 20,
-      execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      execFn: mockExecOk,
     };
 
     await expect(
@@ -833,7 +850,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       legacyConfirmTimeoutMs: 20,
       legacyConfirmIntervalMs: 5,
       bazarrPingWaitMs: 20,
-      execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      execFn: mockExecOk,
     });
 
     expect(hubMutations).toBe(0);
@@ -896,7 +913,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         legacyConfirmTimeoutMs: 20,
         legacyConfirmIntervalMs: 5,
         bazarrPingWaitMs: 20,
-        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        execFn: mockExecOk,
       },
     );
     expect(readState(installDir)?.bazarr_providers_provisioned).toEqual([]);
@@ -914,7 +931,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         pruneImages: async () => ({ ok: true, message: "" }),
         checkHealth: async () => true,
         seedArrAdmin: async () => "exists",
-        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        execFn: mockExecOk,
         legacyConfirmTimeoutMs: 20,
         legacyConfirmIntervalMs: 5,
         now: Date.now,
@@ -1012,7 +1029,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         getHostIpFn: async () => {
           throw new Error("simulated early host-ip failure");
         },
-        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        execFn: mockExecOk,
       }),
     ).rejects.toThrow(/simulated early host-ip failure/);
     expect(readState(installDir)?.install_in_progress).toBe(true);
@@ -1125,7 +1142,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           legacyConfirmTimeoutMs: 20,
           legacyConfirmIntervalMs: 5,
           bazarrPingWaitMs: 20,
-          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+          execFn: mockExecOk,
         },
       ),
     ).rejects.toThrow(/qBittorrent login failed/);
@@ -1204,6 +1221,9 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         bazarrPingWaitMs: 20,
         execFn: async (cmd) => {
           const argv = Array.isArray(cmd) ? cmd : [cmd];
+          if (argv.includes("config") && argv.includes("--format")) {
+            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+          }
           if (argv.includes("ps") && argv.includes("bazarr")) {
             return { ok: true, code: 0, stdout: "bz-cid\n", stderr: "" };
           }
@@ -1280,7 +1300,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         legacyConfirmTimeoutMs: 20,
         legacyConfirmIntervalMs: 5,
         bazarrPingWaitMs: 20,
-        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        execFn: mockExecOk,
       },
     );
 
@@ -1363,6 +1383,9 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         bazarrPingWaitMs: 20,
         execFn: async (cmd) => {
           const argv = Array.isArray(cmd) ? cmd : [cmd];
+          if (argv.includes("config") && argv.includes("--format")) {
+            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+          }
           // Simulate Bazarr+ booting during `docker compose up` and creating db/bazarr.db!
           if (argv.includes("up")) {
             const dbDir = join(crashDir, "config", "bazarr", "db");
@@ -1414,7 +1437,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         legacyConfirmTimeoutMs: 20,
         legacyConfirmIntervalMs: 5,
         bazarrPingWaitMs: 20,
-        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        execFn: mockExecOk,
       },
     );
     expect(crashInstalled).toEqual(["addic7ed"]);
@@ -1458,7 +1481,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           {
             getHostIpFn: async () => "127.0.0.1",
             waitForHealthFn: async () => {},
-            execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+            execFn: mockExecOk,
           },
         ),
       ).rejects.toThrow(/symlink/);
@@ -1490,7 +1513,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         {
           getHostIpFn: async () => "127.0.0.1",
           waitForHealthFn: async () => {},
-          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+          execFn: mockExecOk,
         },
       ),
     ).rejects.toThrow(/symlink|non-regular/);
@@ -1593,7 +1616,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         legacyConfirmTimeoutMs: 20,
         legacyConfirmIntervalMs: 5,
         bazarrPingWaitMs: 20,
-        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        execFn: mockExecOk,
       },
     );
     expect(readFileSync(cfgPath, "utf-8")).toContain("username: admin");
@@ -1678,6 +1701,9 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         execFn: async (cmd) => {
           const argv = Array.isArray(cmd) ? cmd : [cmd];
           dockerCalls.push(argv);
+          if (argv.includes("config") && argv.includes("--format")) {
+            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+          }
           if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
             return { ok: true, code: 0, stdout: "bazarr-ctr-id\n", stderr: "" };
           }
@@ -1742,7 +1768,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         legacyConfirmTimeoutMs: 20,
         legacyConfirmIntervalMs: 5,
         bazarrPingWaitMs: 20,
-        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        execFn: mockExecOk,
       },
     );
     expect(readFileSync(interruptedCfg, "utf-8")).toContain("- opensubtitles");
@@ -1771,7 +1797,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         legacyConfirmTimeoutMs: 20,
         legacyConfirmIntervalMs: 5,
         bazarrPingWaitMs: 20,
-        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        execFn: mockExecOk,
       },
     );
     expect(readFileSync(completedCfg, "utf-8")).toContain("enabled_providers: []");
@@ -1784,7 +1810,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     const noopDeps = {
       getHostIpFn: async () => "127.0.0.1",
       waitForHealthFn: async () => {},
-      execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      execFn: mockExecOk,
     };
 
     await expect(
@@ -1821,7 +1847,67 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       ),
     ).rejects.toThrow(/must be an absolute path/);
 
+    await expect(
+      runInstall(
+        makeState(installDir, "/srv/${STACK}/config/media", {
+          services_enabled: ["sonarr"],
+        }),
+        "AdminPass123!",
+        () => {},
+        noopDeps,
+      ),
+    ).rejects.toThrow(/variable interpolation/);
+
+    for (const badRoot of ["", "   ", " /mnt/media"]) {
+      await expect(
+        runInstall(
+          makeState(installDir, badRoot, {
+            services_enabled: ["sonarr"],
+          }),
+          "AdminPass123!",
+          () => {},
+          noopDeps,
+        ),
+      ).rejects.toThrow(/Invalid storage configuration/);
+    }
+
     expect(existsSync(join(installDir, "state.json"))).toBe(false);
     expect(existsSync(join(installDir, "docker-compose.yml"))).toBe(false);
+  });
+
+  test("runInstall aborts BEFORE docker compose up -d --remove-orphans when another project shares the Compose project name", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-collide-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-inst-collide-store-"));
+    dirs.push(installDir, storageDir);
+
+    let upCalled = false;
+    await expect(
+      runInstall(
+        makeState(installDir, storageDir, { services_enabled: ["sonarr"] }),
+        "AdminPass123!",
+        () => {},
+        {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project=arrstack")) {
+              return {
+                ok: true,
+                code: 0,
+                stdout: JSON.stringify({ id: "foreign999999999999", dir: "/srv/other-arrstack" }) + "\n",
+                stderr: "",
+              };
+            }
+            if (argv.includes("up")) upCalled = true;
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        },
+      ),
+    ).rejects.toThrow(/different or unknown working directory/);
+    expect(upCalled).toBe(false);
   });
 });

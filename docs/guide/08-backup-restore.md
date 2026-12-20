@@ -15,8 +15,8 @@ tar -czf arrstack-configs-$(date +%F).tar.gz \
 rsync -aAX --delete ~/arrstack/data/media/ /mnt/backup/media/
 
 # Restore on a new box
-arrstack install --fresh           # get a clean binary and compose
-# stop containers, overwrite state + config, restart
+# extract state.json, admin.txt, and config/ into ~/arrstack, then:
+arrstack install --resume          # recreate compose/containers over restored state + config
 ```
 
 ## What to back up

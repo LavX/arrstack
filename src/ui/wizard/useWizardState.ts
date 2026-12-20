@@ -169,7 +169,7 @@ export function buildStateFromWizard(
     schema_version: 1,
     installer_version: VERSION,
     install_dir: resolve(installDir ?? existing?.install_dir ?? `${process.env.HOME}/arrstack`),
-    storage_root: ws.storageRoot,
+    storage_root: ws.storageRoot.trim(),
     extra_paths: extraPaths,
     admin: { username: ws.adminUsername },
     services_enabled: enabledIds,

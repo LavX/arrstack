@@ -71,7 +71,7 @@ If you prefer not to pipe curl to bash, the script URL is plain text. Read it, t
 
 ```
 arrstack install          Run the TUI wizard
-arrstack install --fresh  Wipe state and start over
+arrstack install --fresh  Purge state, config/, and service DBs, then start over (keeps media)
 arrstack install --resume Continue from last saved step
 arrstack install --resume --yes  Finish an existing install without the wizard
 arrstack doctor           Health check existing install

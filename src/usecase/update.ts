@@ -36,6 +36,10 @@ import {
   verifyLegacyTranslatorContainersRemoved,
 } from "../wiring/bazarr-legacy.js";
 import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
+import {
+  assertNoForeignProjectContainers,
+  findMediaPurgeConflict,
+} from "./cleanup.js";
 import { configureBazarrProviderHub } from "../wiring/bazarr-providerhub.js";
 import {
   seedArrAdmin,
@@ -108,6 +112,16 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
 
     const caddyfilePath = join(installDir, "Caddyfile");
     const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
+    // Verify persisted media paths are safe (no '$' Compose interpolation,
+    // no blank/padded entries, and no overlap with purgeable config/caddy dirs)
+    // BEFORE running any Docker/Compose command.
+    const mediaConflict = findMediaPurgeConflict(installDir, [
+      state.storage_root,
+      ...(state.extra_paths ?? []),
+    ]);
+    if (mediaConflict) {
+      throw new Error(`Invalid storage configuration: ${mediaConflict}`);
+    }
     // Validate Bazarr's config path and capture any live Bazarr API key
     // (plaintext or Fernet-encrypted) BEFORE running any Docker/Compose command.
     // Abort deployment if Bazarr is enabled and its config path traverses a
@@ -196,6 +210,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       }
 
       const upStart = d.now();
+      await assertNoForeignProjectContainers(installDir, d.execFn, "docker compose up");
       logAndEcho("[update] docker compose up -d --remove-orphans");
       const up = await d.runStreaming(
         ["docker", "compose", "-f", composeFile, "up", "-d", "--remove-orphans"],

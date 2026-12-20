@@ -163,20 +163,21 @@ If resume fails at the same step, run `arrstack doctor` and look at the specific
 
 `arrstack doctor` or `install --resume` throws a zod validation error. `state.json` is not parseable or is missing required fields.
 
-Note that `arrstack install --fresh` refuses to purge when an existing `state.json` cannot be verified, so media locations are never left unguarded. Stop services first so SQLite databases are quiescent, then back up BOTH `state.json` and `config/` to a directory **outside** `~/arrstack`:
+Note that `arrstack install --fresh` refuses to purge when an existing `state.json` cannot be verified, so media locations are never left unguarded. Stop services first so SQLite databases are quiescent, then copy BOTH `state.json` and `config/` to a unique timestamped directory **outside** `~/arrstack` and verify the copy recursively. **Do not proceed with any purge if container shutdown or backup verification fails.**
 ```bash
-# 1. Stop containers and verify none are running before copying SQLite databases
+# 1. Stop containers and verify zero containers remain running before copying SQLite databases
 docker compose -f ~/arrstack/docker-compose.yml down
 docker compose -f ~/arrstack/docker-compose.yml ps -a
 
 # 2. Check where your media lives (confirm nothing valuable is under ~/arrstack/config/ or ~/arrstack/caddy/)
 cat ~/arrstack/state.json
 
-# 3. Copy configs to an external backup directory and verify the copy
-mkdir -p ~/arrstack-recovery-backup
-cp -a ~/arrstack/config ~/arrstack-recovery-backup/config
-cp ~/arrstack/state.json ~/arrstack-recovery-backup/state.json.broken
-ls -la ~/arrstack-recovery-backup/config ~/arrstack-recovery-backup/state.json.broken
+# 3. Copy configs to a unique timestamped backup directory and verify recursively
+BACKUP_DIR="$HOME/arrstack-recovery-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BACKUP_DIR" && \
+  cp -a ~/arrstack/config "$BACKUP_DIR/config" && \
+  cp ~/arrstack/state.json "$BACKUP_DIR/state.json.broken" && \
+  diff -rq ~/arrstack/config "$BACKUP_DIR/config"
 ```
 
 Two paths:
@@ -186,13 +187,13 @@ Two paths:
 arrstack install --resume
 ```
 
-2. **Rebuild from scratch with `--fresh` (wipes `~/arrstack/config/`).** Only use this after completing and verifying the stopped backup above and confirming your media is NOT under `config/` or `caddy/`. Move (do not leave) the broken `state.json` out of `~/arrstack` into your backup folder, then run `--fresh`:
+2. **Rebuild from scratch with `--fresh` (wipes `~/arrstack/config/`).** Only use this after `docker compose ps -a` shows zero containers, `diff -rq` exits `0`, and you confirmed your media is NOT under `config/` or `caddy/`. Move (do not leave) the broken `state.json` out of `~/arrstack` into your backup folder, then run `--fresh`:
 ```bash
-mv ~/arrstack/state.json ~/arrstack-recovery-backup/state.json.broken
+mv ~/arrstack/state.json "$BACKUP_DIR/state.json.broken"
 arrstack install --fresh
-# answer the wizard with values from ~/arrstack-recovery-backup/state.json.broken
+# answer the wizard with values from "$BACKUP_DIR/state.json.broken"
 ```
-Media under `storage_root` survives, while service databases start fresh (or can be manually restored from `~/arrstack-recovery-backup/config` while containers are stopped).
+Media under `storage_root` survives, while service databases start fresh (or can be manually restored from `"$BACKUP_DIR/config"` while containers are stopped).
 
 ### Wiped config directory, media intact
 
@@ -208,10 +209,10 @@ Your media is untouched, so libraries re-scan without data loss.
 
 ### Wrong install dir picked during wizard
 
-You accepted `~/arrstack` but meant `/srv/arrstack`. Note that the wizard's default media directory is `~/arrstack/data`, so **do not run `rm -rf ~/arrstack`** before checking or moving your media!
+You accepted `~/arrstack` but meant `/srv/arrstack`. Note that the wizard's default media directory is `~/arrstack/data`, so **do not run `rm -rf ~/arrstack`** before checking or moving your media! **Do not proceed with purge if container shutdown or backup verification fails.**
 
 ```bash
-# 1. Stop containers and verify shutdown before backing up configs
+# 1. Stop containers and verify zero containers remain running before backing up configs
 docker compose -f ~/arrstack/docker-compose.yml down
 docker compose -f ~/arrstack/docker-compose.yml ps -a
 
@@ -219,10 +220,11 @@ docker compose -f ~/arrstack/docker-compose.yml ps -a
 STORAGE_ROOT=$(jq -r .storage_root < ~/arrstack/state.json)
 echo "Media root: $STORAGE_ROOT"
 
-# 3. Back up config/ externally (and verify the copy) if you want to keep service databases
-mkdir -p ~/arrstack-relocate-backup
-cp -a ~/arrstack/config ~/arrstack-relocate-backup/config
-ls -la ~/arrstack-relocate-backup/config
+# 3. Back up config/ to a unique timestamped directory and verify recursively
+BACKUP_DIR="$HOME/arrstack-relocate-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BACKUP_DIR" && \
+  cp -a ~/arrstack/config "$BACKUP_DIR/config" && \
+  diff -rq ~/arrstack/config "$BACKUP_DIR/config"
 
 # 4. Purge installer-owned files in ~/arrstack (preserves ~/arrstack/data)
 arrstack uninstall --purge

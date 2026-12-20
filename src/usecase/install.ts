@@ -73,7 +73,11 @@ import {
 import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
 import { configureBazarrProviderHub } from "../wiring/bazarr-providerhub.js";
 import { runRecyclarrSync } from "../wiring/recyclarr.js";
-import { findMediaPurgeConflict, validateAbsoluteMediaPaths } from "./cleanup.js";
+import {
+  assertNoForeignProjectContainers,
+  findMediaPurgeConflict,
+  validateAbsoluteMediaPaths,
+} from "./cleanup.js";
 
 export type StepStatus = "pending" | "running" | "done" | "failed";
 export interface StepUpdate {
@@ -868,6 +872,7 @@ export async function runInstall(
   // removes them immediately instead of leaving privileged containers running.
   await runStep("docker compose up", onStep, log, async () => {
     const composeFile = join(installDir, "docker-compose.yml");
+    await assertNoForeignProjectContainers(installDir, d.execFn, "docker compose up");
     const preLegacy = await captureOwnedLegacyTranslatorContainers(installDir, d.execFn);
     if (!preLegacy.ok) {
       log.warn("bazarr-migration", `could not inspect legacy translator containers before up: ${preLegacy.error}`);

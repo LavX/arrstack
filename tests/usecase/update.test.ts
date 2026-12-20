@@ -74,7 +74,13 @@ function makeDeps(overrides: Partial<UpdateDeps> = {}): { deps: UpdateDeps; call
     },
     checkHealth: async () => true,
     seedArrAdmin: async () => "exists",
-    execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
     legacyConfirmTimeoutMs: 20,
     legacyConfirmIntervalMs: 5,
     now: Date.now,
@@ -642,6 +648,9 @@ test("runUpdate clears pending flag on 'none' only when Bazarr StartedAt is afte
       now: () => fixedNow + 60_000,
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
         if (argv.includes("ps") && argv.includes("bazarr")) {
           return { ok: true, code: 0, stdout: "bz-cid\n", stderr: "" };
         }
@@ -1011,4 +1020,60 @@ test("runUpdate aborts with ZERO Compose/Docker calls when Bazarr config path tr
   } finally {
     await new Promise<void>((res) => server.close(() => res()));
   }
+});
+
+test("runUpdate rejects Compose-interpolated media paths ($) with ZERO Docker calls and aborts before up --remove-orphans on foreign Compose project collisions", async () => {
+  // Case 1: Persisted storage_root containing '$' Compose interpolation -> abort before any Docker call.
+  const badDir = makeInstallDir(true, false);
+  writeState(badDir, {
+    ...VALID_STATE,
+    install_dir: badDir,
+    storage_root: "/srv/${STACK}/config/media",
+    services_enabled: ["sonarr"],
+  });
+  let badCapture = 0;
+  let badExec = 0;
+  const { deps: badDeps, calls: badCalls } = makeDeps({
+    captureImages: async () => {
+      badCapture += 1;
+      return new Map();
+    },
+    execFn: async () => {
+      badExec += 1;
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await expect(silently(() => runUpdate(badDir, badDeps))).rejects.toThrow(/variable interpolation/);
+  expect(badCapture).toBe(0);
+  expect(badExec).toBe(0);
+  expect(badCalls).toHaveLength(0);
+
+  // Case 2: Foreign container sharing Compose project name -> abort BEFORE `docker compose up -d --remove-orphans`!
+  const collisionDir = makeInstallDir(true, false);
+  writeState(collisionDir, {
+    ...VALID_STATE,
+    install_dir: collisionDir,
+    services_enabled: ["sonarr"],
+  });
+  const { deps: colDeps, calls: colCalls } = makeDeps({
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project=arrstack")) {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({ id: "foreign1234567890", dir: "/srv/other-arrstack" }) + "\n",
+          stderr: "",
+        };
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await expect(silently(() => runUpdate(collisionDir, colDeps))).rejects.toThrow(
+    /different or unknown working directory/,
+  );
+  expect(colCalls.some((c) => c.argv.includes("up"))).toBe(false);
 });

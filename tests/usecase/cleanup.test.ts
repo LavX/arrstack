@@ -17,6 +17,7 @@ import {
   purgeInstallDir,
   purgeInstallDirDetailed,
   resetInstallDirForFresh,
+  validateAbsoluteMediaPaths,
 } from "../../src/usecase/cleanup.js";
 import { runUninstall } from "../../src/usecase/uninstall.js";
 import { writeState } from "../../src/state/store.js";
@@ -128,6 +129,9 @@ test("runUninstall cleans Bazarr+ managed OCI resources before purging config/ a
   await runUninstall(okDir, true, {
     execFn: async (cmd) => {
       const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
       if (argv[1] === "ps" && argv.includes("label=bazarr-plus.managed=true")) {
         return { ok: true, code: 0, stdout: `${ctrId}\n`, stderr: "" };
       }
@@ -182,6 +186,9 @@ test("runUninstall cleans Bazarr+ managed OCI resources before purging config/ a
   await runUninstall(failDir, true, {
     execFn: async (cmd) => {
       const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
       if (argv[1] === "ps" && argv.includes("label=bazarr-plus.managed=true")) {
         return { ok: false, code: 1, stdout: "", stderr: "daemon offline" };
       }
@@ -211,6 +218,9 @@ test("resetInstallDirForFresh (--fresh) removes managed OCI resources, preserves
     warn: () => {},
     execFn: async (cmd) => {
       const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
       if (argv[1] === "ps" && argv.includes("label=bazarr-plus.managed=true")) {
         return { ok: true, code: 0, stdout: `${ctrId}\n`, stderr: "" };
       }
@@ -307,6 +317,9 @@ test("resetInstallDirForFresh (--fresh) removes managed OCI resources, preserves
     warn: () => {},
     execFn: async (cmd) => {
       const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
       if (argv.includes("down")) {
         // Bazarr+ writes oci_owner_id before shutdown finishes!
         const lateHub = join(lateOwnerDir, "config", "bazarr", "provider_hub");
@@ -420,6 +433,12 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
   const ociCalls: string[][] = [];
   const runningExec = async (cmd: string | string[]) => {
     const argv = Array.isArray(cmd) ? cmd : [cmd];
+    if (argv.includes("config") && argv.includes("--format")) {
+      return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+    }
+    if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project=arrstack")) {
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    }
     if (argv.includes("down")) return { ok: false, code: 1, stdout: "", stderr: "cannot stop bazarr" };
     if (argv.includes("ps") && argv.includes("-q")) {
       return { ok: true, code: 0, stdout: "still-running-ctr\n", stderr: "" };
@@ -443,6 +462,12 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
   // 2. down SUCCEEDS (exit 0), yet working-dir label check finds a surviving orphan -> MUST abort!
   const orphanAfterDownExec = async (cmd: string | string[]) => {
     const argv = Array.isArray(cmd) ? cmd : [cmd];
+    if (argv.includes("config") && argv.includes("--format")) {
+      return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+    }
+    if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project=arrstack")) {
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    }
     if (argv.includes("down")) return { ok: true, code: 0, stdout: "", stderr: "" };
     if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project.working_dir")) {
       return {
@@ -466,6 +491,12 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
   // 3. down fails + ps itself fails -> abort fail-closed!
   const psFailExec = async (cmd: string | string[]) => {
     const argv = Array.isArray(cmd) ? cmd : [cmd];
+    if (argv.includes("config") && argv.includes("--format")) {
+      return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+    }
+    if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project=arrstack")) {
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    }
     if (argv.includes("down")) return { ok: false, code: 1, stdout: "", stderr: "daemon error" };
     if (argv.includes("ps")) return { ok: false, code: 1, stdout: "", stderr: "daemon unreachable" };
     return { ok: true, code: 0, stdout: "", stderr: "" };
@@ -480,6 +511,9 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
   // 4. down fails + compose ps & working-dir check return empty -> confirmed stopped, proceeds cleanly!
   const downFailEmptyExec = async (cmd: string | string[]) => {
     const argv = Array.isArray(cmd) ? cmd : [cmd];
+    if (argv.includes("config") && argv.includes("--format")) {
+      return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+    }
     if (argv.includes("down")) return { ok: false, code: 1, stdout: "", stderr: "network already removed" };
     return { ok: true, code: 0, stdout: "", stderr: "" };
   };
@@ -733,6 +767,9 @@ test("resetInstallDirForFresh and runUninstall --purge abort if installDir is re
       warn: () => {},
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
         if (argv.includes("down")) {
           renameSync(f1.stackDir, f1.movedDir);
           symlinkSync(f1.extDir, f1.stackDir);
@@ -755,6 +792,9 @@ test("resetInstallDirForFresh and runUninstall --purge abort if installDir is re
     runUninstall(f2.stackDir, true, {
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
         if (argv.includes("down")) {
           renameSync(f2.stackDir, f2.movedDir);
           symlinkSync(f2.extDir, f2.stackDir);
@@ -1007,18 +1047,135 @@ test("resetInstallDirForFresh fails closed with ZERO Docker calls when existing 
   expect(dockerCalls).toBe(0);
 });
 
-test("purgeInstallDirDetailed only unlinks regular files matching STATE_TMP_FILE_RE and preserves unexpected directories", async () => {
-  const dir = makeTempDir("arrstack-tmp-dir-");
+test("purgeInstallDirDetailed only unlinks regular files matching STATE_TMP_FILE_RE and preserves unexpected directories and symlinks", async () => {
+  const root = makeTempDir("arrstack-tmp-dir-");
+  const dir = join(root, "stack");
+  const extTarget = join(root, "external-target.txt");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(extTarget, "do-not-touch");
+
   const tmpFile = join(dir, ".state.json.123.0123456789abcdef.tmp");
   const tmpDir = join(dir, ".state.json.456.fedcba9876543210.tmp");
+  const tmpLink = join(dir, ".state.json.789.0123456789abcdef.tmp");
   writeFileSync(tmpFile, "stale-temp");
   mkdirSync(join(tmpDir, "media"), { recursive: true });
   writeFileSync(join(tmpDir, "media", "video.mkv"), "do-not-delete");
+  symlinkSync(extTarget, tmpLink);
 
   const res = await purgeInstallDirDetailed(dir);
   expect(existsSync(tmpFile)).toBe(false);
   expect(res.removed).toContain(tmpFile);
   expect(res.partial).toBe(true);
   expect(res.preserved).toContain(tmpDir);
+  expect(res.preserved).toContain(tmpLink);
   expect(readFileSync(join(tmpDir, "media", "video.mkv"), "utf-8")).toBe("do-not-delete");
+  expect(readFileSync(extTarget, "utf-8")).toBe("do-not-touch");
+});
+
+test("media validators reject empty/padded strings and Compose '$' interpolation, and runUninstall fails closed on corrupt/symlinked/unreadable state.json with 0 Docker calls", async () => {
+  // Blank, whitespace-only, padded, and '$' interpolated paths must all be rejected!
+  for (const bad of ["", "   ", " /mnt/media", "/mnt/media ", "/srv/${STACK}/config/media", "$HOME/arrstack/data"]) {
+    expect(validateAbsoluteMediaPaths([bad])).not.toBeNull();
+    expect(findMediaPurgeConflict("/srv/arrstack", [bad])).not.toBeNull();
+  }
+  expect(validateAbsoluteMediaPaths(["/mnt/media"])).toBeNull();
+  expect(findMediaPurgeConflict("/srv/arrstack", ["/mnt/media"])).toBeNull();
+
+  // Persisted state with blank extra_paths or '$' interpolation must fail closed on --fresh and uninstall --purge.
+  const badStack = makeTempDir("arrstack-interp-");
+  writeFileSync(
+    join(badStack, "state.json"),
+    JSON.stringify({ storage_root: "/srv/${STACK}/config/media", extra_paths: [] }),
+  );
+  let dockerCalls = 0;
+  const countExec = async () => {
+    dockerCalls += 1;
+    return { ok: true, code: 0, stdout: "", stderr: "" };
+  };
+  await expect(
+    resetInstallDirForFresh(badStack, { execFn: countExec, log: () => {}, warn: () => {} }),
+  ).rejects.toThrow(/variable interpolation/);
+
+  writeFileSync(
+    join(badStack, "state.json"),
+    JSON.stringify({ storage_root: "/mnt/media", extra_paths: ["   "] }),
+  );
+  await expect(
+    resetInstallDirForFresh(badStack, { execFn: countExec, log: () => {}, warn: () => {} }),
+  ).rejects.toThrow(/invalid blank or whitespace-padded/);
+
+  // runUninstall --purge must also fail closed on malformed, symlinked, or mode-000 state.json with 0 Docker calls!
+  const uninstBad = makeTempDir("arrstack-uninst-bad-");
+  writeFileSync(join(uninstBad, "state.json"), "{truncated");
+  await expect(runUninstall(uninstBad, true, { execFn: countExec })).rejects.toThrow(/Cannot load/);
+
+  const uninstSymRoot = makeTempDir("arrstack-uninst-sym-");
+  const uninstSym = join(uninstSymRoot, "stack");
+  const extState = join(uninstSymRoot, "ext.json");
+  mkdirSync(uninstSym, { recursive: true });
+  writeFileSync(extState, JSON.stringify({ storage_root: "/data" }));
+  symlinkSync(extState, join(uninstSym, "state.json"));
+  await expect(runUninstall(uninstSym, true, { execFn: countExec })).rejects.toThrow(/Cannot load/);
+
+  if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+    const uninstLocked = makeTempDir("arrstack-uninst-locked-");
+    const lockedPath = join(uninstLocked, "state.json");
+    writeFileSync(lockedPath, JSON.stringify({ storage_root: "/data" }));
+    chmodSync(lockedPath, 0o000);
+    restoreModes.push({ path: lockedPath, mode: 0o600 });
+    await expect(runUninstall(uninstLocked, true, { execFn: countExec })).rejects.toThrow(/permission denied/);
+  }
+  expect(dockerCalls).toBe(0);
+});
+
+test("destructive teardown aborts BEFORE docker compose down --remove-orphans when another project shares the Compose project name or lacks working_dir", async () => {
+  const dir = makeTempDir("arrstack-proj-collide-");
+  mkdirSync(join(dir, "config", "sonarr"), { recursive: true });
+  writeFileSync(join(dir, "docker-compose.yml"), "services:\n  sonarr:\n    image: x\n");
+  writeState(dir, {
+    schema_version: 1,
+    installer_version: "1.2.3",
+    install_dir: dir,
+    storage_root: "/data",
+    extra_paths: [],
+    admin: { username: "admin" },
+    services_enabled: ["sonarr"],
+    gpu: { vendor: "none" },
+    remote_access: { mode: "none" },
+    local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
+    vpn: { enabled: false },
+    timezone: "UTC",
+    puid: 1000,
+    pgid: 1000,
+    subtitle_languages: ["en"],
+    api_keys: {},
+    secrets: {},
+  });
+
+  for (const badRecord of [
+    { id: "foreign111111111111", dir: "/srv/other-arrstack" },
+    { id: "missing222222222222", dir: "" },
+  ]) {
+    let downCalled = false;
+    const collideExec = async (cmd: string | string[]) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project=arrstack")) {
+        return { ok: true, code: 0, stdout: JSON.stringify(badRecord) + "\n", stderr: "" };
+      }
+      if (argv.includes("down")) downCalled = true;
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    };
+
+    await expect(
+      resetInstallDirForFresh(dir, { execFn: collideExec, log: () => {}, warn: () => {} }),
+    ).rejects.toThrow(/different or unknown working directory/);
+    await expect(runUninstall(dir, true, { execFn: collideExec })).rejects.toThrow(
+      /different or unknown working directory/,
+    );
+    expect(downCalled).toBe(false);
+    expect(existsSync(join(dir, "state.json"))).toBe(true);
+  }
 });

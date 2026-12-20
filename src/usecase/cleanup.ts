@@ -21,6 +21,7 @@ import {
   type ExecFn,
   type OciCleanupResult,
 } from "../wiring/bazarr-oci.js";
+import { resolveComposeProjectName } from "../wiring/bazarr-legacy.js";
 
 const PURGE_ENTRIES = [
   "state.json",
@@ -66,15 +67,25 @@ function expandTildePath(p: string): string {
 
 /**
  * Validate that all configured media paths (`storage_root` and `extra_paths`)
- * are explicit absolute paths (not relative `./...` and not unexpanded `~`).
+ * are nonblank, untrimmed-clean, non-interpolated (no `$`), explicit absolute
+ * paths (not relative `./...` and not unexpanded `~`).
  */
 export function validateAbsoluteMediaPaths(
   mediaPaths: ReadonlyArray<string | undefined | null>,
 ): string | null {
   for (const rawPath of mediaPaths) {
-    if (!rawPath || typeof rawPath !== "string" || !rawPath.trim()) continue;
-    const trimmed = rawPath.trim();
-    if (!isAbsolute(trimmed)) {
+    if (typeof rawPath !== "string" || rawPath.length === 0 || !rawPath.trim()) {
+      return `Configured media path cannot be empty or whitespace-only.`;
+    }
+    if (rawPath !== rawPath.trim()) {
+      return `Configured media path '${rawPath}' must not contain leading or trailing whitespace.`;
+    }
+    if (rawPath.includes("$")) {
+      return (
+        `Configured media path '${rawPath}' must not contain '$' (Docker Compose variable interpolation is not allowed in media paths).`
+      );
+    }
+    if (!isAbsolute(rawPath)) {
       return (
         `Configured media path '${rawPath}' must be an absolute path (for example '${join(homedir(), "arrstack", "data")}' or '/mnt/media'). ` +
         `Relative and '~' paths are not allowed.`
@@ -86,7 +97,8 @@ export function validateAbsoluteMediaPaths(
 
 /**
  * Verify that none of the configured media paths (`storage_root` or
- * `extra_paths`) falls inside any recursive purge target under `installDir`
+ * `extra_paths`) is blank/padded, uses Docker Compose `$` variable
+ * interpolation, or falls inside any recursive purge target under `installDir`
  * (notably `config/` and `caddy/`, or any other entry in `PURGE_ENTRIES`).
  *
  * Expands leading `~` (matching Docker Compose short-syntax volume mounts),
@@ -109,8 +121,19 @@ export function findMediaPurgeConflict(
   });
 
   for (const rawPath of mediaPaths) {
-    if (!rawPath || typeof rawPath !== "string" || !rawPath.trim()) continue;
-    const expanded = expandTildePath(rawPath.trim());
+    if (typeof rawPath !== "string" || rawPath.length === 0 || !rawPath.trim()) {
+      return `Configured media path cannot be empty or whitespace-only.`;
+    }
+    if (rawPath !== rawPath.trim()) {
+      return `Configured media path '${rawPath}' must not contain leading or trailing whitespace.`;
+    }
+    if (rawPath.includes("$")) {
+      return (
+        `Configured media path '${rawPath}' contains '$' (Docker Compose variable interpolation); ` +
+        `media paths cannot be verified safe from purge while using variable interpolation.`
+      );
+    }
+    const expanded = expandTildePath(rawPath);
     // Check resolution relative to installDir (Compose project dir) AND cwd.
     const candidates = isAbsolute(expanded)
       ? [resolve(expanded)]
@@ -143,7 +166,7 @@ export type PinnedMediaInspectResult =
  * Inspect `storage_root` and `extra_paths` from `state.json` via the pinned
  * root FD, strictly distinguishing a genuinely absent `state.json` from an
  * existing file that is unreadable, unsafe (symlink/FIFO/socket), malformed
- * JSON, or missing a valid `storage_root`.
+ * JSON, or missing/invalid `storage_root` or `extra_paths`.
  */
 export function inspectMediaPathsFromPinnedState(
   installDir: string,
@@ -180,7 +203,11 @@ export function inspectMediaPathsFromPinnedState(
     };
   }
   const obj = parsed as { storage_root?: unknown; extra_paths?: unknown };
-  if (typeof obj.storage_root !== "string" || !obj.storage_root.trim()) {
+  if (
+    typeof obj.storage_root !== "string" ||
+    !obj.storage_root.trim() ||
+    obj.storage_root !== obj.storage_root.trim()
+  ) {
     return {
       status: "unverifiable",
       error: `${statePath} is missing a valid storage_root`,
@@ -188,14 +215,20 @@ export function inspectMediaPathsFromPinnedState(
   }
   const paths: string[] = [obj.storage_root];
   if (obj.extra_paths !== undefined) {
-    if (!Array.isArray(obj.extra_paths) || !obj.extra_paths.every((p) => typeof p === "string")) {
+    if (!Array.isArray(obj.extra_paths)) {
       return {
         status: "unverifiable",
         error: `${statePath} has an invalid extra_paths field`,
       };
     }
     for (const p of obj.extra_paths) {
-      if (p.trim()) paths.push(p);
+      if (typeof p !== "string" || !p.trim() || p !== p.trim()) {
+        return {
+          status: "unverifiable",
+          error: `${statePath} has an invalid blank or whitespace-padded entry in extra_paths`,
+        };
+      }
+      paths.push(p);
     }
   }
   return { status: "ok", paths };
@@ -731,10 +764,103 @@ async function assertNoWorkingDirContainers(
 }
 
 /**
+ * Before running a project-scoped Compose mutation (`down --remove-orphans` or
+ * `up -d --remove-orphans`), resolve the effective Compose project name via
+ * `resolveComposeProjectName` and verify that EVERY container carrying
+ * `com.docker.compose.project=<name>` belongs to THIS `installDir`.
+ *
+ * Fails closed when the project name cannot be resolved, Docker cannot be
+ * queried, output is malformed, or any container has a missing or foreign
+ * `working_dir` label (preventing two directories with the same basename from
+ * removing each other's containers).
+ */
+export async function assertNoForeignProjectContainers(
+  installDir: string,
+  run: ExecFn,
+  context: string,
+): Promise<void> {
+  const composeFile = join(installDir, "docker-compose.yml");
+  if (!existsSync(composeFile)) return;
+
+  const proj = await resolveComposeProjectName(installDir, run);
+  if (!proj.ok) {
+    throw new Error(
+      `Cannot proceed with ${context}: could not verify Compose project ownership (${proj.error}).`,
+    );
+  }
+
+  const targetPaths = new Set<string>([resolve(installDir)]);
+  try {
+    targetPaths.add(realpathSync(installDir));
+  } catch {
+    /* ignore */
+  }
+
+  const ps = await run(
+    [
+      "docker",
+      "ps",
+      "-a",
+      "--no-trunc",
+      "--filter",
+      `label=com.docker.compose.project=${proj.name}`,
+      "--format",
+      '{"id":{{json .ID}},"dir":{{json (.Label "com.docker.compose.project.working_dir")}}}',
+    ],
+    { timeoutMs: 15_000 },
+  );
+  if (!ps.ok) {
+    throw new Error(
+      `Cannot proceed with ${context}: could not inspect containers for Compose project '${proj.name}' (${ps.stderr.trim() || `exit ${ps.code}`}).`,
+    );
+  }
+
+  const foreignIds: string[] = [];
+  for (const line of ps.stdout.split(/\r?\n/)) {
+    if (line === "") continue;
+    let parsed: { id?: unknown; dir?: unknown };
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      throw new Error(
+        `Cannot proceed with ${context}: could not parse docker ps output while checking Compose project '${proj.name}'.`,
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || typeof parsed.id !== "string" || !parsed.id) {
+      throw new Error(
+        `Cannot proceed with ${context}: malformed docker ps record while checking Compose project '${proj.name}'.`,
+      );
+    }
+    if (typeof parsed.dir !== "string" || !parsed.dir) {
+      foreignIds.push(`${parsed.id.slice(0, 12)} (missing working_dir)`);
+      continue;
+    }
+    const labelResolved = resolve(parsed.dir);
+    let labelReal: string | null = null;
+    try {
+      labelReal = realpathSync(parsed.dir);
+    } catch {
+      labelReal = null;
+    }
+    if (!targetPaths.has(labelResolved) && (labelReal === null || !targetPaths.has(labelReal))) {
+      foreignIds.push(`${parsed.id.slice(0, 12)} (${parsed.dir})`);
+    }
+  }
+
+  if (foreignIds.length > 0) {
+    throw new Error(
+      `Cannot proceed with ${context}: Compose project '${proj.name}' contains container(s) owned by a different or unknown working directory (${foreignIds.join(", ")}). ` +
+        `Set a distinct COMPOSE_PROJECT_NAME or resolve the project name collision before running this command.`,
+    );
+  }
+}
+
+/**
  * Stop the Compose stack for `installDir` and verify that no project containers
  * remain before destructive OCI cleanup or purge.
  *
- * - If `docker-compose.yml` exists: runs `docker compose down --remove-orphans`,
+ * - If `docker-compose.yml` exists: verifies no foreign containers share the
+ *   Compose project name BEFORE running `docker compose down --remove-orphans`,
  *   checks `docker compose ps -a -q` on failure, and ALSO verifies zero remaining
  *   containers by working-directory label even after a successful `down` so
  *   surviving orphans are never missed.
@@ -756,6 +882,7 @@ export async function ensureStackStopped(
   const composeFile = join(installDir, "docker-compose.yml");
 
   if (existsSync(composeFile)) {
+    await assertNoForeignProjectContainers(installDir, run, "destructive teardown");
     log("Stopping and removing existing containers...");
     const downArgs = ["docker", "compose", "-f", composeFile, "down"];
     if (opts.removeOrphans !== false) downArgs.push("--remove-orphans");
@@ -882,8 +1009,9 @@ export async function resetInstallDirForFresh(
       throw new Error(
         `Cannot continue fresh install: ${mediaInspect.error}. ` +
           `Media paths cannot be verified safe from purge. Stop containers (docker compose down), ` +
-          `verify your media directory is outside config/ and caddy/, move state.json out of ${installDir} to a backup folder, ` +
-          `and re-run 'arrstack install --fresh'.`,
+          `back up config/ externally, verify your media directory is outside config/ and caddy/, ` +
+          `move state.json out of ${installDir} to a backup folder, and re-run 'arrstack install --fresh' ` +
+          `(see docs/troubleshooting/reinstall-recovery.md).`,
       );
     }
     if (mediaInspect.status === "ok") {

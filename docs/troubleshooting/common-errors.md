@@ -13,11 +13,11 @@ Pick a path your user can write to (e.g. under $HOME), or run the
 installer with sudo if you want /srv/arrstack.
 ```
 **Cause.** The wizard was pointed at a system directory (`/srv`, `/opt`, `/mnt/...`) that your non-root user cannot write to. `createStorageLayout` refuses to fall back silently.
-**Fix.** Re-run the wizard and pick a path under your home dir (preserving any existing configs), or create and `chown` the system path first:
+**Fix.** Re-run the wizard and pick a path under your home dir (preserving any existing configs), or create and `chown` the target storage directory first:
 ```bash
 arrstack install                                      # reconfigure in place and pick ~/arrstack/data
-sudo mkdir -p /srv/arrstack && sudo chown -R "$USER:$USER" /srv/arrstack
-arrstack install --install-dir /srv/arrstack          # or install into the chowned dir
+sudo mkdir -p /srv/arrstack/data && sudo chown -R "$USER:$USER" /srv/arrstack/data
+arrstack install                                      # or keep /srv/arrstack/data as storage_root
 ```
 **Prevention.** Default to `~/arrstack/data`. System paths need `sudo` plus `chown -R $USER:$USER` first.
 

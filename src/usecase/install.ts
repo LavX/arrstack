@@ -11,6 +11,7 @@ import {
   chownDirNoFollow,
   ensureDirNoFollow,
   readRegularFileNoFollow,
+  UnsafePathError,
 } from "../lib/fs.js";
 
 import type { PendingHubJob, State } from "../state/schema.js";
@@ -256,7 +257,8 @@ export function readSecretFromFile(
     if (raw === null) return undefined;
     const m = raw.match(re);
     return m?.[1]?.trim() || undefined;
-  } catch {
+  } catch (err) {
+    if (err instanceof UnsafePathError) throw err;
     return undefined;
   }
 }
@@ -394,7 +396,20 @@ export async function runInstall(
   const logPath = join(installDir, "install.log");
 
   mkdirSync(installDir, { recursive: true });
-  const log = createLogger(logPath);
+  // Preflight every installer-owned root file BEFORE opening install.log,
+  // reading existing secrets from .env, or mutating any files/Docker resources.
+  for (const rootFile of [
+    "install.log",
+    "state.json",
+    "admin.txt",
+    ".env",
+    "docker-compose.yml",
+    "Caddyfile",
+    "FIRST-RUN.md",
+  ]) {
+    assertSafeSubpathNoSymlinks(installDir, join(installDir, rootFile), { allowMissing: true });
+  }
+  const log = createLogger(logPath, { rootDir: installDir });
 
   // Guarded on-disk fallback: if a caller constructed a fresh State without
   // historical migration/completion fields, recover them from existing
@@ -486,7 +501,7 @@ export async function runInstall(
   const secrets: State["secrets"] = { ...(state.secrets ?? {}) };
   const legacyEncryptionKey =
     secrets.translator_encryption_key ??
-    readSecretFromFile(join(installDir, ".env"), /^ENCRYPTION_KEY=(.+)$/m);
+    readSecretFromFile(join(installDir, ".env"), /^ENCRYPTION_KEY=(.+)$/m, installDir);
   if (legacyEncryptionKey) {
     secrets.translator_encryption_key = legacyEncryptionKey;
   }
@@ -496,6 +511,7 @@ export async function runInstall(
   const legacyOpenrouterApiKey = readSecretFromFile(
     join(installDir, ".env"),
     /^OPENROUTER_API_KEY=(.+)$/m,
+    installDir,
   );
   const bazarrFlaskSecret =
     secrets.bazarr_flask_secret ??
@@ -535,21 +551,9 @@ export async function runInstall(
     bazarrHash = bazarrPbkdf2Hash(adminPassword);
   });
 
-  // Step 4: Preflight installer-owned root files against symlinks before mutating
-  // disk or Docker, then write .env (atomic no-follow, mode 600).
-  for (const rootFile of [
-    "state.json",
-    "admin.txt",
-    ".env",
-    "docker-compose.yml",
-    "Caddyfile",
-    "FIRST-RUN.md",
-  ]) {
-    assertSafeSubpathNoSymlinks(installDir, join(installDir, rootFile), { allowMissing: true });
-  }
-  // Mark existing installs as in-progress before rewriting any files on disk
-  // so a failure in Step 4b/Step 8 (after .env/compose changed) is still
-  // surfaced by `arrstack doctor`.
+  // Step 4: Mark existing installs as in-progress before rewriting any files on
+  // disk so a failure in Step 4b/Step 8 (after .env/compose changed) is still
+  // surfaced by `arrstack doctor`, then write .env (atomic no-follow, mode 600).
   if (diskState !== null) {
     try {
       writeState(installDir, {
@@ -584,6 +588,8 @@ export async function runInstall(
     });
     atomicWriteFileExclusive(join(installDir, ".env"), content, {
       mode: 0o600,
+      uid: state.puid,
+      gid: state.pgid,
       rootDir: installDir,
     });
   });
@@ -605,7 +611,8 @@ export async function runInstall(
     });
   }
 
-  // Step 5: Render docker-compose.yml (atomic no-follow, mode 644)
+  // Step 5: Render docker-compose.yml (atomic no-follow, mode 600 because it
+  // embeds Servarr API keys and potentially the WireGuard private key).
   await runStep("Render docker-compose.yml", onStep, log, async () => {
     const content = renderCompose(services, {
       installDir,
@@ -620,15 +627,17 @@ export async function runInstall(
       remoteMode: state.remote_access.mode,
     });
     atomicWriteFileExclusive(join(installDir, "docker-compose.yml"), content, {
-      mode: 0o644,
+      mode: 0o600,
+      uid: state.puid,
+      gid: state.pgid,
       rootDir: installDir,
     });
   });
 
-  // Step 6: Render Caddyfile (atomic no-follow; track whether an existing
-  // Caddyfile changed so a running Caddy container gets recreated to pick up
-  // the new single-file bind-mount inode).
-  let caddyfileReplaced = false;
+  // Step 6: Render Caddyfile (atomic no-follow; persist caddy_recreate_pending
+  // before replacing an existing Caddyfile so interrupted runs or failed
+  // recreations still force-recreate caddy on the next run to mount the new inode).
+  let caddyRecreatePending = Boolean(state.caddy_recreate_pending ?? diskState?.caddy_recreate_pending);
   await runStep("Render Caddyfile", onStep, log, async () => {
     const caddyfilePath = join(installDir, "Caddyfile");
     const prevCaddyfile = readRegularFileNoFollow(installDir, caddyfilePath);
@@ -639,11 +648,23 @@ export async function runInstall(
       vpn: { enabled: effectiveVpn.enabled },
     });
     if (prevCaddyfile !== content) {
+      if (prevCaddyfile !== null) {
+        caddyRecreatePending = true;
+        if (diskState !== null) {
+          writeState(installDir, {
+            ...diskState,
+            install_started_at: installStartedAt,
+            install_in_progress: true,
+            caddy_recreate_pending: true,
+          });
+        }
+      }
       atomicWriteFileExclusive(caddyfilePath, content, {
         mode: 0o644,
+        uid: state.puid,
+        gid: state.pgid,
         rootDir: installDir,
       });
-      caddyfileReplaced = prevCaddyfile !== null;
     }
   });
 
@@ -886,6 +907,7 @@ export async function runInstall(
         ? { bazarr_providers_provisioned: bazarrProvidersProvisioned }
         : {}),
       ...(hasPendingJobs ? { bazarr_providers_pending_jobs: bazarrProvidersPendingJobs } : {}),
+      ...(caddyRecreatePending ? { caddy_recreate_pending: true } : {}),
       api_keys: apiKeys,
       secrets,
       install_started_at: installStartedAt,
@@ -910,7 +932,10 @@ export async function runInstall(
     // never stores it, so without this a resumed install would generate a *new*
     // password, rewrite qBittorrent.conf with a new hash, and then fail to log
     // into the qbit container still running from the failed attempt.
-    writeAdminCredentials(installDir, state.admin.username, adminPassword, installStartedAt);
+    writeAdminCredentials(installDir, state.admin.username, adminPassword, installStartedAt, {
+      uid: state.puid,
+      gid: state.pgid,
+    });
   });
 
   // Step 9a: Prepare custom Caddy image (only when remote mode needs DNS
@@ -993,16 +1018,20 @@ export async function runInstall(
     }
 
     // Caddyfile is a single-file Docker bind mount. When we atomically replaced
-    // an existing Caddyfile (new inode), force-recreate caddy so any already-
-    // running container sees the replacement inode instead of the unlinked one.
-    if (caddyfileReplaced && state.services_enabled.includes("caddy")) {
+    // an existing Caddyfile (or inherited a pending recreate from an interrupted
+    // run), force-recreate caddy so it mounts the replacement inode. Fail the
+    // deploy if recreation fails so caddy_recreate_pending stays persisted for retry.
+    if (caddyRecreatePending && state.services_enabled.includes("caddy")) {
       const caddyRecreate = await d.execFn(
         ["docker", "compose", "-f", composeFile, "up", "-d", "--force-recreate", "--no-deps", "caddy"],
         { timeoutMs: 60_000 },
       );
       if (!caddyRecreate.ok) {
-        log.warn("caddy-recreate", `could not recreate caddy after Caddyfile update: ${caddyRecreate.stderr}`);
+        persistSnapshotState();
+        throw new Error(`failed to recreate caddy after Caddyfile update: ${caddyRecreate.stderr}`);
       }
+      caddyRecreatePending = false;
+      persistSnapshotState();
     }
 
     // If Bazarr+ config.yaml was written (either merged or recreated over a
@@ -1350,13 +1379,18 @@ export async function runInstall(
     });
     atomicWriteFileExclusive(join(installDir, "FIRST-RUN.md"), content, {
       mode: 0o644,
+      uid: state.puid,
+      gid: state.pgid,
       rootDir: installDir,
     });
   });
 
   // Step 14: Write admin.txt (atomic no-follow write, mode 600)
   await runStep("Write admin.txt", onStep, log, async () => {
-    writeAdminCredentials(installDir, state.admin.username, adminPassword);
+    writeAdminCredentials(installDir, state.admin.username, adminPassword, undefined, {
+      uid: state.puid,
+      gid: state.pgid,
+    });
   });
 
   // Step 15: Write final state
@@ -1366,12 +1400,14 @@ export async function runInstall(
       bazarr_legacy_translator_removed_at: _prevRemovedAt,
       bazarr_providers_pending_jobs: _prevJobs,
       install_in_progress: _prevInProg,
+      caddy_recreate_pending: _prevCaddyPending,
       ...baseState
     } = effectiveState;
     const hasPendingJobs = Object.keys(bazarrProvidersPendingJobs).length > 0;
     const completedAt = new Date(d.now()).toISOString();
     const finalState: State = {
       ...baseState,
+      ...(caddyRecreatePending ? { caddy_recreate_pending: true } : {}),
       ...(legacyConfirmPending ? { bazarr_legacy_translator_confirm_pending: true } : {}),
       ...(legacyConfirmPending && legacyRemovedAtIso
         ? { bazarr_legacy_translator_removed_at: legacyRemovedAtIso }

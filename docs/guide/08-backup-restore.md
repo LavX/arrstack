@@ -245,14 +245,29 @@ Always verify the backup mount, every separate source mount, and per-library fil
 # One-time: configure a remote named "b2"
 rclone config
 
-# Daily: encrypt and sync
-# Config archives are root-owned mode 0600, so run config sync via sudo (or as root in a system timer;
-# if running as root, configure once with `sudo rclone config` and omit `--config`).
-sudo rclone --config "$HOME/.config/rclone/rclone.conf" sync /mnt/backup/arrstack-configs b2:arrstack-backups/configs --transfers 4
-rclone sync ~/arrstack/data/media       b2:arrstack-backups/media    --transfers 4 --bwlimit 10M
+# Daily: verify mounts and source files BEFORE uploading off-site.
+# Config archives use `rclone copy` (archival; never deletes older off-site backups even if local retention changes).
+# Media sync checks source files and caps deletions with --max-delete 50 (add `mountpoint -q` if media lives on a separate mount).
+(
+  set -euo pipefail
+  trap 'echo "Off-site backup aborted at line $LINENO" >&2' ERR
+  mountpoint -q /mnt/backup
+  CFG_DIR=/mnt/backup/arrstack-configs
+  MEDIA_DIR="$HOME/arrstack/data/media"
+
+  CFG_FILE=$(sudo find "$CFG_DIR" -maxdepth 1 -name 'arrstack-configs-*.tar.gz' -type f -print -quit)
+  [[ -n "$CFG_FILE" ]] || { echo "Refusing off-site upload: no config archives found in $CFG_DIR" >&2; exit 1; }
+  MEDIA_FILE=$(find "$MEDIA_DIR" \( -type d ! -readable -prune \) -o -type f -print -quit)
+  [[ -n "$MEDIA_FILE" ]] || { echo "Refusing off-site media sync: no files found under $MEDIA_DIR" >&2; exit 1; }
+
+  # Config archives are root-owned mode 0600, so run config upload via sudo (or as root in a system timer;
+  # if running as root, configure once with `sudo rclone config` and omit `--config`).
+  sudo rclone --config "$HOME/.config/rclone/rclone.conf" copy "$CFG_DIR" b2:arrstack-backups/configs --transfers 4
+  rclone sync "$MEDIA_DIR" b2:arrstack-backups/media --transfers 4 --bwlimit 10M --max-delete 50
+)
 ```
 
-For sensitive data use `rclone config` with a `crypt` remote wrapping the bucket.
+For sensitive data use `rclone config` with a `crypt` remote wrapping the bucket (and enable bucket object versioning for extra protection against accidental deletion).
 
 ### Stopping containers for a consistent snapshot
 

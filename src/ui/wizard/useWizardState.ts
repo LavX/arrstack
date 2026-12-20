@@ -1,7 +1,9 @@
 import { useState, useEffect } from "react";
 import os from "node:os";
-import { statfsSync, readFileSync } from "node:fs";
+import { statfsSync } from "node:fs";
 import { resolve } from "node:path";
+import { readAdminCredentials } from "../../state/store.js";
+import { UnsafePathError } from "../../lib/fs.js";
 import { detectGpus, type GpuInfo } from "../../platform/gpu.js";
 import { resolveRenderVideoGids } from "../../platform/groups.js";
 import { isDockerInstalled, isDockerRunning, isComposeV2 } from "../../platform/docker.js";
@@ -218,6 +220,7 @@ export function buildStateFromWizard(
     ...(existing?.bazarr_providers_pending_jobs
       ? { bazarr_providers_pending_jobs: { ...existing.bazarr_providers_pending_jobs } }
       : {}),
+    ...(existing?.caddy_recreate_pending ? { caddy_recreate_pending: true } : {}),
     ...(existing?.install_completed_at
       ? { install_completed_at: existing.install_completed_at }
       : {}),
@@ -238,13 +241,14 @@ function detectTimezone(): string {
 }
 
 // Read the admin password from a previous install/attempt (admin.txt, mode 600)
-// so the wizard reuses it instead of generating a fresh one. Returns null when
-// there is no readable admin.txt.
+// without following symlinks so the wizard reuses it instead of generating a
+// fresh one. Returns null when there is no readable admin.txt; propagates
+// UnsafePathError on symlinks or special files.
 function readExistingAdminPassword(installDir: string): string | null {
   try {
-    const m = readFileSync(`${installDir}/admin.txt`, "utf-8").match(/^password:\s*(.+)$/m);
-    return m ? m[1].trim() : null;
-  } catch {
+    return readAdminCredentials(installDir)?.password ?? null;
+  } catch (err) {
+    if (err instanceof UnsafePathError) throw err;
     return null;
   }
 }

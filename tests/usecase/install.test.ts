@@ -11,6 +11,7 @@ import {
   type StepUpdate,
 } from "../../src/usecase/install.js";
 import { adminTxtGuardMessage, readAdminCredentials, readState, writeState } from "../../src/state/store.js";
+import { showPassword } from "../../src/usecase/show-password.js";
 import { UnsafePathError } from "../../src/lib/fs.js";
 import { buildStateFromWizard, type WizardState } from "../../src/ui/wizard/useWizardState.js";
 import { isInstallIncomplete } from "../../src/usecase/doctor.js";
@@ -1925,14 +1926,14 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     expect(upCalled).toBe(false);
   });
 
-  test("runInstall, adminTxtGuardMessage, and readAdminCredentials refuse symlinks for admin.txt, FIRST-RUN.md, and .env before touching external targets or Docker", async () => {
+  test("runInstall, showPassword, adminTxtGuardMessage, and readAdminCredentials refuse symlinks for install.log, admin.txt, FIRST-RUN.md, and .env before reading, truncating, or calling Docker", async () => {
     const outer = mkdtempSync(join(tmpdir(), "arrstack-symlink-outer-"));
     const dirsToClean: string[] = [outer];
     const externalTarget = join(outer, "external-secret.txt");
     writeFileSync(externalTarget, "ORIGINAL-EXTERNAL-CONTENT");
 
     try {
-      for (const symlinkName of ["admin.txt", "FIRST-RUN.md", ".env"]) {
+      for (const symlinkName of ["install.log", "admin.txt", "FIRST-RUN.md", ".env"]) {
         const dir = mkdtempSync(join(tmpdir(), "arrstack-symlink-inst-"));
         const storageDir = mkdtempSync(join(tmpdir(), "arrstack-symlink-data-"));
         dirsToClean.push(dir, storageDir);
@@ -1941,6 +1942,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         if (symlinkName === "admin.txt") {
           expect(adminTxtGuardMessage(dir)).toContain("Refusing unsafe path");
           expect(() => readAdminCredentials(dir)).toThrow(UnsafePathError);
+          await expect(showPassword(dir)).rejects.toThrow(UnsafePathError);
         }
 
         let dockerCalls = 0;
@@ -1981,6 +1983,72 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         expect(dockerCalls).toBe(0);
         expect(readFileSync(externalTarget, "utf-8")).toBe("ORIGINAL-EXTERNAL-CONTENT");
       }
+
+      // Also verify docker-compose.yml is written with mode 0600 and caddy_recreate_pending
+      // persists on recreate failure and retries on the next run even when Caddyfile matches.
+      const dir = mkdtempSync(join(tmpdir(), "arrstack-caddy-retry-"));
+      const storageDir = mkdtempSync(join(tmpdir(), "arrstack-caddy-data-"));
+      dirsToClean.push(dir, storageDir);
+      writeFileSync(join(dir, "Caddyfile"), "# old caddyfile\n");
+      const baseState: State = {
+        schema_version: 1,
+        installer_version: "1.2.3",
+        install_dir: dir,
+        storage_root: storageDir,
+        extra_paths: [],
+        admin: { username: "admin" },
+        services_enabled: ["caddy"],
+        gpu: { vendor: "none" },
+        remote_access: { mode: "none" },
+        local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
+        vpn: { enabled: false },
+        timezone: "UTC",
+        puid: 1000,
+        pgid: 1000,
+        subtitle_languages: ["en"],
+        api_keys: {},
+        secrets: {},
+      };
+      let recreateAttempts = 0;
+      await expect(
+        runInstall(baseState, "AdminPass123!", () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+              recreateAttempts += 1;
+              return { ok: false, code: 1, stdout: "", stderr: "transient docker error" };
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        }),
+      ).rejects.toThrow(/failed to recreate caddy/);
+      expect(recreateAttempts).toBe(1);
+      expect(statSync(join(dir, "docker-compose.yml")).mode & 0o777).toBe(0o600);
+      expect(readState(dir)?.caddy_recreate_pending).toBe(true);
+
+      // Second run sees identical Caddyfile content on disk, yet STILL recreates caddy
+      // because caddy_recreate_pending was persisted, and clears it on success.
+      await runInstall(readState(dir)!, "AdminPass123!", () => {}, {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        execFn: async (cmd) => {
+          const argv = Array.isArray(cmd) ? cmd : [cmd];
+          if (argv.includes("config") && argv.includes("--format")) {
+            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+          }
+          if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+            recreateAttempts += 1;
+          }
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        },
+      });
+      expect(recreateAttempts).toBe(2);
+      expect(readState(dir)?.caddy_recreate_pending).toBeUndefined();
     } finally {
       for (const d of dirsToClean) {
         rmSync(d, { recursive: true, force: true });

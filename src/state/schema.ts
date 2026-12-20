@@ -116,6 +116,10 @@ export const StateSchema = z.object({
   // Set by Step 8b / mid-install snapshots and cleared only by the final state
   // write, so doctor detects interrupted reconfigures even across backward clock steps.
   install_in_progress: z.boolean().optional(),
+  // Set before atomically replacing an existing Caddyfile (single-file Docker
+  // bind mount) and cleared only after `docker compose up -d --force-recreate --no-deps caddy`
+  // succeeds, so interrupted runs or failed recreations retry on the next run.
+  caddy_recreate_pending: z.boolean().optional(),
   last_updated_at: z.string().datetime().optional(),
 });
 

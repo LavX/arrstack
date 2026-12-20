@@ -1112,21 +1112,39 @@ test("runUpdate rejects Compose-interpolated media paths ($) with ZERO Docker ca
   );
   expect(colCalls.some((c) => c.argv.includes("up"))).toBe(false);
 
-  // Case 3: Symlinked Caddyfile is rejected with UnsafePathError before overwriting external target,
-  // and updating an existing real Caddyfile recreates caddy so its single-file bind mount gets the new inode.
+  // Case 3: Symlinked update.log, admin.txt, .env, or Caddyfile is rejected with UnsafePathError
+  // BEFORE captureImages, execFn, runStreaming, or any external file mutation.
   const externalFile = join(makeInstallDir(false, false), "outside.txt");
   writeFileSync(externalFile, "DO-NOT-TOUCH");
-  const symDir = makeInstallDir(true, false);
-  writeState(symDir, {
-    ...VALID_STATE,
-    install_dir: symDir,
-    services_enabled: ["caddy", "sonarr"],
-  });
-  symlinkSync(externalFile, join(symDir, "Caddyfile"));
-  const { deps: symDeps } = makeDeps();
-  await expect(silently(() => runUpdate(symDir, symDeps))).rejects.toThrow(UnsafePathError);
-  expect(readFileSync(externalFile, "utf-8")).toBe("DO-NOT-TOUCH");
+  for (const symlinkName of ["update.log", "admin.txt", ".env", "Caddyfile"]) {
+    const symDir = makeInstallDir(true, false);
+    writeState(symDir, {
+      ...VALID_STATE,
+      install_dir: symDir,
+      services_enabled: ["caddy", "sonarr"],
+    });
+    symlinkSync(externalFile, join(symDir, symlinkName));
+    let captureCount = 0;
+    let execCount = 0;
+    const { deps: symDeps, calls: symStreamCalls } = makeDeps({
+      captureImages: async () => {
+        captureCount += 1;
+        return {};
+      },
+      execFn: async () => {
+        execCount += 1;
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await expect(silently(() => runUpdate(symDir, symDeps))).rejects.toThrow(UnsafePathError);
+    expect(captureCount).toBe(0);
+    expect(execCount).toBe(0);
+    expect(symStreamCalls).toHaveLength(0);
+    expect(readFileSync(externalFile, "utf-8")).toBe("DO-NOT-TOUCH");
+  }
 
+  // Case 4: Updating an existing real Caddyfile writes compose as mode 0600, persists
+  // caddy_recreate_pending if caddy recreate fails, and retries recreation on the next update.
   const caddyUpdateDir = makeInstallDir(true, false);
   writeState(caddyUpdateDir, {
     ...VALID_STATE,
@@ -1134,7 +1152,8 @@ test("runUpdate rejects Compose-interpolated media paths ($) with ZERO Docker ca
     services_enabled: ["caddy", "sonarr"],
   });
   writeFileSync(join(caddyUpdateDir, "Caddyfile"), "# old caddyfile\n");
-  let caddyForceRecreated = false;
+  let caddyForceRecreates = 0;
+  let failRecreate = true;
   const { deps: caddyDeps } = makeDeps({
     execFn: async (cmd) => {
       const argv = Array.isArray(cmd) ? cmd : [cmd];
@@ -1142,11 +1161,23 @@ test("runUpdate rejects Compose-interpolated media paths ($) with ZERO Docker ca
         return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
       }
       if (argv.includes("--force-recreate") && argv.includes("caddy")) {
-        caddyForceRecreated = true;
+        caddyForceRecreates += 1;
+        if (failRecreate) {
+          return { ok: false, code: 1, stdout: "", stderr: "recreate failed" };
+        }
       }
       return { ok: true, code: 0, stdout: "", stderr: "" };
     },
   });
+  await expect(silently(() => runUpdate(caddyUpdateDir, caddyDeps))).rejects.toThrow(
+    /failed to recreate caddy/,
+  );
+  expect(caddyForceRecreates).toBe(1);
+  expect(statSync(join(caddyUpdateDir, "docker-compose.yml")).mode & 0o777).toBe(0o600);
+  expect(readState(caddyUpdateDir)?.caddy_recreate_pending).toBe(true);
+
+  failRecreate = false;
   await silently(() => runUpdate(caddyUpdateDir, caddyDeps));
-  expect(caddyForceRecreated).toBe(true);
+  expect(caddyForceRecreates).toBe(2);
+  expect(readState(caddyUpdateDir)?.caddy_recreate_pending).toBeUndefined();
 });

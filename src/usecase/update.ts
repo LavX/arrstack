@@ -1,6 +1,5 @@
 import {
   existsSync,
-  openSync,
   writeSync,
   closeSync,
   fsyncSync,
@@ -11,8 +10,10 @@ import { readStateOrExplain, writeState, readAdminCredentials } from "../state/s
 import { reconcileServices } from "../state/reconcile.js";
 import { exec } from "../lib/exec.js";
 import {
+  assertSafeSubpathNoSymlinks,
   atomicWriteFileExclusive,
   chmodRegularFileNoFollow,
+  openRegularFileWriteNoFollow,
   readRegularFileNoFollow,
   UnsafePathError,
 } from "../lib/fs.js";
@@ -93,8 +94,38 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     writeStateFn: deps?.writeStateFn ?? writeState,
   };
 
+  // Verify installDir, persisted media paths, and all installer-owned root files
+  // (including update.log, .env, admin.txt, docker-compose.yml, Caddyfile) BEFORE
+  // opening update.log or invoking any Docker/Compose command.
+  const installDirErr = validateInstallDirPath(installDir);
+  if (installDirErr) {
+    throw new Error(`Invalid install directory: ${installDirErr}`);
+  }
+  const mediaPaths = [state.storage_root, ...(state.extra_paths ?? [])];
+  const absMediaErr = validateAbsoluteMediaPaths(mediaPaths);
+  if (absMediaErr) {
+    throw new Error(`Invalid storage configuration: ${absMediaErr}`);
+  }
+  const mediaConflict = findMediaPurgeConflict(installDir, mediaPaths);
+  if (mediaConflict) {
+    throw new Error(`Invalid storage configuration: ${mediaConflict}`);
+  }
+  for (const rootFile of [
+    "update.log",
+    "state.json",
+    "admin.txt",
+    ".env",
+    "docker-compose.yml",
+    "Caddyfile",
+  ]) {
+    assertSafeSubpathNoSymlinks(installDir, join(installDir, rootFile), { allowMissing: true });
+  }
+
   const logPath = join(installDir, "update.log");
-  const fd = openSync(logPath, "a", 0o644);
+  const fd = openRegularFileWriteNoFollow(installDir, logPath, {
+    truncate: false,
+    mode: 0o644,
+  });
   const writeLine = (line: string): void => {
     const stamped = `${new Date().toISOString()} ${line}\n`;
     writeSync(fd, stamped);
@@ -113,22 +144,6 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
 
     const caddyfilePath = join(installDir, "Caddyfile");
     const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
-    // Verify installDir and persisted media paths are safe (explicit absolute
-    // paths, no '$' Compose interpolation, no colons/control chars, and no
-    // overlap with purgeable config/caddy dirs) BEFORE running any Docker/Compose command.
-    const installDirErr = validateInstallDirPath(installDir);
-    if (installDirErr) {
-      throw new Error(`Invalid install directory: ${installDirErr}`);
-    }
-    const mediaPaths = [state.storage_root, ...(state.extra_paths ?? [])];
-    const absMediaErr = validateAbsoluteMediaPaths(mediaPaths);
-    if (absMediaErr) {
-      throw new Error(`Invalid storage configuration: ${absMediaErr}`);
-    }
-    const mediaConflict = findMediaPurgeConflict(installDir, mediaPaths);
-    if (mediaConflict) {
-      throw new Error(`Invalid storage configuration: ${mediaConflict}`);
-    }
     // Validate Bazarr's config path and capture any live Bazarr API key
     // (plaintext or Fernet-encrypted) BEFORE running any Docker/Compose command.
     // Abort deployment if Bazarr is enabled and its config path traverses a
@@ -151,22 +166,16 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       }
     }
 
+    const prevCompose = readRegularFileNoFollow(installDir, composeFile);
+    const prevCaddy = readRegularFileNoFollow(installDir, caddyfilePath);
+    const prevComposeExisted = prevCompose !== null;
+    const prevCaddyExisted = prevCaddy !== null;
+
     const captureBeforeStart = d.now();
     logAndEcho("[update] capturing current image IDs");
     const before = await d.captureImages(composeFile);
     phaseTimes["capture-before"] = d.now() - captureBeforeStart;
 
-    // Regenerate installer-owned config files from the templates shipped with
-    // the CURRENT binary. Without this, a Caddyfile/compose.yml bug fixed in a
-    // newer installer version stays baked into the user's install dir forever
-    // — `arrstack update` would pull new images but Caddy would still serve
-    // the old config. State-derived files are deterministic, so rewriting is
-    // safe; the .env (which holds secrets like admin password / encryption
-    // key) is intentionally left alone.
-    const prevCompose = readRegularFileNoFollow(installDir, composeFile);
-    const prevCaddy = readRegularFileNoFollow(installDir, caddyfilePath);
-    const prevComposeExisted = prevCompose !== null;
-    const prevCaddyExisted = prevCaddy !== null;
     // Capture pre-deploy container ownership proof for ai-subtitle-translator
     // before `up -d --remove-orphans` removes it.
     const preLegacy = await captureOwnedLegacyTranslatorContainers(installDir, d.execFn);
@@ -251,12 +260,14 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       }
       deployed = true;
       // Caddyfile is a single-file Docker bind mount. If an existing Caddyfile
-      // was replaced atomically with a new inode, recreate caddy so any still-
-      // running container mounts the replacement inode.
+      // was replaced atomically with a new inode (or a previous run left
+      // caddy_recreate_pending set), recreate caddy so any still-running
+      // container mounts the replacement inode. Fail and persist the pending
+      // marker if recreation fails so the next update retries cleanly.
       const postCaddy = readRegularFileNoFollow(installDir, caddyfilePath);
+      const caddyChanged = prevCaddyExisted && postCaddy !== prevCaddy;
       if (
-        prevCaddyExisted &&
-        postCaddy !== prevCaddy &&
+        (caddyChanged || state.caddy_recreate_pending) &&
         reconciled.state.services_enabled.includes("caddy")
       ) {
         const caddyRecreate = await d.execFn(
@@ -264,24 +275,43 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
           { timeoutMs: 60_000 },
         );
         if (!caddyRecreate.ok) {
-          logAndEcho(`[update]   warning: could not recreate caddy after Caddyfile update: ${caddyRecreate.stderr}`);
+          (d.writeStateFn ?? writeState)(installDir, {
+            ...reconciled.state,
+            caddy_recreate_pending: true,
+            last_updated_at: new Date(d.now()).toISOString(),
+          });
+          throw new Error(
+            `failed to recreate caddy after Caddyfile update: ${caddyRecreate.stderr}`,
+          );
         }
       }
     } catch (err) {
       if (!deployed) {
         if (prevComposeExisted && prevCompose !== null) {
           atomicWriteFileExclusive(composeFile, prevCompose, {
-            mode: 0o644,
+            mode: 0o600,
+            uid: state.puid,
+            gid: state.pgid,
             rootDir: installDir,
           });
         } else {
           try { rmSync(composeFile, { force: true }); } catch { /* ignore */ }
         }
         if (prevCaddyExisted && prevCaddy !== null) {
-          atomicWriteFileExclusive(caddyfilePath, prevCaddy, {
-            mode: 0o644,
-            rootDir: installDir,
-          });
+          const curCaddy = readRegularFileNoFollow(installDir, caddyfilePath);
+          if (curCaddy !== prevCaddy) {
+            atomicWriteFileExclusive(caddyfilePath, prevCaddy, {
+              mode: 0o644,
+              uid: state.puid,
+              gid: state.pgid,
+              rootDir: installDir,
+            });
+            (d.writeStateFn ?? writeState)(installDir, {
+              ...state,
+              caddy_recreate_pending: true,
+              last_updated_at: new Date(d.now()).toISOString(),
+            });
+          }
         } else {
           try { rmSync(caddyfilePath, { force: true }); } catch { /* ignore */ }
         }
@@ -304,6 +334,11 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     const liveBazarrApiKey = postDeployBazarrApiKey ?? preDeployBazarrApiKey;
     let activeState = reconciled.state;
     let stateNeedsWrite = reconciled.changed;
+    if (activeState.caddy_recreate_pending) {
+      const { caddy_recreate_pending: _clearedCaddyPending, ...rest } = activeState;
+      activeState = rest;
+      stateNeedsWrite = true;
+    }
     if (liveBazarrApiKey && liveBazarrApiKey !== activeState.api_keys["bazarr"]) {
       activeState = {
         ...activeState,
@@ -599,7 +634,9 @@ async function regenerateInstallerConfig(
   });
 
   atomicWriteFileExclusive(composePath, composeContent, {
-    mode: 0o644,
+    mode: 0o600,
+    uid: state.puid,
+    gid: state.pgid,
     rootDir: installDir,
   });
   log(`[update]   wrote ${composePath}`);
@@ -607,6 +644,8 @@ async function regenerateInstallerConfig(
   if (prevCaddyContent !== caddyContent) {
     atomicWriteFileExclusive(caddyfilePath, caddyContent, {
       mode: 0o644,
+      uid: state.puid,
+      gid: state.pgid,
       rootDir: installDir,
     });
     log(`[update]   wrote ${caddyfilePath}`);

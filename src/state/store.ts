@@ -24,6 +24,12 @@ export function formatStateReadError(
   statePath: string,
   installDir: string,
 ): Error {
+  if (err instanceof UnsafePathError) {
+    return new Error(
+      `Refusing unsafe path ${statePath}: ${err.message}.\n` +
+        `Remove the symlink or special file manually before running arrstack.`,
+    );
+  }
   const code = err?.code;
   if (code === "EACCES" || code === "EPERM") {
     return new Error(
@@ -141,6 +147,7 @@ export function writeAdminCredentials(
   username: string,
   password: string,
   generatedAt: string = new Date().toISOString(),
+  ownership?: { uid?: number; gid?: number },
 ): void {
   const lines = [
     `username: ${username}`,
@@ -151,6 +158,8 @@ export function writeAdminCredentials(
   atomicWriteFileExclusive(join(installDir, "admin.txt"), lines, {
     mode: 0o600,
     rootDir: installDir,
+    uid: ownership?.uid,
+    gid: ownership?.gid,
   });
 }
 
@@ -159,5 +168,7 @@ export function writeState(installDir: string, state: State): void {
   atomicWriteFileExclusive(statePath, JSON.stringify(state, null, 2), {
     mode: 0o600,
     rootDir: installDir,
+    uid: state.puid,
+    gid: state.pgid,
   });
 }

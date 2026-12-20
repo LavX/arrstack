@@ -5,6 +5,7 @@ import {
   fchownSync,
   fstatSync,
   fsyncSync,
+  ftruncateSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -493,5 +494,74 @@ export function chmodRegularFileNoFollow(
       fd = null;
       safeClose(toClose);
     }
+  }
+}
+
+/**
+ * Open a regular file for writing/appending under `rootDir` via pinned parent
+ * directory FDs (`O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`).
+ * Never follows symlinks, never blocks on FIFOs, and verifies `fstatSync(fd).isFile()`
+ * BEFORE truncating so special files are never altered. Throws `UnsafePathError`
+ * on symlinks, FIFOs, sockets, or directories.
+ */
+export function openRegularFileWriteNoFollow(
+  rootDir: string,
+  filePath: string,
+  opts: { truncate: boolean; mode?: number },
+): number {
+  const segments = splitRelativeSegments(rootDir, filePath);
+  const absRoot = resolve(rootDir);
+  const fullPath = join(absRoot, ...segments);
+  const parentSegs = segments.slice(0, -1);
+  const fileName = segments[segments.length - 1];
+  const parent = openDirChainNoFollow(rootDir, parentSegs, { allowMissing: false });
+  if (parent === null) {
+    throw new UnsafePathError(`parent directory missing for ${fullPath}`);
+  }
+  let fd: number | null = null;
+  try {
+    const mode = opts.mode ?? 0o600;
+    const flags =
+      fsConstants.O_WRONLY |
+      fsConstants.O_CREAT |
+      (opts.truncate ? 0 : fsConstants.O_APPEND) |
+      (fsConstants.O_NOFOLLOW ?? 0) |
+      (fsConstants.O_NONBLOCK ?? 0) |
+      (fsConstants.O_NOCTTY ?? 0);
+    const targetOpPath = `/proc/self/fd/${parent.fd}/${fileName}`;
+    try {
+      fd = openSync(targetOpPath, flags, mode);
+    } catch (err: any) {
+      const code = err?.code;
+      if (
+        code === "ELOOP" ||
+        code === "ENXIO" ||
+        code === "EISDIR" ||
+        code === "ENOTDIR"
+      ) {
+        throw new UnsafePathError(
+          `refusing to open non-regular or symlinked file ${fullPath} (${code})`,
+        );
+      }
+      throw err;
+    }
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new UnsafePathError(`expected regular file at ${fullPath}`);
+    }
+    if (opts.truncate) {
+      ftruncateSync(fd, 0);
+    }
+    try {
+      fchmodSync(fd, mode);
+    } catch {
+      /* ignore if non-owner */
+    }
+    const resultFd = fd;
+    fd = null;
+    return resultFd;
+  } finally {
+    if (fd !== null) safeClose(fd);
+    if (parent.owned) safeClose(parent.fd);
   }
 }

@@ -29,6 +29,7 @@ import {
 import { runUninstall } from "../../src/usecase/uninstall.js";
 import { prepareCaddyAutosaveDir } from "../../src/usecase/install.js";
 import { UnsafePathError, chownDirNoFollow } from "../../src/lib/fs.js";
+import { shellQuote } from "../../src/lib/shell.js";
 import { writeState } from "../../src/state/store.js";
 
 const tempDirs: string[] = [];
@@ -1610,10 +1611,10 @@ test("end-to-end non-traversable config/caddy/caddy (0000) classifies as warn_ca
         warn: (_step, msg) => chownWarnings.push(msg),
       }),
     ).not.toThrow();
-    expect(
-      chownWarnings.some(
-        (w) => w.includes("Could not chown") && w.includes("sudo chown 0:0") && !w.includes("chmod 700"),
-      ),
-    ).toBe(true);
+    const expectedUid = process.getuid();
+    expect(chownWarnings).toEqual([
+      `Could not chown ${caddyAuto} to 0:0 (owner uid ${expectedUid}, mode 0700). ` +
+        `Optional: sudo chown 0:0 ${shellQuote(caddyAuto)}`,
+    ]);
   }
 });

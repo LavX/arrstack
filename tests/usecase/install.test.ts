@@ -313,9 +313,12 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       { mode: 0o644 },
     );
     // Existing OCI owner ID file so opt-out cleanup executes.
+    const ownerId = "aabbccdd11223344";
+    const selfCid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ociCtrId = "1111111111111111111111111111111111111111111111111111111111111111";
     const hubDir = join(installDir, "config", "bazarr", "provider_hub");
     mkdirSync(hubDir, { recursive: true });
-    writeFileSync(join(hubDir, "oci_owner_id"), "owner-abc123\n");
+    writeFileSync(join(hubDir, "oci_owner_id"), `${ownerId}\n`);
 
     let seenStatusKey = "";
     let patchCount = 0;
@@ -339,14 +342,31 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         const argv = Array.isArray(cmd) ? cmd : [cmd];
         dockerCalls.push(argv);
         if (argv.includes("ps") && argv.includes("bazarr")) {
-          return { ok: true, code: 0, stdout: "bazarr-cid-1\n", stderr: "" };
+          return { ok: true, code: 0, stdout: `${selfCid}\n`, stderr: "" };
+        }
+        if (argv[1] === "inspect" && argv.includes("{{json .}}")) {
+          return {
+            ok: true,
+            code: 0,
+            stdout: JSON.stringify({
+              Id: ociCtrId,
+              Config: {
+                Labels: {
+                  "bazarr-plus.managed": "true",
+                  "bazarr-plus.owner": ownerId,
+                  "bazarr-plus.creator": selfCid,
+                },
+              },
+            }),
+            stderr: "",
+          };
         }
         if (argv[1] === "inspect") {
           // Container started AFTER merge -> must skip redundant `restart bazarr`.
           return { ok: true, code: 0, stdout: "2026-12-20T12:00:05.000Z\n", stderr: "" };
         }
-        if (argv[1] === "ps" && argv.includes("label=bazarr-plus.owner=owner-abc123")) {
-          return { ok: true, code: 0, stdout: "oci-ctr-1\n", stderr: "" };
+        if (argv[1] === "ps" && argv.includes(`label=bazarr-plus.owner=${ownerId}`)) {
+          return { ok: true, code: 0, stdout: `${ociCtrId}\n`, stderr: "" };
         }
         return { ok: true, code: 0, stdout: "", stderr: "" };
       },
@@ -378,8 +398,8 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     // Container started after merge -> zero `restart bazarr` calls.
     expect(dockerCalls.some((c) => c.includes("restart") && c.includes("bazarr"))).toBe(false);
 
-    // OCI opt-out removed the scoped container.
-    expect(dockerCalls.some((c) => c.join(" ") === "docker rm -f oci-ctr-1")).toBe(true);
+    // OCI opt-out removed the scoped container by verified full ID.
+    expect(dockerCalls.some((c) => c.join(" ") === `docker rm -f ${ociCtrId}`)).toBe(true);
   });
 
   test("reconfigure never resurrects a rejected stored key when ciphertext cannot be decrypted (mints fresh key instead)", async () => {
@@ -1164,15 +1184,19 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     expect(saved.bazarr_legacy_translator_removed_at).toBe("2026-12-20T13:59:00.000Z");
   });
 
-  test("runInstall after backing up/removing state.json preserves user-removed Bazarr providers when config.yaml already exists", async () => {
+  test("runInstall after backing up/removing state.json preserves user-removed Bazarr providers when db/bazarr.db exists, while a crashed first install without db still installs defaults", async () => {
     const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
     const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
     dirs.push(installDir, storageDir);
 
-    // Pre-existing Bazarr config.yaml on disk, but NO state.json (e.g. user ran mv state.json state.json.bak).
+    // Case 1: Pre-existing Bazarr config.yaml AND db/bazarr.db on disk, but NO state.json
+    // (e.g. user ran mv state.json state.json.bak && arrstack install).
     const bzCfgDir = join(installDir, "config", "bazarr", "config");
+    const bzDbDir = join(installDir, "config", "bazarr", "db");
     mkdirSync(bzCfgDir, { recursive: true });
+    mkdirSync(bzDbDir, { recursive: true });
     writeFileSync(join(bzCfgDir, "config.yaml"), "auth:\n  apikey: existing-key\n  type: form\n", { mode: 0o600 });
+    writeFileSync(join(bzDbDir, "bazarr.db"), "sqlite");
 
     let hubMutations = 0;
     globalThis.fetch = (async (url: any, init: any = {}) => {
@@ -1225,5 +1249,74 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     const saved = readState(installDir)!;
     expect(saved.install_in_progress).toBe(false);
     expect(saved.bazarr_providers_provisioned).toContain("addic7ed");
+
+    // Case 2: Crashed first install left config.yaml on disk WITHOUT db/bazarr.db and WITHOUT state.json.
+    // Re-running runInstall MUST still install default providers instead of treating it as pre-history!
+    const crashDir = mkdtempSync(join(tmpdir(), "arrstack-crash-"));
+    dirs.push(crashDir);
+    const crashBzCfg = join(crashDir, "config", "bazarr", "config");
+    mkdirSync(crashBzCfg, { recursive: true });
+    writeFileSync(join(crashBzCfg, "config.yaml"), "auth:\n  apikey: prewritten-key\n  type: form\n", { mode: 0o600 });
+
+    const crashInstalled: string[] = [];
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) return new Response(JSON.stringify([]), { status: 200 });
+      if (u.includes("/api/system/languages")) return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
+      if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) {
+        return new Response(
+          JSON.stringify({
+            entries: [
+              { source: "official", provider_id: "addic7ed", version: "1.0.0", trusted: true },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({
+            data: crashInstalled.map((id) => ({ provider_id: id, state: "active", enabled: true })),
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+        const parsed = JSON.parse(String(init.body));
+        crashInstalled.push(parsed.provider_id);
+        return new Response(JSON.stringify({ job_id: 88 }), { status: 202 });
+      }
+      if (u.endsWith("/api/system/jobs?id=88")) {
+        return new Response(
+          JSON.stringify({ data: [{ job_id: 88, session: "sess-88", status: "completed" }] }),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    await runInstall(
+      makeState(crashDir, storageDir, {
+        services_enabled: ["bazarr"],
+        install_completed_at: undefined,
+        bazarr_providers_provisioned: undefined,
+      }),
+      "AdminPass123!",
+      () => {},
+      {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      },
+    );
+
+    expect(crashInstalled).toEqual(["addic7ed"]);
+    expect(readState(crashDir)?.bazarr_providers_provisioned).toEqual(["addic7ed"]);
   });
 });

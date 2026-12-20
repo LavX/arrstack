@@ -753,34 +753,43 @@ async function fetchSystemJob(
     if (!j || typeof j !== "object" || !Array.isArray(j.data)) {
       return { status: "unavailable", reason: "malformed payload" };
     }
-    let matched: SystemJobRow | undefined;
-    for (const raw of j.data) {
-      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-        return { status: "unavailable", reason: "malformed job entry" };
-      }
-      const row = raw as Record<string, unknown>;
-      if (typeof row.job_id !== "number" || !Number.isInteger(row.job_id)) {
-        return { status: "unavailable", reason: "malformed job_id" };
-      }
-      if (row.job_id !== jobId) continue;
-      if (matched) {
-        return { status: "unavailable", reason: "duplicate job_id" };
-      }
-      if (typeof row.session !== "string" || !row.session.trim()) {
-        return { status: "unavailable", reason: "missing job session" };
-      }
-      if (typeof row.status !== "string" || !VALID_JOB_STATUSES.has(row.status)) {
-        return { status: "unavailable", reason: "invalid job status" };
-      }
-      matched = {
+    // Bazarr+ filters /api/system/jobs?id=<jobId> strictly to the requested ID
+    // (bazarr/app/jobs_queue.py), so data must be empty (confirmed absent) or a
+    // single validated row matching jobId. Any extra or non-matching entry is
+    // contradictory and treated as unavailable so pending retries are preserved.
+    if (j.data.length === 0) {
+      return { status: "absent" };
+    }
+    if (j.data.length > 1) {
+      return { status: "unavailable", reason: "unexpected multiple job entries" };
+    }
+    const raw = j.data[0];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return { status: "unavailable", reason: "malformed job entry" };
+    }
+    const row = raw as Record<string, unknown>;
+    if (typeof row.job_id !== "number" || !Number.isInteger(row.job_id)) {
+      return { status: "unavailable", reason: "malformed job_id" };
+    }
+    if (row.job_id !== jobId) {
+      return { status: "unavailable", reason: `unexpected job_id ${row.job_id}` };
+    }
+    if (typeof row.session !== "string" || !row.session.trim()) {
+      return { status: "unavailable", reason: "missing job session" };
+    }
+    if (typeof row.status !== "string" || !VALID_JOB_STATUSES.has(row.status)) {
+      return { status: "unavailable", reason: "invalid job status" };
+    }
+    return {
+      status: "found",
+      job: {
         job_id: jobId,
         session: row.session.trim(),
         job_name: typeof row.job_name === "string" ? row.job_name : undefined,
         status: row.status as SystemJobStatus,
         error: row.error as SystemJobRow["error"],
-      };
-    }
-    return matched ? { status: "found", job: matched } : { status: "absent" };
+      },
+    };
   } catch (err) {
     return { status: "unavailable", reason: (err as Error).message ?? "network error" };
   }

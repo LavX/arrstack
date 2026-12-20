@@ -798,6 +798,17 @@ test("readStateOrExplain throws safe backup guidance leaving corrupt state.json 
     opensubtitles: { job_id: 77 },
     podnapisi: { job_id: null },
   });
+
+  // Whitespace-only persisted session must fail validation rather than entering keyed reconciliation.
+  writeFileSync(
+    join(dir, "state.json"),
+    JSON.stringify({
+      ...VALID_STATE,
+      install_dir: dir,
+      bazarr_providers_pending_jobs: { opensubtitles: { job_id: 55, session: "   " } },
+    }),
+  );
+  expect(() => readStateOrExplain(dir)).toThrow(/Cannot load/);
 });
 
 test("runUpdate seeds arr admin credentials from admin.txt after a failed install", async () => {

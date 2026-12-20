@@ -929,6 +929,12 @@ describe("configureBazarrProviderHub", () => {
       [{ job_id: 55, session: "sess-A" }],
       [{ job_id: 55, status: "running" }],
       [{ job_id: 55, session: "sess-A", status: "bogus" }],
+      [{ job_id: "55", session: "sess-A", status: "running" }],
+      [{ job_id: 55.5, session: "sess-A", status: "running" }],
+      [{ job_id: 56 }],
+      [{ job_id: 56, session: "sess-A", status: "completed" }],
+      [{ job_id: 55, session: "sess-A", status: "running" }, { job_id: 56, session: "sess-A", status: "completed" }],
+      [{ job_id: 56, session: "sess-A", status: "running" }, { job_id: 56, session: "sess-A", status: "running" }],
       [{ job_id: 55, session: "sess-A", status: "running" }, { job_id: 55, session: "sess-A", status: "running" }],
     ];
     for (const data of malformedPayloads) {

@@ -12,6 +12,7 @@ import { showPassword } from "./usecase/show-password.js";
 import { runUninstall } from "./usecase/uninstall.js";
 import { tailLogs } from "./usecase/logs.js";
 import { purgeInstallDir } from "./usecase/cleanup.js";
+import { cleanupBazarrManagedOci } from "./wiring/bazarr-oci.js";
 import { runHosts, revertHosts } from "./usecase/hosts.js";
 import { exec } from "./lib/exec.js";
 import { shellQuote } from "./lib/shell.js";
@@ -62,9 +63,27 @@ program
           console.warn(`docker compose down returned an error: ${down.stderr}`);
         }
       }
-      const removed = await purgeInstallDir(installDir);
+      const ociCleanup = await cleanupBazarrManagedOci(installDir, {
+        log: (msg) => console.log(msg),
+      });
+      if (ociCleanup.incomplete) {
+        const filter = ociCleanup.ownerId
+          ? `--filter label=bazarr-plus.managed=true --filter label=bazarr-plus.owner=${ociCleanup.ownerId}`
+          : "--filter label=bazarr-plus.managed=true";
+        console.warn(
+          `Warning: Bazarr+ managed OCI cleanup was incomplete. Inspect leftover resources with: docker ps -a ${filter}`,
+        );
+      }
+      const removed = await purgeInstallDir(installDir, {
+        preserveOciOwnerId: ociCleanup.incomplete,
+      });
       for (const path of removed) {
         console.log(`Removed: ${path}`);
+      }
+      if (ociCleanup.incomplete) {
+        console.warn(
+          `Preserved ${join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id")} so remaining OCI resources can be cleaned up.`,
+        );
       }
     }
     // --fresh purges the dir (removing admin.txt) just above, so only guard a

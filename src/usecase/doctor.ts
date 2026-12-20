@@ -145,7 +145,11 @@ export async function runDoctor(installDir: string): Promise<void> {
     );
     if (!cs) {
       allOk = false;
-      fail(svc.name, "container not found", `Run: docker compose -f ${composeFile} up -d ${svc.id}`);
+      fail(
+        svc.name,
+        "container not found",
+        `Run: docker compose -f ${shellQuote(composeFile)} up -d ${svc.id}`,
+      );
       continue;
     }
 
@@ -159,7 +163,7 @@ export async function runDoctor(installDir: string): Promise<void> {
       fail(
         svc.name,
         `state: ${cs.State}${healthLabel}`,
-        `Run: docker compose -f ${composeFile} logs ${svc.id}`
+        `Run: docker compose -f ${shellQuote(composeFile)} logs ${svc.id}`
       );
     }
   }
@@ -181,11 +185,19 @@ export async function runDoctor(installDir: string): Promise<void> {
             pass(svc.name, `${url} → ${res.status}`);
           } else {
             allOk = false;
-            fail(svc.name, `${url} → ${res.status}`, `Check logs: arrstack logs ${svc.id}`);
+            fail(
+              svc.name,
+              `${url} → ${res.status}`,
+              `Check logs: arrstack logs ${svc.id} --install-dir ${shellQuote(installDir)}`,
+            );
           }
         } catch (err: any) {
           allOk = false;
-          fail(svc.name, `${url} unreachable: ${err.message}`, `Check logs: arrstack logs ${svc.id}`);
+          fail(
+            svc.name,
+            `${url} unreachable: ${err.message}`,
+            `Check logs: arrstack logs ${svc.id} --install-dir ${shellQuote(installDir)}`,
+          );
         }
       })
     );

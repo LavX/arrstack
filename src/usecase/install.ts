@@ -14,6 +14,7 @@ import { reconcileServices } from "../state/reconcile.js";
 import type { Logger } from "../lib/log.js";
 import { createLogger } from "../lib/log.js";
 import { exec } from "../lib/exec.js";
+import { shellQuote } from "../lib/shell.js";
 import { createStorageLayout } from "../storage/layout.js";
 import { generateApiKey } from "../lib/random.js";
 import { bcryptHash, qbitPbkdf2Hash, bazarrPbkdf2Hash } from "../auth/hash.js";
@@ -145,8 +146,8 @@ export async function waitForHealth(
   throw new Error(
     `${service} did not become healthy within ${timeoutMs / 1000}s.\n` +
     `Last logs (last 200 lines):\n${tail}\n` +
-    `Full logs: docker compose -f ${installDir}/docker-compose.yml logs ${service}\n` +
-    `Install log: ${installDir}/install.log`
+    `Full logs: docker compose -f ${shellQuote(join(installDir, "docker-compose.yml"))} logs ${service}\n` +
+    `Install log: ${shellQuote(join(installDir, "install.log"))}`
   );
 }
 
@@ -354,11 +355,15 @@ export async function runInstall(
   for (const [k, v] of Object.entries(effectiveState.bazarr_providers_pending_jobs ?? {})) {
     bazarrProvidersPendingJobs[k] = { ...v };
   }
-  // Any pre-existing Bazarr config.yaml merged during this run (either a
-  // pre-history upgrade or recovery after moving/backing up state.json) means
-  // Bazarr was already configured before this install: leave provider history
-  // undefined so Hub update mode respects user-removed providers.
-  const isLegacyPreHistoryBazarr = () => bazarrConfigMerged;
+  // Only treat a merged config.yaml as a pre-history Bazarr+ installation when
+  // either state.json records a prior completion OR Bazarr+ has actually booted
+  // and created db/bazarr.db (so a crashed first install that wrote config.yaml
+  // in Step 7 before dying still installs default subtitle providers).
+  const hasExistingBazarrDb = () =>
+    existsSync(join(installDir, "config", "bazarr", "db", "bazarr.db"));
+  const isLegacyPreHistoryBazarr = () =>
+    bazarrConfigMerged &&
+    (Boolean(effectiveState.install_completed_at) || hasExistingBazarrDb());
 
   const services = getServicesByIds(state.services_enabled);
 
@@ -971,9 +976,14 @@ export async function runInstall(
   // mode so user-disabled and user-removed providers are preserved.
   if (has("bazarr")) {
     const hubMode =
-      Boolean(effectiveState.install_completed_at) || bazarrConfigMerged ? "update" : "install";
+      Boolean(effectiveState.install_completed_at) ||
+      isLegacyPreHistoryBazarr() ||
+      (bazarrProvidersProvisioned !== undefined && bazarrProvidersProvisioned.length > 0)
+        ? "update"
+        : "install";
     // Step 8b already initialized bazarrProvidersProvisioned to [] for any
-    // brand-new Bazarr, leaving it undefined only for legacy pre-history upgrades.
+    // brand-new or unbooted Bazarr, leaving it undefined only for pre-history
+    // upgrades or recovery over an existing Bazarr+ database.
     const previouslyProvisioned = bazarrProvidersProvisioned;
     await runStep("Installing Bazarr subtitle providers (Provider Hub)", onStep, log, async () => {
       let hubCompleted = false;

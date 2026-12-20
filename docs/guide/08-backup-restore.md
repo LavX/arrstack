@@ -29,13 +29,15 @@ Your media library is irreplaceable to you. Your configs took an hour of tuning 
   mountpoint -q /mnt/backup
   SRC_FILE=$(find "$SRC" \( -type d ! -readable -prune \) -o -type f -print -quit)
   [[ -n "$SRC_FILE" ]] || { echo "Refusing rsync --delete: no files found under $SRC" >&2; exit 1; }
+  shopt -s dotglob nullglob
   for dst_sub in "$DST"/*/; do
     [[ -d "$dst_sub" ]] || continue
     sub=$(basename "$dst_sub")
-    if [[ -n "$(find "$dst_sub" \( -type d ! -readable -prune \) -o -type f -print -quit)" ]]; then
-      [[ -d "$SRC/$sub" ]] || { echo "Refusing rsync --delete: $SRC/$sub is missing (unmounted?)" >&2; exit 1; }
+    DST_FILE=$(find "$dst_sub" \( -type d ! -readable -prune \) -o -type f -print -quit)
+    if [[ -n "$DST_FILE" ]]; then
+      [[ -d "$SRC/$sub" ]] || { echo "Refusing rsync --delete: $SRC/$sub is missing (unmounted? If intentionally retired, remove $dst_sub from the backup first)" >&2; exit 1; }
       SUB_FILE=$(find "$SRC/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)
-      [[ -n "$SUB_FILE" ]] || { echo "Refusing rsync --delete: $SRC/$sub has no files (unmounted?)" >&2; exit 1; }
+      [[ -n "$SUB_FILE" ]] || { echo "Refusing rsync --delete: $SRC/$sub has no files (unmounted? If intentionally retired, remove $dst_sub from the backup first)" >&2; exit 1; }
     fi
   done
   rsync -aAX --delete --max-delete=50 "$SRC/" "$DST/"
@@ -143,7 +145,7 @@ mkdir -p "$DEST"
 chmod 700 "$DEST"
 
 MEMBERS=(arrstack/state.json arrstack/admin.txt arrstack/config)
-if [[ -f "$SRC_HOME/arrstack/FIRST-RUN.md" ]]; then
+if [[ -f "$SRC_HOME/arrstack/FIRST-RUN.md" && ! -L "$SRC_HOME/arrstack/FIRST-RUN.md" ]]; then
   MEMBERS+=(arrstack/FIRST-RUN.md)
 fi
 
@@ -191,19 +193,21 @@ Always verify the backup mount, every separate source mount, and per-library fil
     exit 1
   }
 
-  # Verify every backed-up library directory in DST still exists and has files in SRC
-  # before allowing deletions (covers tv, movies, music, and any custom libraries)
+  # Verify every backed-up library directory in DST (including hidden folders via dotglob) still
+  # exists and has files in SRC before allowing deletions
+  shopt -s dotglob nullglob
   for dst_sub in "$DST"/*/; do
     [[ -d "$dst_sub" ]] || continue
     sub=$(basename "$dst_sub")
-    if [[ -n "$(find "$dst_sub" \( -type d ! -readable -prune \) -o -type f -print -quit)" ]]; then
+    DST_FILE=$(find "$dst_sub" \( -type d ! -readable -prune \) -o -type f -print -quit)
+    if [[ -n "$DST_FILE" ]]; then
       [[ -d "$SRC/$sub" ]] || {
-        echo "Refusing rsync --delete: $SRC/$sub is missing (unmounted library mount?)" >&2
+        echo "Refusing rsync --delete: $SRC/$sub is missing (unmounted library mount? If intentionally retired, remove $dst_sub from the backup first)" >&2
         exit 1
       }
       SUB_FILE=$(find "$SRC/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)
       [[ -n "$SUB_FILE" ]] || {
-        echo "Refusing rsync --delete: $SRC/$sub has no files (unmounted library mount?)" >&2
+        echo "Refusing rsync --delete: $SRC/$sub has no files (unmounted library mount? If intentionally retired, remove $dst_sub from the backup first)" >&2
         exit 1
       }
     fi
@@ -383,12 +387,18 @@ Prereqs on the new host: Docker, Compose v2, `jq`, `rsync`, and your config + me
   mkdir -p "$HOME/arrstack"
   sudo tar -xzf "$ARCHIVE" -C "$HOME"
 
-  # 5. Align ownership ONLY on the restored installer files and config/ (leaving any pre-existing
-  #    ~/arrstack/data media untouched), verify no nested mounts sit under config/, and atomically
-  #    update puid/pgid/install_dir (and default ~/arrstack/data storage_root if the username changed)
+  # 5. Reject any symlinks extracted from the archive, verify no nested mounts sit under config/,
+  #    align ownership ONLY on restored installer files and config/ (leaving any pre-existing
+  #    ~/arrstack/data media untouched), and atomically update puid/pgid/install_dir/storage_root
   NEW_UID=$(id -u)
   NEW_GID=$(id -g)
   NEW_DIR="$HOME/arrstack"
+  for restored in state.json admin.txt FIRST-RUN.md config; do
+    if [[ -L "$NEW_DIR/$restored" ]]; then
+      echo "Refusing restore: archive extracted unexpected symlink at $NEW_DIR/$restored" >&2
+      exit 1
+    fi
+  done
   REAL_CONFIG=$(realpath "$NEW_DIR/config")
   CONFIG_MOUNTS=$(findmnt -J -l -o TARGET | jq -r --arg p "$REAL_CONFIG/" '.. | objects | .target? // empty | select(startswith($p) or . == ($p | rtrimstr("/")))')
   if [[ -n "$CONFIG_MOUNTS" ]]; then

@@ -228,13 +228,14 @@ export function ensureDirNoFollow(rootDir: string, targetDir: string): void {
 /**
  * Change ownership of a real directory under `rootDir` via pinned directory-FD
  * traversal (`O_DIRECTORY | O_NOFOLLOW`) and descriptor-based `fchownSync`.
- * Ignores non-root EPERM.
+ * Ignores non-root EPERM unless `{ strict: true }` is passed.
  */
 export function chownDirNoFollow(
   rootDir: string,
   dirPath: string,
   uid: number,
   gid: number,
+  opts: { strict?: boolean } = {},
 ): void {
   const segments = splitRelativeSegments(rootDir, dirPath);
   const res = openDirChainNoFollow(rootDir, segments, { allowMissing: false });
@@ -242,7 +243,8 @@ export function chownDirNoFollow(
   try {
     try {
       fchownSync(res.fd, uid, gid);
-    } catch {
+    } catch (err) {
+      if (opts.strict) throw err;
       /* non-root */
     }
   } finally {

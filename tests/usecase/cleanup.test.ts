@@ -28,6 +28,7 @@ import {
 } from "../../src/usecase/cleanup.js";
 import { runUninstall } from "../../src/usecase/uninstall.js";
 import { prepareCaddyAutosaveDir } from "../../src/usecase/install.js";
+import { UnsafePathError, chownDirNoFollow } from "../../src/lib/fs.js";
 import { writeState } from "../../src/state/store.js";
 
 const tempDirs: string[] = [];
@@ -1562,14 +1563,14 @@ test("end-to-end non-traversable config/caddy/caddy (0000) classifies as warn_ca
   writeFileSync(join(caddyAuto, "autosave.json"), "{}");
   writeFileSync(join(stackDir, "config", "sonarr.txt"), "removable");
 
-  // Symlink at config/caddy/caddy MUST still abort prepareCaddyAutosaveDir
+  // Symlink at config/caddy/caddy MUST still abort prepareCaddyAutosaveDir with UnsafePathError
   const symStack = join(root, "sym-stack");
   const symCaddyCfg = join(symStack, "config", "caddy");
   const outsideTarget = join(root, "outside-target");
   mkdirSync(symCaddyCfg, { recursive: true });
   mkdirSync(outsideTarget, { recursive: true });
   symlinkSync(outsideTarget, join(symCaddyCfg, "caddy"));
-  expect(() => prepareCaddyAutosaveDir(symStack, symCaddyCfg, 1000, 1000)).toThrow();
+  expect(() => prepareCaddyAutosaveDir(symStack, symCaddyCfg, 1000, 1000)).toThrow(UnsafePathError);
 
   if (typeof process.getuid === "function" && process.getuid() !== 0) {
     chmodSync(caddyAuto, 0o000);
@@ -1583,14 +1584,26 @@ test("end-to-end non-traversable config/caddy/caddy (0000) classifies as warn_ca
     const disp = classifyFreshPartialPurge({ ...purgeRes, ownerIdPreserved: false }, stackDir);
     expect(disp.action).toBe("warn_caddy_only");
 
-    // 2. Step 7 prepareCaddyAutosaveDir tolerates the existing 0000 real directory with a warning
-    //    instead of aborting reconfigure/resume/fresh with EACCES.
+    // 2. Step 7 prepareCaddyAutosaveDir tolerates the existing 0000 real directory with an
+    //    accurate warning (mode 0000 / chmod 700 for non-root owner) instead of aborting.
     const warnings: string[] = [];
     expect(() =>
       prepareCaddyAutosaveDir(stackDir, caddyCfg, 1000, 1000, {
         warn: (_step, msg) => warnings.push(msg),
       }),
     ).not.toThrow();
-    expect(warnings.some((w) => w.includes("Leaving existing root-owned"))).toBe(true);
+    expect(warnings.some((w) => w.includes("mode 0000") && w.includes("chmod 700"))).toBe(true);
+
+    // 3. Strict chownDirNoFollow propagates EPERM on non-root chown to uid 0, and
+    //    prepareCaddyAutosaveDir catches that EPERM and warns instead of silently swallowing.
+    chmodSync(caddyAuto, 0o700);
+    expect(() => chownDirNoFollow(stackDir, caddyAuto, 0, 0, { strict: true })).toThrow();
+    const chownWarnings: string[] = [];
+    expect(() =>
+      prepareCaddyAutosaveDir(stackDir, caddyCfg, 0, 0, {
+        warn: (_step, msg) => chownWarnings.push(msg),
+      }),
+    ).not.toThrow();
+    expect(chownWarnings.length).toBeGreaterThan(0);
   }
 });

@@ -324,7 +324,7 @@ export function prepareCaddyAutosaveDir(
   const caddyAutosaveDir = join(caddyConfigDir, "caddy");
   try {
     ensureDirNoFollow(installDir, caddyAutosaveDir);
-    chownDirNoFollow(installDir, caddyAutosaveDir, puid, pgid);
+    chownDirNoFollow(installDir, caddyAutosaveDir, puid, pgid, { strict: true });
   } catch (err: any) {
     if (err?.code !== "EACCES" && err?.code !== "EPERM") {
       throw err;
@@ -338,11 +338,14 @@ export function prepareCaddyAutosaveDir(
     if (st.isSymbolicLink() || !st.isDirectory()) {
       throw err;
     }
-    log?.warn(
-      "Pre-write service configs",
-      `Leaving existing root-owned ${caddyAutosaveDir} as is (Caddy still writes autosave.json as root). ` +
-        `Optional: sudo chown ${puid}:${pgid} ${shellQuote(caddyAutosaveDir)}`,
-    );
+    const modeOctal = `0${(st.mode & 0o777).toString(8).padStart(3, "0")}`;
+    const msg =
+      st.uid === 0
+        ? `Leaving existing root-owned ${caddyAutosaveDir} as is (Caddy still writes autosave.json as root). ` +
+          `Optional: sudo chown ${puid}:${pgid} ${shellQuote(caddyAutosaveDir)}`
+        : `Leaving existing inaccessible directory ${caddyAutosaveDir} (uid ${st.uid}, mode ${modeOctal}) as is (Caddy still writes autosave.json as root). ` +
+          `Optional: chmod 700 ${shellQuote(caddyAutosaveDir)}`;
+    log?.warn("Pre-write service configs", msg);
   }
 }
 
@@ -1288,7 +1291,7 @@ export async function runInstall(
     });
   }
 
-  // Step 13: Generate FIRST-RUN.md
+  // Step 13: Generate FIRST-RUN.md (atomic no-follow write so symlinks are never followed)
   await runStep("Write FIRST-RUN.md", onStep, log, async () => {
     const content = renderFirstRun({
       services,
@@ -1297,10 +1300,13 @@ export async function runInstall(
       localDns: state.local_dns,
       dnsmasqInstalled: has("dnsmasq"),
     });
-    writeFileSync(join(installDir, "FIRST-RUN.md"), content);
+    atomicWriteFileExclusive(join(installDir, "FIRST-RUN.md"), content, {
+      mode: 0o644,
+      rootDir: installDir,
+    });
   });
 
-  // Step 14: Write admin.txt (mode 600)
+  // Step 14: Write admin.txt (atomic no-follow write, mode 600)
   await runStep("Write admin.txt", onStep, log, async () => {
     const lines = [
       `username: ${state.admin.username}`,
@@ -1308,7 +1314,10 @@ export async function runInstall(
       `generated: ${new Date().toISOString()}`,
       "",
     ].join("\n");
-    writeFileSync(join(installDir, "admin.txt"), lines, { mode: 0o600 });
+    atomicWriteFileExclusive(join(installDir, "admin.txt"), lines, {
+      mode: 0o600,
+      rootDir: installDir,
+    });
   });
 
   // Step 15: Write final state

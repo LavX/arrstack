@@ -211,7 +211,7 @@ async function assertNoWorkingDirContainers(
       "--filter",
       "label=com.docker.compose.project.working_dir",
       "--format",
-      '{{.ID}}\t{{.Label "com.docker.compose.project.working_dir"}}',
+      '{"id":{{json .ID}},"dir":{{json (.Label "com.docker.compose.project.working_dir")}}}',
     ],
     { timeoutMs: 15_000 },
   );
@@ -222,14 +222,31 @@ async function assertNoWorkingDirContainers(
     );
   }
   const matchingIds: string[] = [];
-  for (const line of ps.stdout.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const tabIdx = trimmed.indexOf("\t");
-    if (tabIdx <= 0) continue;
-    const id = trimmed.slice(0, tabIdx).trim();
-    const labelDir = trimmed.slice(tabIdx + 1).trim();
-    if (!id || !labelDir) continue;
+  for (const line of ps.stdout.split(/\r?\n/)) {
+    if (line === "") continue;
+    let parsed: { id?: unknown; dir?: unknown };
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      throw new Error(
+        `Cannot proceed with destructive teardown: ${context}; could not parse docker ps output while verifying containers stopped. ` +
+          `Stop the stack cleanly first so running services and config/ are not corrupted.`,
+      );
+    }
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      typeof parsed.id !== "string" ||
+      !parsed.id ||
+      typeof parsed.dir !== "string" ||
+      !parsed.dir
+    ) {
+      throw new Error(
+        `Cannot proceed with destructive teardown: ${context}; malformed docker ps record while verifying containers stopped. ` +
+          `Stop the stack cleanly first so running services and config/ are not corrupted.`,
+      );
+    }
+    const labelDir = parsed.dir;
     const labelResolved = resolve(labelDir);
     let labelReal: string | null = null;
     try {
@@ -238,7 +255,7 @@ async function assertNoWorkingDirContainers(
       labelReal = null;
     }
     if (targetPaths.has(labelResolved) || (labelReal !== null && targetPaths.has(labelReal))) {
-      matchingIds.push(id);
+      matchingIds.push(parsed.id);
     }
   }
   if (matchingIds.length > 0) {

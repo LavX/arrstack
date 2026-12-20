@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { readStateOrExplain, writeState, readAdminCredentials } from "../state/store.js";
 import { reconcileServices } from "../state/reconcile.js";
 import { exec } from "../lib/exec.js";
-import { chmodRegularFileNoFollow } from "../lib/fs.js";
+import { chmodRegularFileNoFollow, readRegularFileNoFollow } from "../lib/fs.js";
 import { shellQuote } from "../lib/shell.js";
 import { getServicesByIds } from "../catalog/index.js";
 import type { Service } from "../catalog/schema.js";
@@ -121,16 +121,17 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     const prevCompose = prevComposeExisted ? readFileSync(composeFile, "utf-8") : null;
     const prevCaddy = prevCaddyExisted ? readFileSync(caddyfilePath, "utf-8") : null;
     // Capture any live Bazarr API key (plaintext or Fernet-encrypted) BEFORE
-    // `docker compose up` starts Bazarr+ 2.8+. Guard against 0600 EACCES.
+    // `docker compose up` starts Bazarr+ 2.8+. Never follow symlinks or block on FIFOs.
     let preDeployBazarrApiKey: string | undefined;
-    if (existsSync(bazarrConfigPath)) {
-      try {
-        preDeployBazarrApiKey = readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"));
-      } catch (err: any) {
-        logAndEcho(
-          `[update]   warning: could not read ${bazarrConfigPath} (${err?.message ?? err}); using stored API key`,
-        );
+    try {
+      const yaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
+      if (yaml !== null) {
+        preDeployBazarrApiKey = readExistingBazarrApiKey(yaml);
       }
+    } catch (err: any) {
+      logAndEcho(
+        `[update]   warning: could not read ${bazarrConfigPath} (${err?.message ?? err}); using stored API key`,
+      );
     }
     // Capture pre-deploy container ownership proof for ai-subtitle-translator
     // before `up -d --remove-orphans` removes it.
@@ -234,12 +235,13 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     // Sync rotated Bazarr API key from config.yaml if readable. Prefer a
     // post-deploy value, falling back to the pre-deploy capture.
     let postDeployBazarrApiKey: string | undefined;
-    if (existsSync(bazarrConfigPath)) {
-      try {
-        postDeployBazarrApiKey = readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"));
-      } catch {
-        // Already warned pre-deploy if unreadable.
+    try {
+      const yaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
+      if (yaml !== null) {
+        postDeployBazarrApiKey = readExistingBazarrApiKey(yaml);
       }
+    } catch {
+      // Already warned pre-deploy if unreadable or unsafe.
     }
     const liveBazarrApiKey = postDeployBazarrApiKey ?? preDeployBazarrApiKey;
     let activeState = reconciled.state;

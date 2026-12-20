@@ -1,9 +1,10 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { readStateOrExplain } from "../state/store.js";
 import type { State } from "../state/schema.js";
 import { runPreflight, type CheckResult } from "../platform/preflight.js";
 import { exec } from "../lib/exec.js";
+import { readRegularFileNoFollow } from "../lib/fs.js";
 import { shellQuote } from "../lib/shell.js";
 import { getServicesByIds } from "../catalog/index.js";
 import { readExistingBazarrApiKey } from "../renderer/bazarr-config.js";
@@ -209,12 +210,13 @@ export async function runDoctor(installDir: string): Promise<void> {
     const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
     let liveBazarrApiKey: string | undefined;
     let bazarrConfigReadError: string | undefined;
-    if (existsSync(bazarrConfigPath)) {
-      try {
-        liveBazarrApiKey = readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"));
-      } catch (err: any) {
-        bazarrConfigReadError = err?.message ?? String(err);
+    try {
+      const yaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
+      if (yaml !== null) {
+        liveBazarrApiKey = readExistingBazarrApiKey(yaml);
       }
+    } catch (err: any) {
+      bazarrConfigReadError = err?.message ?? String(err);
     }
     const bazarrApiKey = liveBazarrApiKey ?? state.api_keys["bazarr"];
     if (checkOci || bazarrApiKey || bazarrConfigReadError) {

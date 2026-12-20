@@ -16,6 +16,8 @@ import { tmpdir } from "node:os";
 import {
   atomicWriteFileExclusive,
   chmodRegularFileNoFollow,
+  chownDirNoFollow,
+  readRegularFileNoFollow,
 } from "../../src/lib/fs.js";
 
 const dirs: string[] = [];
@@ -105,10 +107,37 @@ describe("atomicWriteFileExclusive", () => {
     expect(readFileSync(target, "utf-8")).toBe("original-state");
     expect(existsSync(collidingTmp)).toBe(true);
   });
+
+  test("propagates real fsyncSync failures (EIO) leaving destination intact and unlinking temp file, while tolerating EINVAL", () => {
+    const dir = makeDir("arrstack-fs-fsync-");
+    const target = join(dir, "state.json");
+    writeFileSync(target, "good-state", { mode: 0o600 });
+
+    let synced = false;
+    expect(() =>
+      atomicWriteFileExclusive(target, "new-state", {
+        fsyncFn: () => {
+          synced = true;
+          throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" });
+        },
+      }),
+    ).toThrow(/EIO/);
+    expect(synced).toBe(true);
+    expect(readFileSync(target, "utf-8")).toBe("good-state");
+    expect(readdirSync(dir)).toEqual(["state.json"]);
+
+    // EINVAL (filesystem does not support fsync) is tolerated cleanly.
+    atomicWriteFileExclusive(target, "updated-state", {
+      fsyncFn: () => {
+        throw Object.assign(new Error("EINVAL"), { code: "EINVAL" });
+      },
+    });
+    expect(readFileSync(target, "utf-8")).toBe("updated-state");
+  });
 });
 
-describe("chmodRegularFileNoFollow", () => {
-  test("tightens permissions on a real regular file and refuses symlinks in final file or ancestor directories", () => {
+describe("chmodRegularFileNoFollow, readRegularFileNoFollow, and chownDirNoFollow", () => {
+  test("tightens permissions & reads real regular files while refusing symlinks in final file or ancestor directories", () => {
     const root = makeDir("arrstack-chmod-");
     const installDir = join(root, "stack");
     const externalDir = join(root, "external");
@@ -137,5 +166,14 @@ describe("chmodRegularFileNoFollow", () => {
     symlinkSync(externalDir, join(symStack, "config", "bazarr"));
     expect(chmodRegularFileNoFollow(symStack, join(symStack, "config", "bazarr", "secret.yaml"), 0o600)).toBe(false);
     expect(statSync(extFile).mode & 0o777).toBe(0o644);
+
+    // readRegularFileNoFollow reads real file, returns null on ENOENT, throws on symlinks.
+    expect(readRegularFileNoFollow(installDir, realCfg)).toContain("apikey: abc");
+    expect(readRegularFileNoFollow(installDir, join(installDir, "config", "bazarr", "config", "missing.yaml"))).toBeNull();
+    expect(() => readRegularFileNoFollow(installDir, symCfg)).toThrow(/symlink/);
+    expect(() => readRegularFileNoFollow(symStack, join(symStack, "config", "bazarr", "secret.yaml"))).toThrow(/symlink/);
+
+    // chownDirNoFollow rejects symlinked directory.
+    expect(() => chownDirNoFollow(symStack, join(symStack, "config", "bazarr"), 1000, 1000)).toThrow(/symlink/);
   });
 });

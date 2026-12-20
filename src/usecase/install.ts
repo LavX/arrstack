@@ -7,7 +7,12 @@ import {
   existsSync,
 } from "node:fs";
 import { join } from "node:path";
-import { atomicWriteFileExclusive } from "../lib/fs.js";
+import {
+  assertSafeSubpathNoSymlinks,
+  atomicWriteFileExclusive,
+  chownDirNoFollow,
+  readRegularFileNoFollow,
+} from "../lib/fs.js";
 
 import type { PendingHubJob, State } from "../state/schema.js";
 import { reconcileServices } from "../state/reconcile.js";
@@ -199,18 +204,28 @@ export function writeBazarrConfigFile(
   puid: number,
   pgid: number,
   mergeOpts: MergeBazarrConfigOptions = {},
+  rootDir?: string,
 ): "created" | "merged" {
   let content: string;
   let outcome: "created" | "merged";
-  if (existsSync(configPath)) {
-    const existing = readFileSync(configPath, "utf-8");
+  const existing = rootDir
+    ? readRegularFileNoFollow(rootDir, configPath)
+    : existsSync(configPath)
+      ? readFileSync(configPath, "utf-8")
+      : null;
+  if (existing !== null) {
     content = mergeBazarrConfig(existing, opts, mergeOpts);
     outcome = "merged";
   } else {
     content = renderBazarrConfig(opts);
     outcome = "created";
   }
-  atomicWriteFileExclusive(configPath, content, { mode: 0o600, uid: puid, gid: pgid });
+  atomicWriteFileExclusive(configPath, content, {
+    mode: 0o600,
+    uid: puid,
+    gid: pgid,
+    rootDir,
+  });
   return outcome;
 }
 
@@ -218,9 +233,17 @@ export function writeBazarrConfigFile(
 // Bazarr config.yaml) so an upgrade to a version that persists it in state.json
 // doesn't rotate it. Returns the trimmed first capture group, or undefined if
 // the file is absent/unreadable or the pattern doesn't match.
-export function readSecretFromFile(path: string, re: RegExp): string | undefined {
+export function readSecretFromFile(
+  path: string,
+  re: RegExp,
+  rootDir?: string,
+): string | undefined {
   try {
-    const m = readFileSync(path, "utf-8").match(re);
+    const raw = rootDir
+      ? readRegularFileNoFollow(rootDir, path)
+      : readFileSync(path, "utf-8");
+    if (raw === null) return undefined;
+    const m = raw.match(re);
     return m?.[1]?.trim() || undefined;
   } catch {
     return undefined;
@@ -404,6 +427,7 @@ export async function runInstall(
       // surrounding quotes. An empty/quoted/commented key then falls through to
       // generation rather than capturing the wrong text.
       /^\s*flask_secret_key:[ \t]*["']?([^"'\s]+)["']?\s*$/m,
+      installDir,
     ) ??
     generateApiKey();
   secrets.bazarr_flask_secret = bazarrFlaskSecret;
@@ -553,16 +577,22 @@ export async function runInstall(
       // installDir/config/bazarr -> /config inside the container, so on the
       // host we need to write to installDir/config/bazarr/config/config.yaml.
       const bazarrConfigDir = join(installDir, "config", "bazarr", "config");
+      // Refuse symlinked ancestors (config, config/bazarr, config/bazarr/config)
+      // BEFORE mkdir, chown, read, or atomic write so an external host directory
+      // can never have its ownership or config.yaml altered.
+      assertSafeSubpathNoSymlinks(installDir, bazarrConfigDir, {
+        allowMissing: true,
+        expectDir: true,
+      });
       mkdirSync(bazarrConfigDir, { recursive: true });
-      try { chownSync(bazarrConfigDir, state.puid, state.pgid); } catch { /* non-root */ }
+      chownDirNoFollow(installDir, bazarrConfigDir, state.puid, state.pgid);
       // Generate Bazarr's own API key once and keep it in apiKeys so both the
       // config.yaml and the post-install wiring call (configureBazarrLanguages)
       // use the same value. If an existing config.yaml already carries an
       // apikey, reuse it so reconfigure stays authenticated.
       const bazarrConfigPath = join(bazarrConfigDir, "config.yaml");
-      const existingBazarrYaml = existsSync(bazarrConfigPath)
-        ? readFileSync(bazarrConfigPath, "utf-8")
-        : undefined;
+      const existingBazarrYaml =
+        readRegularFileNoFollow(installDir, bazarrConfigPath) ?? undefined;
       const existingBazarrApiKey =
         existingBazarrYaml !== undefined
           ? readExistingBazarrApiKey(existingBazarrYaml)
@@ -621,6 +651,7 @@ export async function runInstall(
         state.puid,
         state.pgid,
         { forceApiKey, syncCredentials: true },
+        installDir,
       );
       bazarrConfigMerged = outcome === "merged";
       if (bazarrConfigMerged) {

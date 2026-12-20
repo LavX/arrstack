@@ -443,7 +443,12 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
     const argv = Array.isArray(cmd) ? cmd : [cmd];
     if (argv.includes("down")) return { ok: true, code: 0, stdout: "", stderr: "" };
     if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project.working_dir")) {
-      return { ok: true, code: 0, stdout: `surviving-orphan-ctr\t${runningDir}\n`, stderr: "" };
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({ id: "surviving-orphan-ctr", dir: runningDir }) + "\n",
+        stderr: "",
+      };
     }
     ociCalls.push(argv);
     return { ok: true, code: 0, stdout: "", stderr: "" };
@@ -489,7 +494,12 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
   const labelRunningExec = async (cmd: string | string[]) => {
     const argv = Array.isArray(cmd) ? cmd : [cmd];
     if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project.working_dir")) {
-      return { ok: true, code: 0, stdout: `orphan-ctr-1\t${noComposeRunning}\n`, stderr: "" };
+      return {
+        ok: true,
+        code: 0,
+        stdout: JSON.stringify({ id: "orphan-ctr-1", dir: noComposeRunning }) + "\n",
+        stderr: "",
+      };
     }
     return { ok: true, code: 0, stdout: "", stderr: "" };
   };
@@ -509,15 +519,15 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
 
   // 6. Symlinked parent directory (e.g. /home <-> /var/home): working-dir label check canonicalizes
   //    BOTH directions (invoked via symlink when container has realpath, AND invoked via realpath
-  //    when container was originally started under the symlink alias)!
+  //    when container was originally started under the symlink alias), AND preserves trailing spaces!
   const aliasRoot = makeTempDir("arrstack-alias-");
-  const realDir = join(aliasRoot, "real-stack");
-  const linkDir = join(aliasRoot, "link-stack");
+  const realDir = join(aliasRoot, "real-stack ");
+  const linkDir = join(aliasRoot, "link-stack ");
   mkdirSync(realDir, { recursive: true });
   writeFileSync(join(realDir, "state.json"), "{}");
   symlinkSync(realDir, linkDir);
 
-  // Direction A: invoked via linkDir while container label holds realDir.
+  // Direction A (with trailing space!): invoked via linkDir while container label holds realDir.
   await expect(
     resetInstallDirForFresh(linkDir, {
       log: () => {},
@@ -525,14 +535,19 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
         if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project.working_dir")) {
-          return { ok: true, code: 0, stdout: `real-path-ctr\t${realDir}\n`, stderr: "" };
+          return {
+            ok: true,
+            code: 0,
+            stdout: JSON.stringify({ id: "real-path-ctr", dir: realDir }),
+            stderr: "",
+          };
         }
         return { ok: true, code: 0, stdout: "", stderr: "" };
       },
     }),
   ).rejects.toThrow(/project containers still exist/);
 
-  // Direction B (reverse alias): invoked via realDir while container label holds linkDir!
+  // Direction B (reverse alias with trailing space!): invoked via realDir while container label holds linkDir!
   await expect(
     resetInstallDirForFresh(realDir, {
       log: () => {},
@@ -540,10 +555,45 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
         if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project.working_dir")) {
-          return { ok: true, code: 0, stdout: `link-path-ctr\t${linkDir}\n`, stderr: "" };
+          return {
+            ok: true,
+            code: 0,
+            stdout: JSON.stringify({ id: "link-path-ctr", dir: linkDir }),
+            stderr: "",
+          };
         }
         return { ok: true, code: 0, stdout: "", stderr: "" };
       },
     }),
   ).rejects.toThrow(/project containers still exist/);
+
+  // 7. Malformed non-empty docker ps output fails closed instead of silently skipping!
+  await expect(
+    resetInstallDirForFresh(realDir, {
+      log: () => {},
+      warn: () => {},
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project.working_dir")) {
+          return { ok: true, code: 0, stdout: "not-json-garbage\n", stderr: "" };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    }),
+  ).rejects.toThrow(/could not parse docker ps output/);
+
+  // 8. Unreadable installDir (mode 0300: write+search, no read) removes known entries and marks readdir failure partial.
+  if (typeof process.getuid !== "function" || process.getuid() !== 0) {
+    const noReadDir = makeTempDir("arrstack-noread-");
+    mkdirSync(join(noReadDir, "config"), { recursive: true });
+    writeFileSync(join(noReadDir, "state.json"), "{}");
+    chmodSync(noReadDir, 0o300);
+    restoreModes.push({ path: noReadDir, mode: 0o700 });
+
+    const partialRes = await purgeInstallDirDetailed(noReadDir);
+    expect(existsSync(join(noReadDir, "state.json"))).toBe(false);
+    expect(existsSync(join(noReadDir, "config"))).toBe(false);
+    expect(partialRes.partial).toBe(true);
+    expect(partialRes.preserved).toContain(noReadDir);
+  }
 });

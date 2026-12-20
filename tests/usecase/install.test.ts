@@ -2060,6 +2060,65 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       });
       expect(recreateAttempts).toBe(2);
       expect(readState(dir)?.caddy_recreate_pending).toBeUndefined();
+
+      // Re-running with caddy_recreate_pending: true while disabling caddy clears the marker
+      // without invoking --force-recreate caddy.
+      writeState(dir, { ...readState(dir)!, caddy_recreate_pending: true });
+      let disabledRecreateCalls = 0;
+      await runInstall(
+        { ...readState(dir)!, services_enabled: ["flaresolverr"] },
+        "AdminPass123!",
+        () => {},
+        {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+              disabledRecreateCalls += 1;
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        },
+      );
+      expect(disabledRecreateCalls).toBe(0);
+      expect(readState(dir)?.caddy_recreate_pending).toBeUndefined();
+
+      // Fresh install with missing state.json and bazarr + caddy initializes
+      // bazarr_providers_provisioned: [] already in Step 6's pending-recreate write.
+      const freshBazarrDir = mkdtempSync(join(tmpdir(), "arrstack-fresh-bazarr-step6-"));
+      const freshBazarrStorage = mkdtempSync(join(tmpdir(), "arrstack-fresh-bazarr-data-"));
+      dirsToClean.push(freshBazarrDir, freshBazarrStorage);
+      let step6Provisioned: string[] | undefined;
+      let step6CaddyPending: boolean | undefined;
+      await expect(
+        runInstall(
+          {
+            ...baseState,
+            install_dir: freshBazarrDir,
+            storage_root: freshBazarrStorage,
+            services_enabled: ["caddy", "bazarr"],
+          },
+          "AdminPass123!",
+          (update) => {
+            if (update.step === "Render Caddyfile" && update.status === "done") {
+              const s = readState(freshBazarrDir);
+              step6Provisioned = s?.bazarr_providers_provisioned;
+              step6CaddyPending = s?.caddy_recreate_pending;
+            }
+          },
+          {
+            getHostIpFn: async () => "127.0.0.1",
+            waitForHealthFn: async () => {},
+            execFn: async () => ({ ok: false, code: 1, stdout: "", stderr: "stop before up" }),
+          },
+        ),
+      ).rejects.toThrow();
+      expect(step6CaddyPending).toBe(true);
+      expect(step6Provisioned).toEqual([]);
     } finally {
       for (const d of dirsToClean) {
         rmSync(d, { recursive: true, force: true });

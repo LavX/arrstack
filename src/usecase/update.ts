@@ -194,14 +194,16 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     };
 
     let deployed = false;
+    let caddyfileWritten = false;
     let reconciled!: ReturnType<typeof reconcileServices>;
     try {
       const renderStart = d.now();
       logAndEcho("[update] rendering docker-compose.yml + Caddyfile from current templates");
       reconciled = await regenerateInstallerConfig(installDir, state, logAndEcho, () => {
-        // Persist caddy_recreate_pending BEFORE replacing an existing Caddyfile
-        // so a crash during build/pull/up still force-recreates caddy on the
-        // next update even when Caddyfile content already matches the template.
+        caddyfileWritten = true;
+        // Persist caddy_recreate_pending BEFORE creating or replacing Caddyfile
+        // so a crash during build/pull/up (or a previously deleted host Caddyfile
+        // with Caddy still running) still force-recreates caddy on the next update.
         if (!persistedState.caddy_recreate_pending) {
           saveState({
             ...persistedState,
@@ -378,36 +380,45 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       stateNeedsWrite = true;
     }
 
-    // Caddyfile is a single-file Docker bind mount. If an existing Caddyfile
-    // was replaced atomically with a new inode (or a previous run left
-    // caddy_recreate_pending set), recreate caddy so any still-running
-    // container mounts the replacement inode. Fail and persist the pending
-    // marker (together with any verified translator removal and reconciled
-    // state) if recreation fails so the next update retries cleanly.
-    const postCaddy = readRegularFileNoFollow(installDir, caddyfilePath);
-    const caddyChanged = prevCaddyExisted && postCaddy !== prevCaddy;
-    if (caddyChanged || persistedState.caddy_recreate_pending) {
-      if (activeState.services_enabled.includes("caddy")) {
-        const caddyRecreate = await d.execFn(
-          ["docker", "compose", "-f", composeFile, "up", "-d", "--force-recreate", "--no-deps", "caddy"],
-          { timeoutMs: 60_000 },
+    // Caddyfile is a single-file Docker bind mount. Whenever Caddyfile was
+    // written (created over a deleted host file or atomically replaced with a
+    // new inode) or a previous run left caddy_recreate_pending set, recreate
+    // caddy so any running container mounts the current inode.
+    // Persist activeState (including reconciled services, rotated Bazarr API
+    // key, verified legacy translator removal, and caddy_recreate_pending)
+    // IMMEDIATELY BEFORE invoking caddy recreation so an interruption or
+    // thrown error from execFn can never lose verified removal evidence.
+    const needsCaddyRecreate = Boolean(caddyfileWritten || persistedState.caddy_recreate_pending);
+    if (needsCaddyRecreate && activeState.services_enabled.includes("caddy")) {
+      if (stateNeedsWrite || !persistedState.caddy_recreate_pending) {
+        activeState = {
+          ...activeState,
+          caddy_recreate_pending: true,
+        };
+        saveState({
+          ...activeState,
+          last_updated_at: new Date(d.now()).toISOString(),
+        });
+        stateNeedsWrite = false;
+      }
+      const caddyRecreate = await d.execFn(
+        ["docker", "compose", "-f", composeFile, "up", "-d", "--force-recreate", "--no-deps", "caddy"],
+        { timeoutMs: 60_000 },
+      );
+      if (!caddyRecreate.ok) {
+        throw new Error(
+          `failed to recreate caddy after Caddyfile update: ${caddyRecreate.stderr}`,
         );
-        if (!caddyRecreate.ok) {
-          saveState({
-            ...activeState,
-            caddy_recreate_pending: true,
-            last_updated_at: new Date(d.now()).toISOString(),
-          });
-          throw new Error(
-            `failed to recreate caddy after Caddyfile update: ${caddyRecreate.stderr}`,
-          );
-        }
       }
       if (activeState.caddy_recreate_pending) {
         const { caddy_recreate_pending: _clearedCaddyPending, ...rest } = activeState;
         activeState = rest;
         stateNeedsWrite = true;
       }
+    } else if (activeState.caddy_recreate_pending) {
+      const { caddy_recreate_pending: _clearedCaddyPending, ...rest } = activeState;
+      activeState = rest;
+      stateNeedsWrite = true;
     }
 
     // Commit reconciled state ONLY after compose deployment succeeded so a
@@ -597,7 +608,7 @@ async function regenerateInstallerConfig(
   installDir: string,
   state: State,
   log: (line: string) => void,
-  beforeReplaceCaddyfile?: () => void,
+  beforeWriteCaddyfile?: () => void,
 ): Promise<ReturnType<typeof reconcileServices>> {
   // Reconcile retired services and sidecars (deunhealth, bazarr-docker-proxy)
   // in memory; state.json is persisted only after compose deployment succeeds.
@@ -673,8 +684,11 @@ async function regenerateInstallerConfig(
   log(`[update]   wrote ${composePath}`);
   const prevCaddyContent = readRegularFileNoFollow(installDir, caddyfilePath);
   if (prevCaddyContent !== caddyContent) {
-    if (prevCaddyContent !== null) {
-      beforeReplaceCaddyfile?.();
+    if (
+      reconciled.state.services_enabled.includes("caddy") ||
+      state.services_enabled.includes("caddy")
+    ) {
+      beforeWriteCaddyfile?.();
     }
     atomicWriteFileExclusive(caddyfilePath, caddyContent, {
       mode: 0o644,

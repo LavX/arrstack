@@ -1306,4 +1306,118 @@ test("runUpdate persists caddy_recreate_pending before replacing Caddyfile and p
   expect(afterRecreateFail?.bazarr_legacy_translator_confirm_pending).toBe(true);
   expect(typeof afterRecreateFail?.bazarr_legacy_translator_removed_at).toBe("string");
   expect(afterRecreateFail?.services_enabled).not.toContain("ai-subtitle-translator");
+
+  // Case D: `execFn` THROWS (rejects) during `--force-recreate caddy`; verified
+  // legacy translator removal AND caddy_recreate_pending were ALREADY persisted
+  // before `execFn` was invoked.
+  const throwDir = makeInstallDir(true, false);
+  writeState(throwDir, {
+    ...VALID_STATE,
+    install_dir: throwDir,
+    services_enabled: ["caddy", "bazarr", "ai-subtitle-translator"],
+    api_keys: { bazarr: "BZKEY" },
+  });
+  writeFileSync(join(throwDir, "Caddyfile"), "# pre-update caddyfile\n");
+  let upDoneD = false;
+  let stateBeforeRecreateThrow: ReturnType<typeof readState> = null;
+  const { deps: throwDeps } = makeDeps({
+    runStreaming: async (argv) => {
+      if (argv.includes("up")) upDoneD = true;
+      return { ok: true, code: 0 };
+    },
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      if (argv.includes("ps") && argv.some((a) => a.includes("ai-subtitle-translator"))) {
+        if (!upDoneD) {
+          return {
+            ok: true,
+            code: 0,
+            stdout: `legacy777777\tarrstack\tai-subtitle-translator\t${throwDir}\n`,
+            stderr: "",
+          };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      }
+      if (argv.includes("inspect") && argv.includes("legacy777777")) {
+        return { ok: false, code: 1, stdout: "", stderr: "No such object: legacy777777" };
+      }
+      if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+        stateBeforeRecreateThrow = readState(throwDir);
+        throw new Error("simulated execFn transport crash");
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await expect(silently(() => runUpdate(throwDir, throwDeps))).rejects.toThrow(
+    /simulated execFn transport crash/,
+  );
+  expect(stateBeforeRecreateThrow?.bazarr_legacy_translator_confirm_pending).toBe(true);
+  expect(typeof stateBeforeRecreateThrow?.bazarr_legacy_translator_removed_at).toBe("string");
+  expect(stateBeforeRecreateThrow?.caddy_recreate_pending).toBe(true);
+  const afterThrow = readState(throwDir);
+  expect(afterThrow?.bazarr_legacy_translator_confirm_pending).toBe(true);
+  expect(afterThrow?.caddy_recreate_pending).toBe(true);
+
+  // Case E: Missing Caddyfile on disk with Caddy enabled still persists
+  // caddy_recreate_pending before build and force-recreates caddy so any
+  // running container bound to a deleted inode mounts the recreated file.
+  const missingCaddyDir = makeInstallDir(true, false);
+  writeState(missingCaddyDir, {
+    ...VALID_STATE,
+    install_dir: missingCaddyDir,
+    services_enabled: ["caddy", "sonarr"],
+  });
+  let missingPendingBeforeBuild: boolean | undefined;
+  let missingRecreates = 0;
+  const { deps: missingCaddyDeps } = makeDeps({
+    runStreaming: async (argv) => {
+      if (argv.includes("build")) {
+        missingPendingBeforeBuild = readState(missingCaddyDir)?.caddy_recreate_pending;
+      }
+      return { ok: true, code: 0 };
+    },
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+        missingRecreates += 1;
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await silently(() => runUpdate(missingCaddyDir, missingCaddyDeps));
+  expect(missingPendingBeforeBuild).toBe(true);
+  expect(missingRecreates).toBe(1);
+  expect(readState(missingCaddyDir)?.caddy_recreate_pending).toBeUndefined();
+
+  // Case F: Stale caddy_recreate_pending is cleared without invoking
+  // --force-recreate when caddy is disabled.
+  const disabledCaddyDir = makeInstallDir(true, false);
+  writeState(disabledCaddyDir, {
+    ...VALID_STATE,
+    install_dir: disabledCaddyDir,
+    services_enabled: ["sonarr"],
+    caddy_recreate_pending: true,
+  });
+  let disabledRecreates = 0;
+  const { deps: disabledCaddyDeps } = makeDeps({
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+        disabledRecreates += 1;
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await silently(() => runUpdate(disabledCaddyDir, disabledCaddyDeps));
+  expect(disabledRecreates).toBe(0);
+  expect(readState(disabledCaddyDir)?.caddy_recreate_pending).toBeUndefined();
 });

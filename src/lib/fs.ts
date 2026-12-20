@@ -552,9 +552,19 @@ export function openRegularFileWriteNoFollow(
         );
       }
       if (code === "EACCES" || code === "EPERM") {
-        throw new Error(
-          `Cannot open ${fullPath} for writing (${code}). If a previous run used sudo, fix ownership with: sudo chown $(id -u):$(id -g) ${shellQuote(fullPath)}`,
-        );
+        let targetExists = true;
+        try {
+          lstatSync(targetOpPath);
+        } catch (statErr: any) {
+          if (statErr?.code === "ENOENT") targetExists = false;
+        }
+        const parentPath = dirname(fullPath);
+        const msg = targetExists
+          ? `Cannot open ${fullPath} for writing (${code}). Check file permissions or immutability; if a previous run used sudo, fix ownership with: sudo chown $(id -u):$(id -g) ${shellQuote(fullPath)}`
+          : `Cannot create ${fullPath} (${code}). Check write permissions on ${parentPath}; if a previous run used sudo, fix directory ownership with: sudo chown $(id -u):$(id -g) ${shellQuote(parentPath)}`;
+        const wrapped = new Error(msg, { cause: err }) as NodeJS.ErrnoException;
+        wrapped.code = code;
+        throw wrapped;
       }
       throw err;
     }
@@ -564,7 +574,7 @@ export function openRegularFileWriteNoFollow(
     }
     if (st.nlink !== 1) {
       throw new UnsafePathError(
-        `refusing hard-linked file at ${fullPath} (nlink=${st.nlink})`,
+        `refusing hard-linked file at ${fullPath} (nlink=${st.nlink}); move it aside (for example: mv ${shellQuote(fullPath)} ${shellQuote(`${fullPath}.bak`)}) and retry`,
       );
     }
     if (opts.truncate) {

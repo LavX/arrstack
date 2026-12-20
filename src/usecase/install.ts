@@ -652,10 +652,17 @@ export async function runInstall(
       vpn: { enabled: effectiveVpn.enabled },
     });
     if (prevCaddyfile !== content) {
-      if (prevCaddyfile !== null) {
+      if (state.services_enabled.includes("caddy")) {
         caddyRecreatePending = true;
+        const freshBazarrHistory =
+          diskState === null &&
+          state.services_enabled.includes("bazarr") &&
+          !hadExplicitProviderHistory &&
+          !hadExistingBazarrDb &&
+          !effectiveState.install_completed_at;
         const baseForPending = diskState ?? {
           ...effectiveState,
+          ...(freshBazarrHistory ? { bazarr_providers_provisioned: [] } : {}),
           api_keys: apiKeys,
           secrets,
         };

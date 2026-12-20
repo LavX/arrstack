@@ -248,29 +248,67 @@ Config archives contain credentials (`admin.txt`, service API keys, DNS tokens, 
 # remote named "b2crypt" wrapping "b2:arrstack-backups" (enable bucket object
 # versioning on the provider side for extra protection against accidental deletion).
 rclone config
+```
 
-# Daily: verify mounts and source files BEFORE uploading off-site.
+Store the `crypt` remote's password and salt (or an encrypted copy of `~/.config/rclone/rclone.conf`) in an off-host password manager immediately after setup. None of the config archives include `rclone.conf`, so losing the host without those crypt keys leaves every `b2crypt:` backup permanently undecryptable. After your first upload, test recovery once from another machine (`rclone ls b2crypt:configs` and `rclone copy` of one archive to verify you can decrypt and extract it).
+
+```bash
+# Daily: verify mounts, source files, and per-library presence BEFORE uploading off-site.
 # Config archives use `rclone copy` (archival; never deletes older off-site backups even if local retention changes).
-# Media sync checks MEDIA_MOUNT (when non-empty), checks source files, and caps deletions with --max-delete 50.
+# Media sync checks MEDIA_MOUNT (tied to MEDIA_DIR), any EXTRA_MEDIA_MOUNTS, per-library presence, and --max-delete 50.
 (
   set -euo pipefail
   trap 'echo "Off-site backup aborted at line $LINENO" >&2' ERR
   mountpoint -q /mnt/backup
   CFG_DIR=/mnt/backup/arrstack-configs
-  MEDIA_DIR="$HOME/arrstack/data/media"
-  # Set to your media mountpoint (e.g. /mnt/media). Set to "" only if MEDIA_DIR lives on the root filesystem.
+  # Set MEDIA_DIR to your storage_root/media path and MEDIA_MOUNT to its mountpoint.
+  # Set MEDIA_DIR="$HOME/arrstack/data/media" and MEDIA_MOUNT="" only if media lives on the root filesystem.
+  MEDIA_DIR=/mnt/media
   MEDIA_MOUNT=/mnt/media
+  # List any separate per-library mounts here (for example: EXTRA_MEDIA_MOUNTS=(/mnt/media/movies /mnt/media/tv)).
+  EXTRA_MEDIA_MOUNTS=()
+
   if [[ -n "$MEDIA_MOUNT" ]]; then
     mountpoint -q "$MEDIA_MOUNT" || {
       echo "Refusing off-site media sync: $MEDIA_MOUNT is not mounted (set MEDIA_MOUNT to your media mountpoint, or '' only if media lives on the root filesystem)" >&2
       exit 1
     }
+    [[ "$(findmnt -no TARGET -T "$MEDIA_DIR")" == "$MEDIA_MOUNT" ]] || {
+      echo "Refusing off-site media sync: $MEDIA_DIR is not on mountpoint $MEDIA_MOUNT" >&2
+      exit 1
+    }
   fi
+  for extra_mnt in "${EXTRA_MEDIA_MOUNTS[@]}"; do
+    mountpoint -q "$extra_mnt" || {
+      echo "Refusing off-site media sync: library mount $extra_mnt is not mounted" >&2
+      exit 1
+    }
+  done
 
   CFG_FILE=$(sudo find "$CFG_DIR" -maxdepth 1 -name 'arrstack-configs-*.tar.gz' -type f -print -quit)
   [[ -n "$CFG_FILE" ]] || { echo "Refusing off-site upload: no config archives found in $CFG_DIR" >&2; exit 1; }
   MEDIA_FILE=$(find "$MEDIA_DIR" \( -type d ! -readable -prune \) -o -type f -print -quit)
   [[ -n "$MEDIA_FILE" ]] || { echo "Refusing off-site media sync: no files found under $MEDIA_DIR" >&2; exit 1; }
+
+  # Verify every library directory already backed up on the remote still exists and has files locally
+  # (on S3/B2 object storage, prefixes appear only when backed-up files exist under them).
+  REMOTE_ROOTS=$(rclone lsf --dirs-only b2crypt:)
+  if printf '%s\n' "$REMOTE_ROOTS" | grep -qx 'media/'; then
+    REMOTE_LIBS=$(rclone lsf --dirs-only b2crypt:media)
+    while IFS= read -r sub; do
+      sub="${sub%/}"
+      [[ -n "$sub" ]] || continue
+      [[ -d "$MEDIA_DIR/$sub" ]] || {
+        echo "Refusing off-site media sync: $MEDIA_DIR/$sub is missing (unmounted library mount? If intentionally retired, purge b2crypt:media/$sub first)" >&2
+        exit 1
+      }
+      SUB_FILE=$(find "$MEDIA_DIR/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)
+      [[ -n "$SUB_FILE" ]] || {
+        echo "Refusing off-site media sync: $MEDIA_DIR/$sub has no files (unmounted library mount? If intentionally retired, purge b2crypt:media/$sub first)" >&2
+        exit 1
+      }
+    done <<< "$REMOTE_LIBS"
+  fi
 
   # Config archives are root-owned mode 0600, so run config upload via sudo (or as root in a system timer;
   # if running as root, configure once with `sudo rclone config` and omit `--config`).

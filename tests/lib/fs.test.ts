@@ -277,15 +277,20 @@ describe("chmodRegularFileNoFollow, readRegularFileNoFollow, and chownDirNoFollo
     expect(readFileSync(logPath, "utf-8")).toBe("fresh\n");
     expect(statSync(logPath).mode & 0o777).toBe(0o644);
 
-    // 2. Hard-linked regular file is refused BEFORE truncation or chmod
+    // 2. Hard-linked regular file is refused BEFORE truncation or chmod with an actionable hint
     const origTarget = join(external, "target.txt");
     writeFileSync(origTarget, "ORIGINAL-DATA", { mode: 0o644 });
     chmodSync(origTarget, 0o644);
     const hardLinkPath = join(dir, "hardlinked.log");
     linkSync(origTarget, hardLinkPath);
-    expect(() =>
-      openRegularFileWriteNoFollow(dir, hardLinkPath, { truncate: true, mode: 0o600 }),
-    ).toThrow(UnsafePathError);
+    let hardLinkErr: unknown;
+    try {
+      openRegularFileWriteNoFollow(dir, hardLinkPath, { truncate: true, mode: 0o600 });
+    } catch (e) {
+      hardLinkErr = e;
+    }
+    expect(hardLinkErr).toBeInstanceOf(UnsafePathError);
+    expect((hardLinkErr as Error).message).toContain("mv ");
     expect(readFileSync(origTarget, "utf-8")).toBe("ORIGINAL-DATA");
     expect(statSync(origTarget).mode & 0o777).toBe(0o644);
 
@@ -320,17 +325,60 @@ describe("chmodRegularFileNoFollow, readRegularFileNoFollow, and chownDirNoFollo
       }
     }
 
-    // 5. Read-only regular file produces an actionable ownership hint when non-root
+    // 5. Read-only regular file and read-only parent dir produce distinct hints and preserve code + cause
     if (typeof process.getuid === "function" && process.getuid() !== 0) {
       const roPath = join(dir, "readonly.log");
       writeFileSync(roPath, "keep\n");
       chmodSync(roPath, 0o400);
       try {
-        expect(() =>
-          openRegularFileWriteNoFollow(dir, roPath, { truncate: false, mode: 0o644 }),
-        ).toThrow(/sudo chown/);
+        let roErr: any;
+        try {
+          openRegularFileWriteNoFollow(dir, roPath, { truncate: false, mode: 0o644 });
+        } catch (e) {
+          roErr = e;
+        }
+        expect(roErr).toBeInstanceOf(Error);
+        expect(roErr.message).toContain("Cannot open");
+        expect(roErr.message).toContain("sudo chown");
+        expect(roErr.code).toBe("EACCES");
+        expect(roErr.cause).toBeDefined();
       } finally {
         chmodSync(roPath, 0o644);
+      }
+
+      const roDir = join(dir, "ro-parent");
+      mkdirSync(roDir);
+      chmodSync(roDir, 0o500);
+      try {
+        let dirErr: any;
+        try {
+          openRegularFileWriteNoFollow(dir, join(roDir, "new.log"), { truncate: true, mode: 0o600 });
+        } catch (e) {
+          dirErr = e;
+        }
+        expect(dirErr).toBeInstanceOf(Error);
+        expect(dirErr.message).toContain("Cannot create");
+        expect(dirErr.message).toContain(roDir);
+        expect(dirErr.code).toBe("EACCES");
+        expect(dirErr.cause).toBeDefined();
+      } finally {
+        chmodSync(roDir, 0o700);
+      }
+
+      // 6. When running as root (process.getuid() === 0), fchownSync failures propagate instead of being swallowed
+      const origGetuid = process.getuid;
+      process.getuid = () => 0;
+      try {
+        expect(() =>
+          atomicWriteFileExclusive(join(dir, "root-chown-test.txt"), "hello", {
+            mode: 0o600,
+            uid: 1,
+            gid: 1,
+            rootDir: dir,
+          }),
+        ).toThrow();
+      } finally {
+        process.getuid = origGetuid;
       }
     }
   });

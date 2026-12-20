@@ -1097,6 +1097,8 @@ describe("configureBazarrProviderHub", () => {
     expect(floatJobRes.pendingJobs).toEqual({ opensubtitles: { job_id: null } });
 
     let malformedInitPosts = 0;
+    let partEJobResponse: () => Response = () =>
+      new Response(JSON.stringify({ data: [{ job_id: 56 }] }), { status: 200 });
     globalThis.fetch = (async (url: any, init: any = {}) => {
       const u = String(url);
       if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
@@ -1112,8 +1114,7 @@ describe("configureBazarrProviderHub", () => {
         return new Response(JSON.stringify({ job_id: 55 }), { status: 202 });
       }
       if (u.endsWith("/api/system/jobs?id=55")) {
-        // Contradictory response: returns unrelated job_id 56 on every lookup.
-        return new Response(JSON.stringify({ data: [{ job_id: 56 }] }), { status: 200 });
+        return partEJobResponse();
       }
       return new Response("{}", { status: 200 });
     }) as any;
@@ -1140,6 +1141,37 @@ describe("configureBazarrProviderHub", () => {
     expect(malformedInitPosts).toBe(1);
     expect(secondMalformed.provisioned).not.toContain("opensubtitles");
     expect(secondMalformed.pendingJobs).toEqual({ opensubtitles: { job_id: 55, awaiting_session: true } });
+
+    // Recovery run where lookup succeeds with nonterminal "running": MUST preserve pending & NOT mark provisioned!
+    partEJobResponse = () =>
+      new Response(JSON.stringify({ data: [{ job_id: 55, session: "sess-R", status: "running" }] }), { status: 200 });
+    const recoveredRunning = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: secondMalformed.provisioned,
+      pendingJobs: secondMalformed.pendingJobs,
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(malformedInitPosts).toBe(1);
+    expect(recoveredRunning.provisioned).not.toContain("opensubtitles");
+    expect(recoveredRunning.pendingJobs).toEqual({ opensubtitles: { job_id: 55, awaiting_session: true } });
+
+    // Subsequent run where that job terminates in "failed": clears pending & retries installation!
+    partEJobResponse = () =>
+      new Response(JSON.stringify({ data: [{ job_id: 55, session: "sess-R", status: "failed" }] }), { status: 200 });
+    const recoveredFailed = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: recoveredRunning.provisioned,
+      pendingJobs: recoveredRunning.pendingJobs,
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(malformedInitPosts).toBe(2);
+    expect(recoveredFailed.pendingJobs).toEqual({});
   });
 
   test("falls back to { manifest } payload for older catalogs lacking source/version", async () => {

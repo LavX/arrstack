@@ -1,8 +1,12 @@
 import { test, expect } from "bun:test";
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync, readFileSync, chmodSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, existsSync, readFileSync, chmodSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { purgeInstallDir, resetInstallDirForFresh } from "../../src/usecase/cleanup.js";
+import {
+  purgeInstallDir,
+  purgeInstallDirDetailed,
+  resetInstallDirForFresh,
+} from "../../src/usecase/cleanup.js";
 import { runUninstall } from "../../src/usecase/uninstall.js";
 import { writeState } from "../../src/state/store.js";
 
@@ -104,7 +108,7 @@ test("runUninstall cleans Bazarr+ managed OCI resources before purging config/ a
         };
       }
       if (argv[1] === "rm") {
-        removed.push(argv[3]);
+        removed.push(argv[argv.length - 1]);
         return { ok: true, code: 0, stdout: "", stderr: "" };
       }
       return { ok: true, code: 0, stdout: "", stderr: "" };
@@ -188,7 +192,12 @@ test("resetInstallDirForFresh (--fresh) removes managed OCI containers & cache v
           code: 0,
           stdout: JSON.stringify({
             Name: volName,
-            Labels: { "bazarr-plus.managed": "true", "bazarr-plus.owner": ownerId },
+            Labels: {
+              "bazarr-plus.managed": "true",
+              "bazarr-plus.owner": ownerId,
+              "bazarr-plus.plugin": "whisper",
+              "bazarr-plus.role": "cache",
+            },
           }),
           stderr: "",
         };
@@ -224,10 +233,82 @@ test("resetInstallDirForFresh (--fresh) removes managed OCI containers & cache v
     });
     expect(res.ociCleanup.incomplete).toBe(true);
     expect(res.ownerIdPreserved).toBe(true);
+    expect(res.partial).toBe(true);
+    expect(res.removed).not.toContain(join(unreadableDir, "config"));
     expect(existsSync(ownerPath)).toBe(true);
     expect(existsSync(join(unreadableDir, "config", "bazarr", "sibling.txt"))).toBe(false);
     expect(warns.some((w) => w.includes("Preserved") && w.includes(ownerPath))).toBe(true);
   } finally {
     try { chmodSync(ownerPath, 0o600); } catch { /* ignore */ }
   }
+});
+
+test("in-place purge never traverses a symlinked config/bazarr into external host files", async () => {
+  const root = mkdtempSync(join(tmpdir(), "arrstack-symlink-"));
+  const installDir = join(root, "stack");
+  const externalDir = join(root, "external-bazarr");
+  mkdirSync(join(installDir, "config", "sonarr"), { recursive: true });
+  mkdirSync(join(externalDir, "provider_hub"), { recursive: true });
+  writeFileSync(join(installDir, "config", "sonarr", "config.xml"), "<Config/>");
+  writeFileSync(join(externalDir, "user-data.txt"), "precious host data");
+  writeFileSync(join(externalDir, "provider_hub", "oci_owner_id"), "aabbccdd11223344\n");
+  symlinkSync(externalDir, join(installDir, "config", "bazarr"));
+
+  const res = await purgeInstallDirDetailed(installDir, { preserveOciOwnerId: true });
+  expect(res.partial).toBe(true);
+  expect(res.removed).not.toContain(join(installDir, "config"));
+  expect(res.preserved).toContain(join(installDir, "config", "bazarr"));
+  // Sibling inside config/ was deleted, while external symlink target was completely untouched!
+  expect(existsSync(join(installDir, "config", "sonarr"))).toBe(false);
+  expect(readFileSync(join(externalDir, "user-data.txt"), "utf-8")).toBe("precious host data");
+  expect(existsSync(join(externalDir, "provider_hub", "oci_owner_id"))).toBe(true);
+});
+
+test("resetInstallDirForFresh and runUninstall --purge abort destructive teardown when docker compose down fails with containers still present", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "arrstack-downfail-"));
+  mkdirSync(join(dir, "config", "bazarr", "provider_hub"), { recursive: true });
+  writeFileSync(join(dir, "config", "bazarr", "provider_hub", "oci_owner_id"), "aabbccdd11223344\n");
+  writeFileSync(join(dir, "config", "bazarr", "keep.txt"), "running");
+  writeFileSync(join(dir, "docker-compose.yml"), "services:\n  bazarr:\n    image: x\n");
+  writeState(dir, {
+    schema_version: 1,
+    installer_version: "1.2.3",
+    install_dir: dir,
+    storage_root: "/data",
+    extra_paths: [],
+    admin: { username: "admin" },
+    services_enabled: ["bazarr"],
+    gpu: { vendor: "none" },
+    remote_access: { mode: "none" },
+    local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
+    vpn: { enabled: false },
+    timezone: "UTC",
+    puid: 1000,
+    pgid: 1000,
+    subtitle_languages: ["en"],
+    api_keys: {},
+    secrets: {},
+  });
+
+  const ociCalls: string[][] = [];
+  const failingDownExec = async (cmd: string | string[]) => {
+    const argv = Array.isArray(cmd) ? cmd : [cmd];
+    if (argv.includes("down")) return { ok: false, code: 1, stdout: "", stderr: "cannot stop bazarr" };
+    if (argv.includes("ps") && argv.includes("-q")) {
+      return { ok: true, code: 0, stdout: "still-running-ctr\n", stderr: "" };
+    }
+    ociCalls.push(argv);
+    return { ok: true, code: 0, stdout: "", stderr: "" };
+  };
+
+  await expect(
+    resetInstallDirForFresh(dir, { execFn: failingDownExec, log: () => {}, warn: () => {} }),
+  ).rejects.toThrow(/Cannot proceed with destructive teardown/);
+  await expect(runUninstall(dir, true, { execFn: failingDownExec })).rejects.toThrow(
+    /Cannot proceed with destructive teardown/,
+  );
+  // Neither OCI cleanup nor purge ran; state.json and config/ survive intact.
+  expect(ociCalls).toHaveLength(0);
+  expect(existsSync(join(dir, "state.json"))).toBe(true);
+  expect(existsSync(join(dir, "config", "bazarr", "keep.txt"))).toBe(true);
 });

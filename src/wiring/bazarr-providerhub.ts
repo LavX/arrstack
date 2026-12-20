@@ -408,8 +408,9 @@ export async function configureBazarrProviderHub(
         } else if (prior.job_id !== null && prior.awaiting_session) {
           // Newly accepted 202 job whose initial polls never returned a valid
           // session (e.g. transient 5xx or malformed job responses): probe once
-          // and keep pending if lookups are still unavailable, rather than
-          // prematurely marking the absent provider provisioned.
+          // and keep pending while lookups remain unavailable OR the job is
+          // still nonterminal (pending/running), rather than prematurely
+          // marking an absent provider provisioned.
           const lookup = await fetchSystemJob(base, headers, prior.job_id);
           if (lookup.status === "unavailable") {
             log(
@@ -417,19 +418,37 @@ export async function configureBazarrProviderHub(
             );
             continue;
           }
-          // Without a previously captured session, we cannot prove the job
-          // belongs to the same Bazarr+ process session across restarts, so
-          // take the conservative non-reinstall branch.
-          delete pendingJobs[target.id];
-          if (!existing) {
-            provisioned.add(target.id);
-            notifyProgress();
+          if (
+            lookup.status === "found" &&
+            (lookup.job.status === "pending" || lookup.job.status === "running")
+          ) {
             log(
-              `Provider Hub: ${target.id} prior job ${prior.job_id} had no captured session and provider is absent; not reinstalling`,
+              `Provider Hub: ${target.id} job ${prior.job_id} is still ${lookup.job.status} (awaiting session); preserving pending state`,
             );
             continue;
           }
-          notifyProgress();
+          if (
+            lookup.status === "found" &&
+            (lookup.job.status === "failed" || lookup.job.status === "cancelled")
+          ) {
+            // Job terminated in failure without creating a provider row: clear
+            // pending state WITHOUT marking provisioned so installation can retry.
+            delete pendingJobs[target.id];
+            notifyProgress();
+          } else {
+            // Confirmed absent or completed without a captured session: take the
+            // conservative non-reinstall branch so removed providers stay removed.
+            delete pendingJobs[target.id];
+            if (!existing) {
+              provisioned.add(target.id);
+              notifyProgress();
+              log(
+                `Provider Hub: ${target.id} prior job ${prior.job_id} completed or left queue and provider is absent; not reinstalling`,
+              );
+              continue;
+            }
+            notifyProgress();
+          }
         } else {
           // Legacy numeric or unkeyed pending job (no session to match against).
           delete pendingJobs[target.id];

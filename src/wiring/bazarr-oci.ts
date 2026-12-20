@@ -2,12 +2,16 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { exec, type ExecResult } from "../lib/exec.js";
 
-// Matches Bazarr+ 2.8.3 bazarr/provider_hub/runtime/oci.py OWNER_ID_RE & _CONTAINER_ID_RE.
+// Matches Bazarr+ 2.8.3 bazarr/provider_hub/runtime/oci.py & docker_api.py contracts.
 const OWNER_ID_RE = /^[0-9a-f]{16}$/;
 const CONTAINER_ID_RE = /^[0-9a-f]{12,64}$/;
 const FULL_HEX_ID_RE = /^[0-9a-f]{64}$/;
+const PLUGIN_ID_RE = /^[a-z][a-z0-9_]{1,63}$/;
 const MANAGED_LABEL = "bazarr-plus.managed";
 const OWNER_LABEL = "bazarr-plus.owner";
+const PLUGIN_LABEL = "bazarr-plus.plugin";
+const ROLE_LABEL = "bazarr-plus.role";
+const ROLE_CACHE = "cache";
 const CREATOR_LABEL = "bazarr-plus.creator";
 const NOT_FOUND_RE = /(no such (object|container|network|volume)|(?:container|network|volume)\s+\S+\s+not found)/i;
 const NO_SUCH_SERVICE_RE = /no such service:\s*bazarr\b/i;
@@ -356,7 +360,7 @@ export async function cleanupBazarrManagedOci(
         log(`Warning: ${creatorCheck.error}`);
         continue;
       }
-      const rm = await run(["docker", "rm", "-f", fullId], { timeoutMs: 30_000 });
+      const rm = await run(["docker", "rm", "-f", "-v", fullId], { timeoutMs: 30_000 });
       if (rm.ok) {
         removedContainers.push(fullId);
       } else {
@@ -501,6 +505,19 @@ export async function cleanupBazarrManagedOci(
           continue;
         }
         if (!hasOurLabels(labels, ownerId)) {
+          continue;
+        }
+        // Mirror Bazarr+ 2.8.3 oci.py:301-303, 879-887 & docker_api.py:104-106:
+        // require valid plugin label, cache role, and exact canonical volume name.
+        const pluginId =
+          typeof labels?.[PLUGIN_LABEL] === "string" ? labels[PLUGIN_LABEL].trim() : "";
+        const role =
+          typeof labels?.[ROLE_LABEL] === "string" ? labels[ROLE_LABEL].trim() : "";
+        if (!PLUGIN_ID_RE.test(pluginId) || role !== ROLE_CACHE) {
+          continue;
+        }
+        const expectedVolName = `bazarr-plus-${ownerId.slice(0, 8)}-${pluginId}-cache`;
+        if (verifiedName !== expectedVolName) {
           continue;
         }
         const creatorCheck = await checkCreatorOwnership(run, labels, selfId);

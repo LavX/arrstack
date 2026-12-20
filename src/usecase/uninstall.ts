@@ -1,9 +1,13 @@
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { readStateOrExplain } from "../state/store.js";
 import { exec } from "../lib/exec.js";
 import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
-import { ociOwnerIdPath, purgeInstallDir } from "./cleanup.js";
+import {
+  assertComposeStopped,
+  ociOwnerIdPath,
+  purgeInstallDirDetailed,
+} from "./cleanup.js";
 
 export interface UninstallDeps {
   execFn?: ExecFn;
@@ -29,6 +33,9 @@ export async function runUninstall(
   );
   if (!down.ok) {
     console.warn(`docker compose down returned an error: ${down.stderr}`);
+    if (purge) {
+      await assertComposeStopped(composeFile, down.stderr, run);
+    }
   }
 
   // Clean up Bazarr+ managed OCI workers/networks (and cache volumes when purging)
@@ -49,14 +56,17 @@ export async function runUninstall(
   }
 
   if (purge) {
-    const removed = await purgeInstallDir(installDir, {
+    const purgeRes = await purgeInstallDirDetailed(installDir, {
       preserveOciOwnerId: ociCleanup.incomplete,
     });
-    for (const path of removed) {
+    for (const path of purgeRes.removed) {
       console.log(`Removed: ${path}`);
     }
+    for (const path of purgeRes.preserved) {
+      console.warn(`Preserved (partial purge): ${path}`);
+    }
     const ownerPath = ociOwnerIdPath(installDir);
-    if (ociCleanup.incomplete && existsSync(ownerPath)) {
+    if (ociCleanup.incomplete && existsSync(ownerPath) && !purgeRes.preserved.includes(resolve(ownerPath))) {
       console.warn(
         `Preserved ${ownerPath} so remaining OCI resources can be cleaned up.`,
       );

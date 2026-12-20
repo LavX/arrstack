@@ -398,8 +398,8 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     // Container started after merge -> zero `restart bazarr` calls.
     expect(dockerCalls.some((c) => c.includes("restart") && c.includes("bazarr"))).toBe(false);
 
-    // OCI opt-out removed the scoped container by verified full ID.
-    expect(dockerCalls.some((c) => c.join(" ") === `docker rm -f ${ociCtrId}`)).toBe(true);
+    // OCI opt-out removed the scoped container + anonymous volumes by verified full ID.
+    expect(dockerCalls.some((c) => c.join(" ") === `docker rm -f -v ${ociCtrId}`)).toBe(true);
   });
 
   test("reconfigure never resurrects a rejected stored key when ciphertext cannot be decrypted (mints fresh key instead)", async () => {
@@ -1339,5 +1339,46 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     expect(crashPatched).toEqual(["opensubtitles"]);
     expect(readState(crashDir)?.bazarr_providers_provisioned).toContain("addic7ed");
     expect(readState(crashDir)?.bazarr_providers_provisioned).toContain("opensubtitles");
+
+    // Case 3: First install crashed AFTER `compose up` created db/bazarr.db (so Step 8b already
+    // persisted bazarr_providers_provisioned: [] with NO install_completed_at). Resuming MUST
+    // still run Hub in "install" mode (enabling disabled seeded providers via PATCH)!
+    const crashAfterUpDir = mkdtempSync(join(tmpdir(), "arrstack-crash-up-"));
+    dirs.push(crashAfterUpDir);
+    mkdirSync(join(crashAfterUpDir, "config", "bazarr", "config"), { recursive: true });
+    mkdirSync(join(crashAfterUpDir, "config", "bazarr", "db"), { recursive: true });
+    writeFileSync(
+      join(crashAfterUpDir, "config", "bazarr", "config", "config.yaml"),
+      "auth:\n  apikey: prewritten-key\n  type: form\n",
+      { mode: 0o600 },
+    );
+    writeFileSync(join(crashAfterUpDir, "config", "bazarr", "db", "bazarr.db"), "sqlite-booted");
+    writeState(
+      crashAfterUpDir,
+      makeState(crashAfterUpDir, storageDir, {
+        services_enabled: ["bazarr"],
+        install_completed_at: undefined,
+        install_in_progress: true,
+        bazarr_providers_provisioned: [],
+      }),
+    );
+    crashInstalled.length = 0;
+    crashPatched.length = 0;
+
+    await runInstall(
+      readState(crashAfterUpDir)!,
+      "AdminPass123!",
+      () => {},
+      {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      },
+    );
+    expect(crashInstalled).toEqual(["addic7ed"]);
+    expect(crashPatched).toEqual(["opensubtitles"]);
   });
 });

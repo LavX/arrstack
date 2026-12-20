@@ -357,11 +357,16 @@ export async function runInstall(
   }
   // Capture pre-start Bazarr database existence ONCE before Docker starts so
   // Bazarr+ creating db/bazarr.db on first boot cannot flip Step 12b2b from
-  // "install" to "update" during recovery from a crashed Step 7 first install.
+  // "install" to "update". Also treat an explicit persisted provider history
+  // array without install_completed_at (e.g. first install crashed after
+  // compose up created db/bazarr.db) as NOT pre-history so resume keeps
+  // fresh-install semantics until providers are provisioned.
+  const hadExplicitProviderHistory = effectiveState.bazarr_providers_provisioned !== undefined;
   const hadExistingBazarrDb = existsSync(
     join(installDir, "config", "bazarr", "db", "bazarr.db"),
   );
   const isLegacyPreHistoryBazarr = () =>
+    !hadExplicitProviderHistory &&
     bazarrConfigMerged &&
     (Boolean(effectiveState.install_completed_at) || hadExistingBazarrDb);
 

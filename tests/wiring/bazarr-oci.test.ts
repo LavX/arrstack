@@ -23,6 +23,9 @@ const NET_OURS = "55555555555555555555555555555555555555555555555555555555555555
 const NET_FOREIGN = "6666666666666666666666666666666666666666666666666666666666666666";
 const VOL_OURS = "bazarr-plus-deadbeef-whisper-cache";
 const VOL_FOREIGN = "bazarr-plus-deadbeef-other-cache";
+const VOL_BAD_NAME = "custom-not-bazarr-cache";
+const VOL_BAD_ROLE = "bazarr-plus-deadbeef-badrole-cache";
+const VOL_BAD_PLUGIN = "bazarr-plus-deadbeef-badplugin-cache";
 
 describe("cleanupBazarrManagedOci", () => {
   let dir = "";
@@ -181,7 +184,8 @@ describe("cleanupBazarrManagedOci", () => {
         return { ok: false, code: 1, stdout: "", stderr: "permission denied contacting daemon" };
       }
       if (argv[1] === "rm") {
-        removedCtrs.push(argv[3]);
+        expect(argv.slice(0, 4)).toEqual(["docker", "rm", "-f", "-v"]);
+        removedCtrs.push(argv[4]);
         return { ok: true, code: 0, stdout: "", stderr: "" };
       }
       if (argv[1] === "network" && argv[2] === "ls") {
@@ -224,7 +228,12 @@ describe("cleanupBazarrManagedOci", () => {
         return { ok: true, code: 0, stdout: "", stderr: "" };
       }
       if (argv[1] === "volume" && argv[2] === "ls") {
-        return { ok: true, code: 0, stdout: `${VOL_OURS}\n${VOL_FOREIGN}\n`, stderr: "" };
+        return {
+          ok: true,
+          code: 0,
+          stdout: [VOL_OURS, VOL_FOREIGN, VOL_BAD_NAME, VOL_BAD_ROLE, VOL_BAD_PLUGIN].join("\n") + "\n",
+          stderr: "",
+        };
       }
       if (argv[1] === "volume" && argv[2] === "inspect") {
         const target = argv[argv.length - 1];
@@ -234,6 +243,8 @@ describe("cleanupBazarrManagedOci", () => {
             Labels: {
               "bazarr-plus.managed": "true",
               "bazarr-plus.owner": OWNER_ID,
+              "bazarr-plus.plugin": "whisper",
+              "bazarr-plus.role": "cache",
               "bazarr-plus.creator": SELF_ID,
             },
           },
@@ -242,7 +253,39 @@ describe("cleanupBazarrManagedOci", () => {
             Labels: {
               "bazarr-plus.managed": "true",
               "bazarr-plus.owner": OWNER_ID,
+              "bazarr-plus.plugin": "other",
+              "bazarr-plus.role": "cache",
               "bazarr-plus.creator": FOREIGN_CREATOR_ID,
+            },
+          },
+          [VOL_BAD_NAME]: {
+            Name: VOL_BAD_NAME,
+            Labels: {
+              "bazarr-plus.managed": "true",
+              "bazarr-plus.owner": OWNER_ID,
+              "bazarr-plus.plugin": "whisper",
+              "bazarr-plus.role": "cache",
+              "bazarr-plus.creator": SELF_ID,
+            },
+          },
+          [VOL_BAD_ROLE]: {
+            Name: VOL_BAD_ROLE,
+            Labels: {
+              "bazarr-plus.managed": "true",
+              "bazarr-plus.owner": OWNER_ID,
+              "bazarr-plus.plugin": "badrole",
+              "bazarr-plus.role": "daemon",
+              "bazarr-plus.creator": SELF_ID,
+            },
+          },
+          [VOL_BAD_PLUGIN]: {
+            Name: VOL_BAD_PLUGIN,
+            Labels: {
+              "bazarr-plus.managed": "true",
+              "bazarr-plus.owner": OWNER_ID,
+              "bazarr-plus.plugin": "INVALID-PLUGIN",
+              "bazarr-plus.role": "cache",
+              "bazarr-plus.creator": SELF_ID,
             },
           },
         };

@@ -367,6 +367,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     expect(statSync(join(bzCfgDir, "config.yaml")).mode & 0o777).toBe(0o600);
     expect(seenStatusKey).toBe("user-rotated-api-key-9876543210");
     expect(readState(installDir)?.api_keys["bazarr"]).toBe("user-rotated-api-key-9876543210");
+    expect(readState(installDir)?.bazarr_providers_provisioned).toContain("opensubtitles");
 
     // Reconfigure used mode="update", so disabled opensubtitles was NOT patched.
     expect(patchCount).toBe(0);
@@ -460,9 +461,10 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       }
       if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
       if (u.endsWith("/api/system/languages/profiles")) {
-        // First run returns malformed profile to prove language error does NOT abort install or skip confirm!
+        // First run returns invalid HTTP 200 JSON to prove JSON SyntaxError converts to
+        // BazarrSettingsReadValidationError and does NOT abort install or skip confirm!
         return languageReadBad
-          ? new Response(JSON.stringify([{ profileId: 1, name: "Bad", items: null }]), { status: 200 })
+          ? new Response("<html>proxy page</html>", { status: 200 })
           : new Response(JSON.stringify([]), { status: 200 });
       }
       if (u.includes("/api/system/languages")) {

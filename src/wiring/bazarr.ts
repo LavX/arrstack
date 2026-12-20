@@ -138,7 +138,17 @@ async function fetchExistingProfiles(
         `aborting settings update to avoid deleting existing profiles.`,
     );
   }
-  const body = (await res.json()) as unknown;
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw new BazarrSettingsReadValidationError(
+        `Invalid JSON from /api/system/languages/profiles (${err.message}); aborting settings update.`,
+      );
+    }
+    throw err;
+  }
   if (!Array.isArray(body)) {
     throw new BazarrSettingsReadValidationError(
       "Unexpected response from /api/system/languages/profiles (expected array); aborting settings update.",
@@ -215,6 +225,14 @@ async function fetchExistingProfiles(
         `Malformed profile tag for profileId ${p.profileId} in /api/system/languages/profiles; aborting settings update.`,
       );
     }
+    if (
+      !Object.prototype.hasOwnProperty.call(p, "combine") ||
+      (p.combine !== null && (typeof p.combine !== "object" || Array.isArray(p.combine)))
+    ) {
+      throw new BazarrSettingsReadValidationError(
+        `Malformed profile combine for profileId ${p.profileId} in /api/system/languages/profiles; aborting settings update.`,
+      );
+    }
     if (!Array.isArray(p.items)) {
       throw new BazarrSettingsReadValidationError(
         `Malformed profile items for profileId ${p.profileId} in /api/system/languages/profiles; aborting settings update.`,
@@ -258,7 +276,17 @@ async function fetchExistingEnabledLanguages(
         `aborting settings update to avoid disabling existing languages.`,
     );
   }
-  const body = (await res.json()) as unknown;
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw new BazarrSettingsReadValidationError(
+        `Invalid JSON from /api/system/languages (${err.message}); aborting settings update.`,
+      );
+    }
+    throw err;
+  }
   if (!Array.isArray(body)) {
     throw new BazarrSettingsReadValidationError(
       "Unexpected response from /api/system/languages (expected array); aborting settings update.",
@@ -339,11 +367,24 @@ export async function configureBazarrLanguages(
   await waitForBazarrApiReady(base, opts.apiKey);
 
   // Preserve any existing user-created profiles and enabled languages.
-  // Both reads fail closed so a transient error never wipes user data.
-  const [existingProfiles, existingEnabledLangs] = await Promise.all([
+  // Both reads fail closed so a transient or schema error never wipes user data.
+  // Use allSettled so auth/HTTP/network errors always take precedence over
+  // schema validation errors regardless of which request settles first.
+  const [profilesRes, langsRes] = await Promise.allSettled([
     fetchExistingProfiles(base, opts.apiKey),
     fetchExistingEnabledLanguages(base, opts.apiKey),
   ]);
+  const rejected = [profilesRes, langsRes].filter(
+    (r): r is PromiseRejectedResult => r.status === "rejected",
+  );
+  if (rejected.length > 0) {
+    const fatal = rejected.find(
+      (r) => !(r.reason instanceof BazarrSettingsReadValidationError),
+    );
+    throw (fatal ?? rejected[0]).reason;
+  }
+  const existingProfiles = (profilesRes as PromiseFulfilledResult<BazarrLanguageProfile[]>).value;
+  const existingEnabledLangs = (langsRes as PromiseFulfilledResult<string[]>).value;
 
   const mergedEnabledLangs = Array.from(
     new Set([...existingEnabledLangs, ...requestedLanguages]),
@@ -415,6 +456,8 @@ export async function configureBazarrLanguages(
   }
 }
 
+const ACTION_TOKEN_HEX_RE = /^[0-9a-f]{32}$/i;
+
 export async function findLegacyTranslatorNotice(
   base: string,
   apiKey: string,
@@ -427,18 +470,22 @@ export async function findLegacyTranslatorNotice(
   if (res.status !== 200) {
     throw new Error(`GET /api/system/announcements returned HTTP ${res.status}`);
   }
-  const body = (await res.json()) as { data?: AnnouncementRow[] };
+  const body = (await res.json()) as { data?: unknown };
   if (!body || !Array.isArray(body.data)) {
     throw new Error("GET /api/system/announcements returned an invalid payload");
   }
-  for (const row of body.data) {
-    if (
-      row &&
-      row.action === "confirm_legacy_translator_stopped" &&
-      typeof row.action_token === "string" &&
-      row.action_token.length === 32
-    ) {
-      return { token: row.action_token, text: row.text ?? "" };
+  for (const raw of body.data) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error("GET /api/system/announcements returned a malformed announcement row");
+    }
+    const row = raw as AnnouncementRow;
+    if (row.action === "confirm_legacy_translator_stopped") {
+      if (typeof row.action_token !== "string" || !ACTION_TOKEN_HEX_RE.test(row.action_token)) {
+        throw new Error(
+          "GET /api/system/announcements returned confirm_legacy_translator_stopped with invalid action_token",
+        );
+      }
+      return { token: row.action_token, text: typeof row.text === "string" ? row.text : "" };
     }
   }
   return null;
@@ -470,14 +517,10 @@ export async function confirmLegacyTranslatorStopped(
     const pollStopAt = deadline - postReserveMs;
     let lastError: Error | null = null;
     let hadReadError = false;
-    let attempt = 0;
 
     while (!notice) {
-      const now = Date.now();
-      const budgetUntil = attempt === 0 ? deadline : pollStopAt;
-      const remaining = budgetUntil - now;
+      const remaining = pollStopAt - Date.now();
       if (remaining <= 0) break;
-      attempt += 1;
 
       try {
         notice = await findLegacyTranslatorNotice(

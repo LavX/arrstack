@@ -207,6 +207,9 @@ export function buildStateFromWizard(
     ...(existing?.bazarr_legacy_translator_confirm_pending
       ? { bazarr_legacy_translator_confirm_pending: true }
       : {}),
+    ...(existing?.bazarr_legacy_translator_removed_at
+      ? { bazarr_legacy_translator_removed_at: existing.bazarr_legacy_translator_removed_at }
+      : {}),
     ...(existing?.bazarr_providers_provisioned
       ? { bazarr_providers_provisioned: [...existing.bazarr_providers_provisioned] }
       : {}),

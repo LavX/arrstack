@@ -59,6 +59,7 @@ import {
   findLegacyTranslatorNotice,
 } from "../wiring/bazarr.js";
 import {
+  canClearLegacyConfirmOnNone,
   captureOwnedLegacyTranslatorContainers,
   getBazarrContainerStartedAtMs,
   verifyLegacyTranslatorContainersRemoved,
@@ -294,7 +295,7 @@ export async function runInstall(
   let bazarrConfigMerged = false;
   let bazarrConfigMergedAtMs = 0;
   let legacyConfirmPending = Boolean(state.bazarr_legacy_translator_confirm_pending);
-  let legacyRemovedAtMs: number | null = null;
+  let legacyRemovedAtIso: string | undefined = state.bazarr_legacy_translator_removed_at;
   let bazarrProvidersProvisioned: string[] | undefined = state.bazarr_providers_provisioned
     ? [...state.bazarr_providers_provisioned]
     : undefined;
@@ -680,6 +681,7 @@ export async function runInstall(
       log.warn("bazarr-migration", `could not inspect legacy translator containers before up: ${preLegacy.error}`);
     }
 
+    const upStartedAtIso = new Date(d.now()).toISOString();
     const result = await d.execFn(
       ["docker", "compose", "-f", composeFile, "up", "-d", "--remove-orphans"],
       { timeoutMs: 120_000 }
@@ -695,20 +697,19 @@ export async function runInstall(
         d.execFn,
       );
       if (removedOwnedLegacy) {
-        legacyRemovedAtMs = d.now();
-        if (!legacyConfirmPending) {
-          legacyConfirmPending = true;
-          writeState(installDir, {
-            ...state,
-            api_keys: apiKeys,
-            secrets,
-            bazarr_legacy_translator_confirm_pending: true,
-            ...(bazarrProvidersProvisioned
-              ? { bazarr_providers_provisioned: bazarrProvidersProvisioned }
-              : {}),
-            install_started_at: installStartedAt,
-          });
-        }
+        legacyRemovedAtIso = upStartedAtIso;
+        legacyConfirmPending = true;
+        writeState(installDir, {
+          ...state,
+          api_keys: apiKeys,
+          secrets,
+          bazarr_legacy_translator_confirm_pending: true,
+          bazarr_legacy_translator_removed_at: legacyRemovedAtIso,
+          ...(bazarrProvidersProvisioned
+            ? { bazarr_providers_provisioned: bazarrProvidersProvisioned }
+            : {}),
+          install_started_at: installStartedAt,
+        });
       }
     }
 
@@ -827,18 +828,23 @@ export async function runInstall(
             pollIntervalMs: d.legacyConfirmIntervalMs,
             log: (m) => log.info("bazarr-migration", m),
           });
-          let shouldClear = confirmRes === "confirmed";
-          if (confirmRes === "none") {
-            if (legacyRemovedAtMs === null) {
-              shouldClear = true;
-            } else {
-              const startedAtMs = await getBazarrContainerStartedAtMs(installDir, d.execFn);
-              shouldClear = startedAtMs !== null && startedAtMs >= legacyRemovedAtMs;
-            }
-          }
+          const shouldClear =
+            confirmRes === "confirmed" ||
+            (confirmRes === "none" &&
+              (await canClearLegacyConfirmOnNone(
+                installDir,
+                legacyRemovedAtIso,
+                d.now(),
+                d.execFn,
+              )));
           if (shouldClear) {
             legacyConfirmPending = false;
-            const { bazarr_legacy_translator_confirm_pending: _cleared, ...restState } = state;
+            legacyRemovedAtIso = undefined;
+            const {
+              bazarr_legacy_translator_confirm_pending: _cleared,
+              bazarr_legacy_translator_removed_at: _clearedAt,
+              ...restState
+            } = state;
             writeState(installDir, {
               ...restState,
               ...(bazarrProvidersProvisioned
@@ -1045,10 +1051,17 @@ export async function runInstall(
 
   // Step 15: Write final state
   await runStep("Write state", onStep, log, async () => {
-    const { bazarr_legacy_translator_confirm_pending: _prevPending, ...baseState } = state;
+    const {
+      bazarr_legacy_translator_confirm_pending: _prevPending,
+      bazarr_legacy_translator_removed_at: _prevRemovedAt,
+      ...baseState
+    } = state;
     const finalState: State = {
       ...baseState,
       ...(legacyConfirmPending ? { bazarr_legacy_translator_confirm_pending: true } : {}),
+      ...(legacyConfirmPending && legacyRemovedAtIso
+        ? { bazarr_legacy_translator_removed_at: legacyRemovedAtIso }
+        : {}),
       ...(bazarrProvidersProvisioned
         ? { bazarr_providers_provisioned: bazarrProvidersProvisioned }
         : {}),

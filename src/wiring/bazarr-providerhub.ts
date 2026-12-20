@@ -116,14 +116,12 @@ function compareSemver(a: string | undefined, b: string | undefined): number {
   return (a ?? "").localeCompare(b ?? "");
 }
 
-// Unattended default provisioning strictly requires an explicitly trusted
-// official catalog entry (source === "official" and trusted === true).
-// Untrusted community entries are never auto-installed with stored admin creds.
+// Unattended default provisioning strictly requires canonical catalog metadata
+// asserting official source identity and explicit trust (source === "official"
+// and trusted === true). Untrusted community entries and manifest self-claims
+// are never auto-installed with stored admin credentials.
 function isTrustedOfficialEntry(entry: CatalogEntry): boolean {
-  const m = entry.manifest as { source?: { id?: string; trusted?: boolean } } | undefined;
-  const isOfficial = entry.source === "official" || m?.source?.id === "official";
-  const isTrusted = entry.trusted === true || m?.source?.trusted === true;
-  return isOfficial && isTrusted;
+  return entry.source === "official" && entry.trusted === true;
 }
 
 function isEligibleEntry(entry: CatalogEntry): boolean {
@@ -257,7 +255,18 @@ export async function configureBazarrProviderHub(
     return res;
   };
 
-  const previouslyProvisioned = new Set<string>(opts.previouslyProvisioned ?? []);
+  // Existing installs upgraded from versions before bazarr_providers_provisioned
+  // already had all five defaults attempted on install/update. In update mode
+  // with undefined history, conservatively seed the baseline with the default
+  // set so absent providers (e.g. removed before upgrading) are not silently
+  // reinstalled; keep fresh install mode separate.
+  const previouslyProvisioned = new Set<string>(
+    opts.previouslyProvisioned !== undefined
+      ? opts.previouslyProvisioned
+      : mode === "update"
+        ? targets.map((t) => t.id)
+        : [],
+  );
   const provisioned = new Set<string>(previouslyProvisioned);
 
   for (const target of targets) {
@@ -275,7 +284,18 @@ export async function configureBazarrProviderHub(
       }
       if (!existing && mode === "update" && previouslyProvisioned.has(target.id)) {
         log(
-          `Provider Hub: ${target.id} was previously provisioned and removed by user; preserving choice`,
+          `Provider Hub: ${target.id} was previously provisioned and is now absent; not reinstalling (install from Subtitle Hub if wanted)`,
+        );
+        continue;
+      }
+
+      // In update mode, do not attempt unattended retries of a failed provider
+      // that is explicitly disabled: Bazarr+ treats failed installations
+      // without an active version as fresh and auto-enables eligible providers.
+      if (mode === "update" && existing?.state === "failed" && existing.enabled === false) {
+        provisioned.add(target.id);
+        log(
+          `Provider Hub: ${target.id} is failed and disabled; preserving disabled state without unattended retry`,
         );
         continue;
       }

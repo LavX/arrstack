@@ -558,6 +558,102 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verifie
     await silently(() => runUpdate(retryDir, deps2));
     expect(confirmAttempts).toBe(2);
     expect(readState(retryDir)?.bazarr_legacy_translator_confirm_pending).toBeUndefined();
+    expect(readState(retryDir)?.bazarr_legacy_translator_removed_at).toBeUndefined();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("runUpdate clears pending flag on 'none' only when Bazarr StartedAt is after removal (keeps it if earlier) and persists bazarr_providers_provisioned", async () => {
+  const dir = makeInstallDir(true, false);
+  writeState(dir, {
+    ...VALID_STATE,
+    install_dir: dir,
+    services_enabled: ["bazarr", "flaresolverr", "ai-subtitle-translator"],
+    api_keys: { bazarr: "BZKEY" },
+    install_completed_at: "2026-12-19T00:00:00.000Z",
+  });
+
+  const origFetch = globalThis.fetch;
+  let hubMutations = 0;
+  globalThis.fetch = (async (url: any, init: any = {}) => {
+    const u = String(url);
+    if (u.endsWith("/provider-hub/catalog")) {
+      return new Response(
+        JSON.stringify({
+          entries: [
+            { source: "official", provider_id: "addic7ed", version: "1.0.0", trusted: true },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith("/provider-hub/providers")) {
+      // addic7ed was removed before upgrading (absent row) while state lacks bazarr_providers_provisioned.
+      return new Response(
+        JSON.stringify({ data: [{ provider_id: "opensubtitles", state: "active", enabled: true }] }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith("/api/system/announcements")) {
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    }
+    if (init.method === "POST" || init.method === "PATCH") hubMutations += 1;
+    return new Response("{}", { status: 200 });
+  }) as any;
+
+  try {
+    const fixedNow = Date.parse("2026-12-20T12:00:00.000Z");
+    let upRan = false;
+    // Pass 1: StartedAt BEFORE removal -> pending flag and removed_at MUST stay persisted; addic7ed NOT reinstalled.
+    const { deps: depsBefore } = makeDeps({
+      now: () => fixedNow,
+      runStreaming: async (argv) => {
+        if (argv.includes("up")) upRan = true;
+        return { ok: true, code: 0 };
+      },
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
+        if (argv[1] === "ps" && argv.includes("label=com.docker.compose.service=ai-subtitle-translator") && !upRan) {
+          return { ok: true, code: 0, stdout: `ctr-1\tarrstack\tai-subtitle-translator\t${dir}\n`, stderr: "" };
+        }
+        if (argv.includes("ps") && argv.includes("bazarr")) {
+          return { ok: true, code: 0, stdout: "bz-cid\n", stderr: "" };
+        }
+        if (argv[1] === "inspect") {
+          return { ok: true, code: 0, stdout: "2026-12-20T11:50:00.000Z\n", stderr: "" };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await silently(() => runUpdate(dir, depsBefore));
+    const st1 = readState(dir)!;
+    expect(hubMutations).toBe(0);
+    expect(st1.bazarr_providers_provisioned).toContain("addic7ed");
+    expect(st1.bazarr_legacy_translator_confirm_pending).toBe(true);
+    expect(st1.bazarr_legacy_translator_removed_at).toBe("2026-12-20T12:00:00.000Z");
+
+    // Pass 2: StartedAt AFTER removal -> clean "none" clears BOTH pending flag and removed_at.
+    const { deps: depsAfter } = makeDeps({
+      now: () => fixedNow + 60_000,
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("ps") && argv.includes("bazarr")) {
+          return { ok: true, code: 0, stdout: "bz-cid\n", stderr: "" };
+        }
+        if (argv[1] === "inspect") {
+          return { ok: true, code: 0, stdout: "2026-12-20T12:00:05.000Z\n", stderr: "" };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await silently(() => runUpdate(dir, depsAfter));
+    const st2 = readState(dir)!;
+    expect(st2.bazarr_legacy_translator_confirm_pending).toBeUndefined();
+    expect(st2.bazarr_legacy_translator_removed_at).toBeUndefined();
   } finally {
     globalThis.fetch = origFetch;
   }

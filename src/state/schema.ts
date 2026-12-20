@@ -67,6 +67,10 @@ export const StateSchema = z.object({
   // legacy-translator-stopped announcement. Preserves retry authorization if
   // the initial confirmation attempt fails (e.g. slow first boot or 401/5xx).
   bazarr_legacy_translator_confirm_pending: z.boolean().optional(),
+  // ISO timestamp captured just before `docker compose up -d --remove-orphans`
+  // removed the owned ai-subtitle-translator container, used to verify Bazarr+
+  // has either booted or completed a 5-minute watch pass before clearing on "none".
+  bazarr_legacy_translator_removed_at: z.string().datetime().optional(),
   // Default Bazarr+ Subtitle Hub provider IDs that arrstack has already
   // provisioned for this install. Bazarr+ deletes installation rows after
   // removal completes, so update/reconfigure uses this list to avoid

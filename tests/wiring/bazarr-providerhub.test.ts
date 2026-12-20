@@ -21,6 +21,8 @@ function fakeCatalog(opts: { canonical?: boolean } = {}) {
             manifest: { provider_id: id },
           }
         : {
+            source: "official",
+            trusted: true,
             provider_id: id,
             manifest: { provider_id: id, source: { id: "official", trusted: true } },
           },
@@ -197,6 +199,14 @@ describe("selectCatalogEntries", () => {
       // Blocked official entry with untrusted alternative must leave provider unselectable.
       { source: "official", provider_id: "opensubtitlescom", version: "1.0.0", trusted: true, blocked: true },
       { source: "community", provider_id: "opensubtitlescom", version: "1.1.0", trusted: false },
+      // Conflicting metadata: untrusted community entry carrying an official/trusted manifest MUST be rejected.
+      {
+        source: "community",
+        provider_id: "yifysubtitles",
+        version: "9.9.9",
+        trusted: false,
+        manifest: { source: { id: "official", trusted: true } },
+      },
     ]);
     expect(selected.get("opensubtitles")?.source).toBe("official");
     expect(selected.get("opensubtitles")?.version).toBe("0.1.17");
@@ -523,9 +533,8 @@ describe("configureBazarrProviderHub", () => {
     expect(warnings.some((w) => w.includes("checksum mismatch"))).toBe(true);
   });
 
-  test("retrying a failed disabled provider in update mode preserves enabled=false with ZERO enable PATCHes", async () => {
-    let jobPolls = 0;
-    let enablePatchCount = 0;
+  test("update mode skips unattended retry of a failed disabled provider with ZERO POST or PATCH calls", async () => {
+    let mutations = 0;
     const providerStates = new Map<string, { state: string; enabled: boolean }>(
       IDS.slice(1).map((id) => [id, { state: "active", enabled: true }]),
     );
@@ -543,32 +552,60 @@ describe("configureBazarrProviderHub", () => {
           { status: 200 },
         );
       }
-      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
-        return new Response(JSON.stringify({ job_id: 105 }), { status: 202 });
-      }
-      if (u.endsWith("/api/system/jobs?id=105")) {
-        jobPolls += 1;
-        providerStates.set("opensubtitles", { state: "active", enabled: false });
-        return new Response(JSON.stringify({ data: [{ job_id: 105, status: "completed" }] }), { status: 200 });
-      }
-      if (u.includes("/providers/") && init.method === "PATCH") {
-        enablePatchCount += 1;
+      if (init.method === "POST" || init.method === "PATCH") {
+        mutations += 1;
         return new Response("{}", { status: 200 });
       }
       return new Response("{}", { status: 200 });
     }) as any;
 
-    await configureBazarrProviderHub({
+    const res = await configureBazarrProviderHub({
       apiKey: "K",
       mode: "update",
+      previouslyProvisioned: IDS,
       base: "http://bz.test",
       pollTimeoutMs: 1000,
       pollIntervalMs: 5,
     });
 
-    expect(jobPolls).toBe(1);
-    expect(enablePatchCount).toBe(0);
-    expect(providerStates.get("opensubtitles")).toEqual({ state: "active", enabled: false });
+    expect(mutations).toBe(0);
+    expect(res.provisioned).toContain("opensubtitles");
+    expect(providerStates.get("opensubtitles")).toEqual({ state: "failed", enabled: false });
+  });
+
+  test("update mode without prior provisioning history preserves absent defaults (legacy migration baseline) with ZERO mutations", async () => {
+    let mutations = 0;
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
+      if (u.endsWith("/provider-hub/providers")) {
+        // User removed addic7ed before upgrading (row deleted), and state.json has no history yet.
+        return new Response(
+          JSON.stringify({
+            data: IDS.filter((id) => id !== "addic7ed").map((provider_id) => ({
+              provider_id,
+              state: "active",
+              enabled: true,
+            })),
+          }),
+          { status: 200 },
+        );
+      }
+      if (init.method === "POST" || init.method === "PATCH") {
+        mutations += 1;
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    const res = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      base: "http://bz.test",
+    });
+
+    expect(mutations).toBe(0);
+    expect(res.provisioned).toEqual(expect.arrayContaining(IDS));
   });
 
   test("fails closed with ZERO install or enable requests when GET /provider-hub/providers returns malformed or contradictory inventory", async () => {
@@ -659,6 +696,14 @@ describe("configureBazarrProviderHub", () => {
               // Blocked official entry + untrusted alternative.
               { source: "official", provider_id: "addic7ed", version: "1.0.0", trusted: true, blocked: true },
               { source: "community", provider_id: "addic7ed", version: "1.1.0", trusted: false },
+              // Conflicting metadata: community untrusted outer entry claiming official/trusted inside manifest.
+              {
+                source: "community",
+                provider_id: "yifysubtitles",
+                version: "1.0.0",
+                trusted: false,
+                manifest: { source: { id: "official", trusted: true } },
+              },
             ],
           }),
           { status: 200 },

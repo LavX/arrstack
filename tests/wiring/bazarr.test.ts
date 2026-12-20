@@ -1,5 +1,6 @@
 import { describe, expect, test, afterEach } from "bun:test";
 import {
+  BazarrSettingsReadValidationError,
   configureBazarrLanguages,
   confirmLegacyTranslatorStopped,
   waitForBazarrApiReady,
@@ -39,6 +40,7 @@ describe("configureBazarrLanguages", () => {
               mustNotContain: ["cam"],
               originalFormat: 1,
               tag: "custom",
+              combine: null,
               plugin_options: { ai_repair: { enabled: true } },
             },
             {
@@ -59,6 +61,7 @@ describe("configureBazarrLanguages", () => {
               mustNotContain: [],
               originalFormat: null,
               tag: null,
+              combine: null,
             },
           ]),
           { status: 200 },
@@ -167,7 +170,9 @@ describe("configureBazarrLanguages", () => {
       mustNotContain: [],
       originalFormat: null,
       tag: null,
+      combine: null,
     };
+    const { combine: _omittedCombine, ...missingCombine } = validBase;
     const badResponses: Array<{ status: number; body: unknown; pattern: RegExp }> = [
       {
         status: 200,
@@ -188,10 +193,20 @@ describe("configureBazarrLanguages", () => {
         pattern: /Duplicate profileId/,
       },
       {
-        // Truncated profile missing mustContain/mustNotContain/cutoff/originalFormat/tag.
+        // Truncated profile missing mustContain/mustNotContain/cutoff/originalFormat/tag/combine.
         status: 200,
         body: [{ profileId: 1, name: "Truncated", items: [] }],
         pattern: /Malformed profile cutoff/,
+      },
+      {
+        status: 200,
+        body: [missingCombine],
+        pattern: /Malformed profile combine/,
+      },
+      {
+        status: 200,
+        body: [{ ...validBase, combine: "invalid" }],
+        pattern: /Malformed profile combine/,
       },
       {
         status: 200,
@@ -277,6 +292,57 @@ describe("configureBazarrLanguages", () => {
       ).rejects.toThrow(/Malformed language entry/);
       expect(settingsPostCount).toBe(0);
     }
+  });
+
+  test("converts invalid HTTP 200 JSON into BazarrSettingsReadValidationError and prioritizes HTTP 401 over schema errors", async () => {
+    let settingsPostCount = 0;
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) {
+        return new Response("<html>not json</html>", { status: 200 });
+      }
+      if (u.includes("/api/system/languages")) {
+        return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      }
+      if (u.endsWith("/api/system/settings") && init.method === "POST") {
+        settingsPostCount += 1;
+      }
+      return new Response("", { status: 204 });
+    }) as any;
+
+    let caught: unknown;
+    try {
+      await configureBazarrLanguages({ apiKey: "K", languages: ["en"], base: "http://bz.test" });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(BazarrSettingsReadValidationError);
+    expect(settingsPostCount).toBe(0);
+
+    // When profiles rejects with schema error FIRST while languages returns 401 slightly later,
+    // the fatal 401 error MUST win over BazarrSettingsReadValidationError.
+    globalThis.fetch = (async (url: any) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) {
+        return new Response(JSON.stringify({ wrong: true }), { status: 200 });
+      }
+      if (u.includes("/api/system/languages")) {
+        await new Promise((r) => setTimeout(r, 15));
+        return new Response("Unauthorized", { status: 401 });
+      }
+      return new Response("", { status: 204 });
+    }) as any;
+
+    let fatalCaught: unknown;
+    try {
+      await configureBazarrLanguages({ apiKey: "K", languages: ["en"], base: "http://bz.test" });
+    } catch (err) {
+      fatalCaught = err;
+    }
+    expect(fatalCaught).not.toBeInstanceOf(BazarrSettingsReadValidationError);
+    expect(String((fatalCaught as Error)?.message)).toContain("401");
   });
 
   test("waitForBazarrApiReady fails fast after 3 consecutive HTTP 401 rejections instead of burning full timeout", async () => {
@@ -472,6 +538,26 @@ describe("confirmLegacyTranslatorStopped", () => {
       }),
     ).rejects.toThrow(/503/);
     expect(calls).toBeGreaterThanOrEqual(2);
+  });
+
+  test("treats malformed confirm_legacy_translator_stopped announcements (missing or non-hex token) as read errors instead of returning 'none'", async () => {
+    for (const badRow of [
+      { action: "confirm_legacy_translator_stopped" },
+      { action: "confirm_legacy_translator_stopped", action_token: "not-a-valid-32-char-hex-token!!!" },
+      null,
+    ]) {
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ data: [badRow] }), { status: 200 })) as any;
+
+      await expect(
+        confirmLegacyTranslatorStopped({
+          apiKey: "K",
+          base: "http://bz.test",
+          pollTimeoutMs: 40,
+          pollIntervalMs: 5,
+        }),
+      ).rejects.toThrow(/invalid action_token|malformed announcement row/);
+    }
   });
 
   test("enforces the total deadline through the confirmation POST (aborts delayed POST)", async () => {

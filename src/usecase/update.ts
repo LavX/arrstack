@@ -25,8 +25,8 @@ import {
   findLegacyTranslatorNotice,
 } from "../wiring/bazarr.js";
 import {
+  canClearLegacyConfirmOnNone,
   captureOwnedLegacyTranslatorContainers,
-  getBazarrContainerStartedAtMs,
   verifyLegacyTranslatorContainersRemoved,
 } from "../wiring/bazarr-legacy.js";
 import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
@@ -137,6 +137,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       );
     }
     let deployed = false;
+    let upStartedAtIso = new Date(d.now()).toISOString();
 
     let reconciled!: ReturnType<typeof reconcileServices>;
     try {
@@ -179,6 +180,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       }
 
       const upStart = d.now();
+      upStartedAtIso = new Date(upStart).toISOString();
       logAndEcho("[update] docker compose up -d --remove-orphans");
       const up = await d.runStreaming(
         ["docker", "compose", "-f", composeFile, "up", "-d", "--remove-orphans"],
@@ -240,13 +242,20 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
         preLegacy.containerIds,
         d.execFn,
       ));
-    const legacyRemovedAtMs = removedOwnedLegacy ? d.now() : null;
     let legacyConfirmPending =
       Boolean(activeState.bazarr_legacy_translator_confirm_pending) || removedOwnedLegacy;
-    if (legacyConfirmPending && !activeState.bazarr_legacy_translator_confirm_pending) {
+    let legacyRemovedAtIso = removedOwnedLegacy
+      ? upStartedAtIso
+      : activeState.bazarr_legacy_translator_removed_at;
+    if (
+      legacyConfirmPending &&
+      (!activeState.bazarr_legacy_translator_confirm_pending ||
+        activeState.bazarr_legacy_translator_removed_at !== legacyRemovedAtIso)
+    ) {
       activeState = {
         ...activeState,
         bazarr_legacy_translator_confirm_pending: true,
+        ...(legacyRemovedAtIso ? { bazarr_legacy_translator_removed_at: legacyRemovedAtIso } : {}),
       };
       stateNeedsWrite = true;
     }
@@ -330,19 +339,24 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
             pollIntervalMs: d.legacyConfirmIntervalMs,
             log: (m) => logAndEcho(`[update]   ${m}`),
           });
-          let shouldClear = confirmRes === "confirmed";
-          if (confirmRes === "none") {
-            if (legacyRemovedAtMs === null) {
-              shouldClear = true;
-            } else {
-              const startedAtMs = await getBazarrContainerStartedAtMs(installDir, d.execFn);
-              shouldClear = startedAtMs !== null && startedAtMs >= legacyRemovedAtMs;
-            }
-          }
+          const shouldClear =
+            confirmRes === "confirmed" ||
+            (confirmRes === "none" &&
+              (await canClearLegacyConfirmOnNone(
+                installDir,
+                legacyRemovedAtIso,
+                d.now(),
+                d.execFn,
+              )));
           if (shouldClear) {
-            const { bazarr_legacy_translator_confirm_pending: _cleared, ...rest } = activeState;
+            const {
+              bazarr_legacy_translator_confirm_pending: _cleared,
+              bazarr_legacy_translator_removed_at: _clearedAt,
+              ...rest
+            } = activeState;
             activeState = rest;
             legacyConfirmPending = false;
+            legacyRemovedAtIso = undefined;
             writeState(installDir, {
               ...activeState,
               last_updated_at: new Date().toISOString(),

@@ -178,3 +178,22 @@ export async function getBazarrContainerStartedAtMs(
   const parsed = Date.parse(inspectRes.stdout.trim());
   return Number.isFinite(parsed) ? parsed : null;
 }
+
+// Bazarr+'s LegacyDrain watcher checks at boot and then every 5 minutes
+// (WATCH_SECONDS = 300). Only treat an uninterrupted "none" window as final
+// when Bazarr+ started at or after sidecar removal OR >5.5 minutes have passed.
+const LEGACY_DRAIN_WATCH_CLEAR_MS = 330_000;
+
+export async function canClearLegacyConfirmOnNone(
+  installDir: string,
+  removedAtIso: string | undefined,
+  nowMs: number,
+  execFn: LegacyExecFn = exec,
+): Promise<boolean> {
+  if (!removedAtIso) return true;
+  const removedAtMs = Date.parse(removedAtIso);
+  if (!Number.isFinite(removedAtMs)) return true;
+  if (nowMs - removedAtMs >= LEGACY_DRAIN_WATCH_CLEAR_MS) return true;
+  const startedAtMs = await getBazarrContainerStartedAtMs(installDir, execFn);
+  return startedAtMs !== null && startedAtMs >= removedAtMs;
+}

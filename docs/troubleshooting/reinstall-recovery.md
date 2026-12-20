@@ -170,21 +170,32 @@ Note that `arrstack install --fresh` refuses to purge when an existing `state.js
   INSTALL_DIR=$(realpath ~/arrstack)
 
   # 1. Verify every container under this Compose project belongs to ~/arrstack before stopping
-  PROJ=$(docker compose -f "$INSTALL_DIR/docker-compose.yml" config --format json | jq -r '.name')
-  test -n "$PROJ"
-  docker ps -a --filter "label=com.docker.compose.project=$PROJ" \
-    --format '{{.ID}} {{.Label "com.docker.compose.project.working_dir"}}' | while read -r cid wdir; do
-    [ -z "$cid" ] && continue
-    [ -n "$wdir" ] && [ "$(realpath "$wdir")" = "$INSTALL_DIR" ] || {
+  PROJ=$(docker compose -f "$INSTALL_DIR/docker-compose.yml" config --format json | jq -er '.name | select(type == "string" and length > 0)')
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    cid=$(printf '%s' "$line" | jq -er '.id | select(type == "string" and length > 0)')
+    wdir=$(printf '%s' "$line" | jq -er '.dir | select(type == "string" and length > 0)')
+    [[ "$(realpath "$wdir")" = "$INSTALL_DIR" ]] || {
       echo "Refusing to stop foreign container $cid (working_dir=$wdir)" >&2
       exit 1
     }
-  done
+  done < <(docker ps -a --no-trunc --filter "label=com.docker.compose.project=$PROJ" \
+    --format '{"id":{{json .ID}},"dir":{{json (.Label "com.docker.compose.project.working_dir")}}}')
 
-  # 2. Stop containers and confirm zero containers remain running before copying SQLite databases
+  # 2. Stop containers and independently verify ZERO containers remain for $INSTALL_DIR before copying SQLite databases
   docker compose -f "$INSTALL_DIR/docker-compose.yml" down
   REMAINING=$(docker compose -f "$INSTALL_DIR/docker-compose.yml" ps -a -q)
   test -z "$REMAINING"
+  while IFS= read -r line; do
+    [[ -z "$line" ]] && continue
+    cid=$(printf '%s' "$line" | jq -er '.id | select(type == "string" and length > 0)')
+    wdir=$(printf '%s' "$line" | jq -er '.dir | select(type == "string" and length > 0)')
+    if [[ -e "$wdir" && "$(realpath "$wdir")" = "$INSTALL_DIR" ]] || [[ "$wdir" = "$INSTALL_DIR" ]]; then
+      echo "Refusing to copy SQLite databases: container $cid still references $INSTALL_DIR" >&2
+      exit 1
+    fi
+  done < <(docker ps -a --no-trunc --filter "label=com.docker.compose.project.working_dir" \
+    --format '{"id":{{json .ID}},"dir":{{json (.Label "com.docker.compose.project.working_dir")}}}')
 
   # 3. Inspect state.json to confirm media is NOT under ~/arrstack/config/ or ~/arrstack/caddy/
   cat "$INSTALL_DIR/state.json"
@@ -273,7 +284,7 @@ You accepted `~/arrstack` but meant `/srv/arrstack`. Note that the wizard's defa
 
   # 6. Create the new install dir (non-recursive chown on the verified-empty destination)
   sudo mkdir -p "$DEST"
-  sudo chown "$USER:$USER" "$DEST"
+  sudo chown "$(id -u):$(id -g)" "$DEST"
 
   # 7. If your media was at the default ~/arrstack/data, move it to /srv/arrstack/data
   #    (or leave it in place and point the wizard's storage_root at it)
@@ -288,6 +299,8 @@ You accepted `~/arrstack` but meant `/srv/arrstack`. Note that the wizard's defa
   arrstack install --fresh --install-dir "$DEST"
 )
 ```
+
+Your previous `state.json`, `admin.txt`, and `config/` remain in the printed `BACKUP_DIR` if you need to reference old settings or restore service databases into `/srv/arrstack/config` (stop the new stack with `arrstack uninstall --install-dir /srv/arrstack`, copy the desired service folder back with `sudo cp -a`, and run `arrstack install --resume --yes --install-dir /srv/arrstack`).
 
 ### Docker was reinstalled or the daemon reset
 

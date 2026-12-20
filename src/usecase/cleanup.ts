@@ -43,7 +43,9 @@ export function ociOwnerIdPath(installDir: string): string {
   return join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id");
 }
 
-const CONTROL_CHAR_RE = /\p{Cc}/u;
+// Reject Unicode control characters (C0, DEL, C1) as well as Unicode line and
+// paragraph separators (U+2028, U+2029), which Go's YAML parser treats as line breaks.
+const CONTROL_CHAR_RE = /[\p{Cc}\u2028\u2029]/u;
 
 type CanonicalizeResult =
   | { ok: true; path: string }

@@ -1105,7 +1105,7 @@ test("purgeInstallDirDetailed only unlinks regular files matching STATE_TMP_FILE
 });
 
 test("media validators reject empty/padded strings and Compose '$' interpolation, and runUninstall fails closed on corrupt/symlinked/unreadable state.json with 0 Docker calls", async () => {
-  // Blank, whitespace-only, padded, colon, control-char (C0/DEL/C1), and '$' interpolated paths must all be rejected!
+  // Blank, whitespace-only, padded, colon, control-char (C0/DEL/C1/U+2028/U+2029), and '$' interpolated paths must all be rejected!
   for (const bad of [
     "",
     "   ",
@@ -1116,11 +1116,24 @@ test("media validators reject empty/padded strings and Compose '$' interpolation
     "/srv/disk:1/media",
     "/srv/media\u007fbad",
     "/srv/media\u0085bad",
+    "/srv/media\u2028bad",
+    "/srv/media\u2029bad",
   ]) {
     expect(validateAbsoluteMediaPaths([bad])).not.toBeNull();
     expect(findMediaPurgeConflict("/srv/arrstack", [bad])).not.toBeNull();
   }
-  for (const badInstall of ["", "   ", "/srv/$STACK", "/srv/disk:1", "/srv/bad\u007f", "/srv/bad\u0085"]) {
+  for (const badInstall of [
+    "",
+    "   ",
+    " /srv/arrstack",
+    "/srv/arrstack ",
+    "/srv/$STACK",
+    "/srv/disk:1",
+    "/srv/bad\u007f",
+    "/srv/bad\u0085",
+    "/srv/bad\u2028",
+    "/srv/bad\u2029",
+  ]) {
     expect(validateInstallDirPath(badInstall)).not.toBeNull();
   }
   expect(validateInstallDirPath("/srv/arrstack")).toBeNull();

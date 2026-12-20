@@ -11,7 +11,11 @@ import { runResume } from "./usecase/resume.js";
 import { showPassword } from "./usecase/show-password.js";
 import { runUninstall } from "./usecase/uninstall.js";
 import { tailLogs } from "./usecase/logs.js";
-import { resetInstallDirForFresh, validateInstallFlags } from "./usecase/cleanup.js";
+import {
+  resetInstallDirForFresh,
+  validateInstallDirPath,
+  validateInstallFlags,
+} from "./usecase/cleanup.js";
 import { runHosts, revertHosts } from "./usecase/hosts.js";
 import { shellQuote } from "./lib/shell.js";
 import { join, resolve } from "node:path";
@@ -28,6 +32,26 @@ function guardAdminTxtReadable(installDir: string): void {
     console.error(`\n${msg}\n`);
     process.exit(1);
   }
+}
+
+function resolveValidatedInstallDir(rawArg: string | undefined): string {
+  const raw = rawArg === undefined ? `${process.env.HOME}/arrstack` : rawArg;
+  // Validate the RAW CLI value BEFORE path.resolve() so empty strings (""),
+  // leading/trailing spaces (" stack"), or forbidden path segments that
+  // normalization would collapse ("bad:dir/../stack") never silently target CWD
+  // or bypass installDir validation.
+  const rawErr = validateInstallDirPath(raw);
+  if (rawErr) {
+    console.error(`\nError: ${rawErr}\n`);
+    process.exit(1);
+  }
+  const resolved = resolve(raw);
+  const resolvedErr = validateInstallDirPath(resolved);
+  if (resolvedErr) {
+    console.error(`\nError: ${resolvedErr}\n`);
+    process.exit(1);
+  }
+  return resolved;
 }
 
 const program = new Command();
@@ -53,7 +77,7 @@ program
       process.exit(1);
     }
 
-    const installDir = resolve(opts.installDir ?? `${process.env.HOME}/arrstack`);
+    const installDir = resolveValidatedInstallDir(opts.installDir);
     if (opts.fresh) {
       try {
         await resetInstallDirForFresh(installDir);
@@ -102,7 +126,8 @@ program
   .description("Check system requirements and diagnose issues")
   .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
   .action(async (opts) => {
-    await runDoctor(resolve(opts.installDir)).catch((err) => {
+    const installDir = resolveValidatedInstallDir(opts.installDir);
+    await runDoctor(installDir).catch((err) => {
       console.error(`Error: ${err.message}`);
       process.exit(1);
     });
@@ -113,7 +138,8 @@ program
   .description("Update the arr media stack to the latest version")
   .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
   .action(async (opts) => {
-    await runUpdate(resolve(opts.installDir)).catch((err) => {
+    const installDir = resolveValidatedInstallDir(opts.installDir);
+    await runUpdate(installDir).catch((err) => {
       console.error(`Error: ${err.message}`);
       process.exit(1);
     });
@@ -124,7 +150,8 @@ program
   .description("Show service passwords")
   .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
   .action(async (opts) => {
-    await showPassword(resolve(opts.installDir)).catch((err) => {
+    const installDir = resolveValidatedInstallDir(opts.installDir);
+    await showPassword(installDir).catch((err) => {
       console.error(`Error: ${err.message}`);
       process.exit(1);
     });
@@ -136,7 +163,8 @@ program
   .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
   .option("--purge", "also remove config files (media data is always preserved)")
   .action(async (opts) => {
-    await runUninstall(resolve(opts.installDir), opts.purge ?? false).catch((err) => {
+    const installDir = resolveValidatedInstallDir(opts.installDir);
+    await runUninstall(installDir, opts.purge ?? false).catch((err) => {
       console.error(`Error: ${err.message}`);
       process.exit(1);
     });
@@ -150,7 +178,7 @@ program
   .option("--revert", "remove the arrstack block from /etc/hosts instead of writing it")
   .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
   .action(async (opts) => {
-    const action = opts.revert ? revertHosts() : runHosts(resolve(opts.installDir));
+    const action = opts.revert ? revertHosts() : runHosts(resolveValidatedInstallDir(opts.installDir));
     await action.catch((err) => {
       console.error(`Error: ${err.message}`);
       process.exit(1);
@@ -162,7 +190,8 @@ program
   .description("Show logs for a service")
   .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
   .action(async (service, opts) => {
-    await tailLogs(resolve(opts.installDir), service).catch((err) => {
+    const installDir = resolveValidatedInstallDir(opts.installDir);
+    await tailLogs(installDir, service).catch((err) => {
       console.error(`Error: ${err.message}`);
       process.exit(1);
     });
@@ -170,7 +199,7 @@ program
 
 // If no subcommand provided (just `arrstack`), launch the TUI
 program.action(async () => {
-  const installDir = resolve(`${process.env.HOME}/arrstack`);
+  const installDir = resolveValidatedInstallDir(undefined);
   guardAdminTxtReadable(installDir);
   let existing: ReturnType<typeof readStateOrExplain> = null;
   try {

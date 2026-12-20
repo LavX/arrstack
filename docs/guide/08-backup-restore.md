@@ -5,15 +5,17 @@ Your media library is irreplaceable to you. Your configs took an hour of tuning 
 ## TL;DR
 
 ```bash
-# Backup: state + configs + media (media is the big one)
-tar -czf arrstack-configs-$(date +%F).tar.gz -C "$HOME" arrstack/state.json arrstack/admin.txt arrstack/config
+# Backup: state + configs + media (media is the big one; uses sudo so root-owned Caddy state is included)
+ARCHIVE="arrstack-configs-$(date +%F).tar.gz"
+sudo tar -czf "$ARCHIVE" -C "$HOME" arrstack/state.json arrstack/admin.txt arrstack/config && \
+  sudo chmod 600 "$ARCHIVE" && sudo tar -tzf "$ARCHIVE" >/dev/null
 
 # Media: rsync to a separate disk, nightly
 rsync -aAX --delete ~/arrstack/data/media/ /mnt/backup/media/
 
-# Restore on a new box
-tar -xzf arrstack-configs-YYYY-MM-DD.tar.gz -C "$HOME"
-arrstack install --resume          # recreate compose/containers over restored state + config
+# Restore on a new box (or same host without overwriting existing ~/arrstack/data)
+sudo tar -xzf arrstack-configs-YYYY-MM-DD.tar.gz -C "$HOME"
+arrstack install --resume --yes    # recreate compose/containers over restored state + config
 ```
 
 ## What to back up
@@ -59,19 +61,26 @@ Add to a cron line or systemd timer:
 #!/bin/bash
 set -euo pipefail
 DEST=/mnt/backup/arrstack-configs
+ARCHIVE="$DEST/arrstack-configs-$(date +%F).tar.gz"
 mkdir -p "$DEST"
-tar -czf "$DEST/arrstack-configs-$(date +%F).tar.gz" \
-  --exclude='config/jellyfin/cache' \
-  --exclude='config/jellyfin/metadata' \
-  --exclude='config/jellyfin/transcodes' \
+
+# Run with sudo (or as root in cron/systemd) so root-owned Caddy state under
+# config/caddy/caddy/ does not cause tar to exit with permission errors.
+sudo tar -czf "$ARCHIVE" \
+  --exclude='arrstack/config/jellyfin/cache' \
+  --exclude='arrstack/config/jellyfin/metadata' \
+  --exclude='arrstack/config/jellyfin/transcodes' \
   -C "$HOME" \
   arrstack/state.json \
   arrstack/admin.txt \
   arrstack/config \
   arrstack/FIRST-RUN.md
 
-# Keep last 14
-ls -1t "$DEST"/arrstack-configs-*.tar.gz | tail -n +15 | xargs -r rm
+sudo chmod 600 "$ARCHIVE"
+sudo tar -tzf "$ARCHIVE" >/dev/null
+
+# Keep last 14 (only runs after tar and archive verification succeed)
+ls -1t "$DEST"/arrstack-configs-*.tar.gz | tail -n +15 | xargs -r sudo rm
 ```
 
 ### Nightly media mirror
@@ -101,30 +110,52 @@ For sensitive data use `rclone config` with a `crypt` remote wrapping the bucket
 SQLite can be copied hot most of the time, but for a guaranteed-consistent config backup stop the stack first:
 
 ```bash
-docker compose -f ~/arrstack/docker-compose.yml stop
-tar -czf configs.tar.gz -C ~ arrstack/config arrstack/state.json arrstack/admin.txt
-docker compose -f ~/arrstack/docker-compose.yml start
+(
+  set -euo pipefail
+  ARCHIVE="configs-$(date +%F).tar.gz"
+  trap 'docker compose -f ~/arrstack/docker-compose.yml start' EXIT
+  docker compose -f ~/arrstack/docker-compose.yml stop
+  sudo tar -czf "$ARCHIVE" -C "$HOME" arrstack/config arrstack/state.json arrstack/admin.txt
+  sudo chmod 600 "$ARCHIVE"
+  sudo tar -tzf "$ARCHIVE" >/dev/null
+)
 ```
 
 ## Restore workflow
 
 ### Same host, rebuild from backup
 
+Preserve `~/arrstack/data` (the default `storage_root`) in place while replacing the broken config/state so services never start against an empty library:
+
 ```bash
-# Stop everything
-docker compose -f ~/arrstack/docker-compose.yml down
+(
+  set -euo pipefail
 
-# Move old out of the way
-mv ~/arrstack ~/arrstack.broken.$(date +%s)
+  # 1. Stop containers cleanly
+  docker compose -f ~/arrstack/docker-compose.yml down
 
-# Restore config tarball
-mkdir -p ~/arrstack
-tar -xzf /mnt/backup/arrstack-configs/arrstack-configs-2026-04-16.tar.gz -C ~/
+  # 2. Move ONLY installer-owned config/state aside (leaving ~/arrstack/data untouched in place)
+  BROKEN_DIR="$HOME/arrstack.broken.$(date +%s)"
+  mkdir -p "$BROKEN_DIR"
+  for item in config state.json admin.txt docker-compose.yml .env Caddyfile FIRST-RUN.md; do
+    if [[ -e "$HOME/arrstack/$item" ]]; then
+      sudo mv "$HOME/arrstack/$item" "$BROKEN_DIR/"
+    fi
+  done
 
-# Reinstall the binary if missing
+  # 3. Restore config tarball into $HOME (extracts arrstack/state.json, arrstack/admin.txt, arrstack/config)
+  sudo tar -xzf /mnt/backup/arrstack-configs/arrstack-configs-2026-04-16.tar.gz -C "$HOME"
+
+  # 4. Verify configured storage_root exists and points to your media before starting containers
+  STORAGE_ROOT=$(jq -er '.storage_root' < ~/arrstack/state.json)
+  test -d "$STORAGE_ROOT"
+  echo "Verified media root: $STORAGE_ROOT"
+)
+
+# 5. Reinstall the binary if missing
 curl -fsSL https://lavx.github.io/arrstack/install.sh | bash
 
-# Rebuild compose and bring up (use --yes to skip the interactive wizard)
+# 6. Rebuild compose and bring up (use --yes to skip the interactive wizard)
 arrstack install --resume --yes
 ```
 

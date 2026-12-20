@@ -46,12 +46,13 @@ interface DataMount {
   quotedDst?: string;
 }
 
-const UNSAFE_SHORT_MOUNT_RE = /[:$#"'\\`[\]{},\n\r\t]|\p{Cc}/u;
+const UNSAFE_SHORT_MOUNT_RE = /[:$#"'\\`[\]{},\n\r\t\u2028\u2029]|\p{Cc}/u;
 
 function yamlDoubleQuote(s: string): string {
-  // JSON.stringify leaves DEL (U+007F) and C1 control chars (U+0080-U+009F)
-  // raw, which YAML 1.2 rejects; escape them to \uXXXX so YAML stays valid.
-  return JSON.stringify(s).replace(/[\u007f-\u009f]/g, (ch) =>
+  // JSON.stringify leaves DEL (U+007F), C1 control chars (U+0080-U+009F), and
+  // Unicode line/paragraph separators (U+2028/U+2029) raw, which YAML 1.2 /
+  // Go yaml/v3 rejects or breaks lines on; escape them to \uXXXX.
+  return JSON.stringify(s).replace(/[\u007f-\u009f\u2028\u2029]/g, (ch) =>
     `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
   );
 }

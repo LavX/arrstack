@@ -63,6 +63,42 @@ test("install --fresh with invalid flag combinations (--yes or --resume) fails B
   }
 });
 
+test("CLI rejects empty, whitespace-padded, or forbidden-component --install-dir BEFORE path.resolve() and deletes nothing in CWD", () => {
+  const cwdDir = mkdtempSync(join(tmpdir(), "arrstack-cli-cwd-"));
+  try {
+    mkdirSync(join(cwdDir, "config", "sonarr"), { recursive: true });
+    writeFileSync(join(cwdDir, "state.json"), '{"keep":"cwd"}');
+    writeFileSync(join(cwdDir, ".env"), "KEEP=1\n");
+    writeFileSync(join(cwdDir, "config", "sonarr", "config.xml"), "<Keep/>");
+
+    const runInCwd = (...args: string[]) => {
+      const result = spawnSync(["bun", "run", cliPath, ...args], { cwd: cwdDir });
+      return {
+        stdout: result.stdout.toString(),
+        stderr: result.stderr.toString(),
+        exitCode: result.exitCode,
+      };
+    };
+
+    for (const badDir of ["", "   ", " stack", "stack ", "bad:dir/../stack", "bad$dir/../stack"]) {
+      const freshRes = runInCwd("install", "--fresh", "--install-dir", badDir);
+      expect(freshRes.exitCode).toBe(1);
+      expect(freshRes.stderr).toContain("Install directory path");
+
+      const purgeRes = runInCwd("uninstall", "--purge", "--install-dir", badDir);
+      expect(purgeRes.exitCode).toBe(1);
+      expect(purgeRes.stderr).toContain("Install directory path");
+    }
+
+    // Nothing in CWD was touched or purged!
+    expect(existsSync(join(cwdDir, "state.json"))).toBe(true);
+    expect(existsSync(join(cwdDir, ".env"))).toBe(true);
+    expect(existsSync(join(cwdDir, "config", "sonarr", "config.xml"))).toBe(true);
+  } finally {
+    rmSync(cwdDir, { recursive: true, force: true });
+  }
+});
+
 test("--help lists all subcommands", () => {
   const { stdout } = runCli("--help");
   expect(stdout).toContain("install");

@@ -12,7 +12,11 @@ import { join } from "node:path";
 import { readStateOrExplain, writeState, readAdminCredentials } from "../state/store.js";
 import { reconcileServices } from "../state/reconcile.js";
 import { exec } from "../lib/exec.js";
-import { chmodRegularFileNoFollow, readRegularFileNoFollow } from "../lib/fs.js";
+import {
+  chmodRegularFileNoFollow,
+  readRegularFileNoFollow,
+  UnsafePathError,
+} from "../lib/fs.js";
 import { shellQuote } from "../lib/shell.js";
 import { getServicesByIds } from "../catalog/index.js";
 import type { Service } from "../catalog/schema.js";
@@ -121,17 +125,24 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     const prevCompose = prevComposeExisted ? readFileSync(composeFile, "utf-8") : null;
     const prevCaddy = prevCaddyExisted ? readFileSync(caddyfilePath, "utf-8") : null;
     // Capture any live Bazarr API key (plaintext or Fernet-encrypted) BEFORE
-    // `docker compose up` starts Bazarr+ 2.8+. Never follow symlinks or block on FIFOs.
+    // `docker compose up` starts Bazarr+ 2.8+. Abort deployment if Bazarr is
+    // enabled and its config path traverses a symlink or non-regular file; fall
+    // back to stored API key only on ordinary permission/read errors.
     let preDeployBazarrApiKey: string | undefined;
-    try {
-      const yaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
-      if (yaml !== null) {
-        preDeployBazarrApiKey = readExistingBazarrApiKey(yaml);
+    if (state.services_enabled.includes("bazarr")) {
+      try {
+        const yaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
+        if (yaml !== null) {
+          preDeployBazarrApiKey = readExistingBazarrApiKey(yaml);
+        }
+      } catch (err: any) {
+        if (err instanceof UnsafePathError) {
+          throw err;
+        }
+        logAndEcho(
+          `[update]   warning: could not read ${bazarrConfigPath} (${err?.message ?? err}); using stored API key`,
+        );
       }
-    } catch (err: any) {
-      logAndEcho(
-        `[update]   warning: could not read ${bazarrConfigPath} (${err?.message ?? err}); using stored API key`,
-      );
     }
     // Capture pre-deploy container ownership proof for ai-subtitle-translator
     // before `up -d --remove-orphans` removes it.

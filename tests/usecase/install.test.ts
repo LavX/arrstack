@@ -1421,33 +1421,49 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     expect(crashPatched).toEqual(["opensubtitles"]);
   });
 
-  test("runInstall refuses symlinked config/bazarr/config without modifying external host config.yaml", async () => {
-    const root = mkdtempSync(join(tmpdir(), "arrstack-inst-sym-"));
-    const installDir = join(root, "stack");
-    const externalDir = join(root, "external");
-    const storageDir = join(root, "storage");
-    dirs.push(root);
+  test("runInstall refuses symlinked config, config/bazarr, and config/bazarr/config without modifying external host files", async () => {
+    for (const depth of ["config", "config/bazarr", "config/bazarr/config"] as const) {
+      const root = mkdtempSync(join(tmpdir(), "arrstack-inst-sym-"));
+      const installDir = join(root, "stack");
+      const externalDir = join(root, "external");
+      const storageDir = join(root, "storage");
+      dirs.push(root);
 
-    mkdirSync(join(installDir, "config", "bazarr"), { recursive: true });
-    mkdirSync(externalDir, { recursive: true });
-    mkdirSync(storageDir, { recursive: true });
-    const extCfg = join(externalDir, "config.yaml");
-    writeFileSync(extCfg, "auth:\n  apikey: external-untouched\n", { mode: 0o644 });
-    symlinkSync(externalDir, join(installDir, "config", "bazarr", "config"));
+      mkdirSync(installDir, { recursive: true });
+      mkdirSync(externalDir, { recursive: true });
+      mkdirSync(storageDir, { recursive: true });
 
-    await expect(
-      runInstall(
-        makeState(installDir, storageDir, { services_enabled: ["bazarr"] }),
-        "AdminPass123!",
-        () => {},
-        {
-          getHostIpFn: async () => "127.0.0.1",
-          waitForHealthFn: async () => {},
-          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
-        },
-      ),
-    ).rejects.toThrow(/symlink/);
+      let extCfg: string;
+      if (depth === "config") {
+        mkdirSync(join(externalDir, "bazarr", "config"), { recursive: true });
+        extCfg = join(externalDir, "bazarr", "config", "config.yaml");
+        symlinkSync(externalDir, join(installDir, "config"));
+      } else if (depth === "config/bazarr") {
+        mkdirSync(join(installDir, "config"), { recursive: true });
+        mkdirSync(join(externalDir, "config"), { recursive: true });
+        extCfg = join(externalDir, "config", "config.yaml");
+        symlinkSync(externalDir, join(installDir, "config", "bazarr"));
+      } else {
+        mkdirSync(join(installDir, "config", "bazarr"), { recursive: true });
+        extCfg = join(externalDir, "config.yaml");
+        symlinkSync(externalDir, join(installDir, "config", "bazarr", "config"));
+      }
+      writeFileSync(extCfg, "auth:\n  apikey: external-untouched\n", { mode: 0o644 });
 
-    expect(readFileSync(extCfg, "utf-8")).toBe("auth:\n  apikey: external-untouched\n");
+      await expect(
+        runInstall(
+          makeState(installDir, storageDir, { services_enabled: ["bazarr"] }),
+          "AdminPass123!",
+          () => {},
+          {
+            getHostIpFn: async () => "127.0.0.1",
+            waitForHealthFn: async () => {},
+            execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+          },
+        ),
+      ).rejects.toThrow(/symlink/);
+
+      expect(readFileSync(extCfg, "utf-8")).toBe("auth:\n  apikey: external-untouched\n");
+    }
   });
 });

@@ -102,5 +102,8 @@ export function readAdminCredentials(installDir: string): AdminCredentials | nul
 
 export function writeState(installDir: string, state: State): void {
   const statePath = join(installDir, STATE_FILE);
-  atomicWriteFileExclusive(statePath, JSON.stringify(state, null, 2), { mode: 0o600 });
+  atomicWriteFileExclusive(statePath, JSON.stringify(state, null, 2), {
+    mode: 0o600,
+    rootDir: installDir,
+  });
 }

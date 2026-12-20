@@ -2,15 +2,14 @@ import {
   writeFileSync,
   readFileSync,
   mkdirSync,
-  chownSync,
   chmodSync,
   existsSync,
 } from "node:fs";
 import { join } from "node:path";
 import {
-  assertSafeSubpathNoSymlinks,
   atomicWriteFileExclusive,
   chownDirNoFollow,
+  ensureDirNoFollow,
   readRegularFileNoFollow,
 } from "../lib/fs.js";
 
@@ -556,8 +555,8 @@ export async function runInstall(
     // container hits EACCES on first write (e.g. jellyseerr logs).
     for (const svc of services) {
       const configDir = join(installDir, "config", svc.id);
-      mkdirSync(configDir, { recursive: true });
-      try { chownSync(configDir, state.puid, state.pgid); } catch { /* non-root */ }
+      ensureDirNoFollow(installDir, configDir);
+      chownDirNoFollow(installDir, configDir, state.puid, state.pgid);
     }
 
     const servarrIds = ["sonarr", "radarr", "prowlarr", "lidarr", "readarr"] as const;
@@ -577,14 +576,10 @@ export async function runInstall(
       // installDir/config/bazarr -> /config inside the container, so on the
       // host we need to write to installDir/config/bazarr/config/config.yaml.
       const bazarrConfigDir = join(installDir, "config", "bazarr", "config");
-      // Refuse symlinked ancestors (config, config/bazarr, config/bazarr/config)
-      // BEFORE mkdir, chown, read, or atomic write so an external host directory
-      // can never have its ownership or config.yaml altered.
-      assertSafeSubpathNoSymlinks(installDir, bazarrConfigDir, {
-        allowMissing: true,
-        expectDir: true,
-      });
-      mkdirSync(bazarrConfigDir, { recursive: true });
+      // Create and chown config/bazarr/config strictly through pinned directory
+      // FDs (O_NOFOLLOW) so symlinked ancestors (config, config/bazarr, or
+      // config/bazarr/config) are rejected before touching anything external.
+      ensureDirNoFollow(installDir, bazarrConfigDir);
       chownDirNoFollow(installDir, bazarrConfigDir, state.puid, state.pgid);
       // Generate Bazarr's own API key once and keep it in apiKeys so both the
       // config.yaml and the post-install wiring call (configureBazarrLanguages)

@@ -1,6 +1,7 @@
-import { existsSync, lstatSync, readFileSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { exec, type ExecResult } from "../lib/exec.js";
+import { readRegularFileBufferNoFollow, UnsafePathError } from "../lib/fs.js";
 
 // Matches Bazarr+ 2.8.3 bazarr/provider_hub/runtime/oci.py & docker_api.py contracts.
 const OWNER_ID_RE = /^[0-9a-f]{16}$/;
@@ -98,28 +99,23 @@ export function validateBazarrOciOwnerPath(installDir: string): OwnerPathValidat
 }
 
 export function inspectBazarrOciOwnerId(installDir: string): OwnerIdReadResult {
-  const validated = validateBazarrOciOwnerPath(installDir);
-  if (validated.status === "absent") {
-    return { status: "absent" };
-  }
-  if (validated.status === "unreadable") {
-    return { status: "unreadable", error: validated.error };
-  }
-  if (validated.status === "unsafe") {
-    return { status: "malformed", error: validated.error };
-  }
-  const path = validated.path;
-  let rawBytes: Buffer;
+  const path = join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id");
+  let rawBytes: Buffer | null;
   try {
-    rawBytes = readFileSync(path);
+    // Uses pinned directory FDs + O_NOFOLLOW | O_NONBLOCK | O_NOCTTY + fstat
+    // regular-file verification so symlinks and FIFOs can never be followed or hang.
+    rawBytes = readRegularFileBufferNoFollow(installDir, path);
   } catch (err: any) {
-    if (err && err.code === "ENOENT") {
-      return { status: "absent" };
+    if (err instanceof UnsafePathError) {
+      return { status: "malformed", error: err.message };
     }
     return {
       status: "unreadable",
       error: `could not read ${path}: ${err?.message ?? String(err)}`,
     };
+  }
+  if (rawBytes === null) {
+    return { status: "absent" };
   }
   // Match Bazarr+ 2.8.3 oci.py:273-278 ASCII decoding: reject any non-ASCII byte
   // (including UTF-8 BOM or Unicode whitespace) rather than silently stripping it.

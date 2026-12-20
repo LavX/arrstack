@@ -1,4 +1,5 @@
 import { describe, test, expect, afterEach } from "bun:test";
+import { spawnSync } from "bun";
 import {
   chmodSync,
   existsSync,
@@ -17,7 +18,10 @@ import {
   atomicWriteFileExclusive,
   chmodRegularFileNoFollow,
   chownDirNoFollow,
+  ensureDirNoFollow,
+  readRegularFileBufferNoFollow,
   readRegularFileNoFollow,
+  UnsafePathError,
 } from "../../src/lib/fs.js";
 
 const dirs: string[] = [];
@@ -173,7 +177,37 @@ describe("chmodRegularFileNoFollow, readRegularFileNoFollow, and chownDirNoFollo
     expect(() => readRegularFileNoFollow(installDir, symCfg)).toThrow(/symlink/);
     expect(() => readRegularFileNoFollow(symStack, join(symStack, "config", "bazarr", "secret.yaml"))).toThrow(/symlink/);
 
-    // chownDirNoFollow rejects symlinked directory.
-    expect(() => chownDirNoFollow(symStack, join(symStack, "config", "bazarr"), 1000, 1000)).toThrow(/symlink/);
+    // chownDirNoFollow succeeds on a real directory (using own uid/gid) and rejects symlinks.
+    const uid = typeof process.getuid === "function" ? process.getuid() : 1000;
+    const gid = typeof process.getgid === "function" ? process.getgid() : 1000;
+    const realDir = join(installDir, "config", "bazarr", "config");
+    ensureDirNoFollow(installDir, realDir);
+    expect(() => chownDirNoFollow(installDir, realDir, uid, gid)).not.toThrow();
+    expect(() => chownDirNoFollow(symStack, join(symStack, "config", "bazarr"), uid, gid)).toThrow(
+      UnsafePathError,
+    );
+
+    // atomicWriteFileExclusive with rootDir pins directory FD and refuses replacing a symlinked target.
+    atomicWriteFileExclusive(realCfg, "auth:\n  apikey: pinned\n", { mode: 0o600, rootDir: installDir });
+    expect(readRegularFileNoFollow(installDir, realCfg)).toContain("apikey: pinned");
+    expect(() =>
+      atomicWriteFileExclusive(symCfg, "overwrite", { mode: 0o600, rootDir: installDir }),
+    ).toThrow(UnsafePathError);
+    expect(readFileSync(extFile, "utf-8")).toBe("keep");
+  });
+
+  test("never blocks on a FIFO (named pipe) without a writer for read or chmod", () => {
+    const dir = makeDir("arrstack-fifo-");
+    const cfgDir = join(dir, "config", "bazarr", "config");
+    mkdirSync(cfgDir, { recursive: true });
+    const fifoPath = join(cfgDir, "config.yaml");
+    const mk = spawnSync(["mkfifo", fifoPath]);
+    expect(mk.exitCode).toBe(0);
+
+    const start = Date.now();
+    expect(() => readRegularFileNoFollow(dir, fifoPath)).toThrow(UnsafePathError);
+    expect(() => readRegularFileBufferNoFollow(dir, fifoPath)).toThrow(UnsafePathError);
+    expect(chmodRegularFileNoFollow(dir, fifoPath, 0o600)).toBe(false);
+    expect(Date.now() - start).toBeLessThan(500);
   });
 });

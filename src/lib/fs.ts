@@ -6,6 +6,7 @@ import {
   fstatSync,
   fsyncSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readFileSync,
   renameSync,
@@ -17,11 +18,29 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 
 const FSYNC_UNSUPPORTED_CODES = new Set(["EINVAL", "ENOTSUP", "EROFS"]);
 
+/**
+ * Thrown when a path under an installation directory traverses a symlink,
+ * non-directory ancestor, or unexpected non-regular file (such as a FIFO or
+ * symlinked target). Distinct from ordinary EACCES/ENOENT errors so callers
+ * can abort unsafe deployments while keeping permission-denied fallbacks.
+ */
+export class UnsafePathError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UnsafePathError";
+  }
+}
+
 export interface AtomicWriteOptions {
   mode?: number;
   uid?: number;
   gid?: number;
-  /** When set, rejects any symlink in ancestors under `rootDir` or on `targetPath` before writing. */
+  /**
+   * When set, anchors parent directory traversal, exclusive temp creation,
+   * rename, and error cleanup to pinned directory FDs under `rootDir` (via
+   * `/proc/self/fd/<dirfd>` + `O_NOFOLLOW`), preventing symlink traversal and
+   * concurrent ancestor replacement.
+   */
   rootDir?: string;
   /** Injectable temp path generator for unit tests (e.g. O_EXCL collision tests). */
   tmpPathFactory?: () => string;
@@ -31,90 +50,268 @@ export interface AtomicWriteOptions {
   fsyncFn?: (fd: number) => void;
 }
 
+function safeClose(fd: number | null): void {
+  if (fd === null) return;
+  try {
+    closeSync(fd);
+  } catch {
+    /* ignore */
+  }
+}
+
+function splitRelativeSegments(rootDir: string, targetPath: string): string[] {
+  const absRoot = resolve(rootDir);
+  const absTarget = resolve(targetPath);
+  const rel = relative(absRoot, absTarget);
+  if (!rel || rel.startsWith("..") || rel.startsWith(sep)) {
+    throw new UnsafePathError(`refusing unsafe path outside ${absRoot}: ${targetPath}`);
+  }
+  return rel.split(sep).filter(Boolean);
+}
+
+function openDirStepNoFollow(parentFd: number, segment: string, displayPath: string): number {
+  const dirFlags =
+    fsConstants.O_RDONLY |
+    (fsConstants.O_DIRECTORY ?? 0) |
+    (fsConstants.O_NOFOLLOW ?? 0);
+  const stepPath = `/proc/self/fd/${parentFd}/${segment}`;
+  try {
+    const childFd = openSync(stepPath, dirFlags);
+    const st = fstatSync(childFd);
+    if (!st.isDirectory()) {
+      safeClose(childFd);
+      throw new UnsafePathError(
+        `refusing non-directory ancestor at ${displayPath}. Replace it with a real directory or pass --install-dir to target the real location.`,
+      );
+    }
+    return childFd;
+  } catch (err: any) {
+    if (err instanceof UnsafePathError) throw err;
+    if (err && (err.code === "ELOOP" || err.code === "ENOTDIR")) {
+      throw new UnsafePathError(
+        `refusing to traverse symlink or non-directory at ${displayPath}. Replace it with a real directory or pass --install-dir to target the real location.`,
+      );
+    }
+    throw err;
+  }
+}
+
 /**
- * Verify every existing path component from `rootDir` down to `targetPath` using
- * `lstatSync` (never following symlinks). Rejects any symlink or non-directory
- * ancestor, and when `targetPath` exists, enforces `expectDir` (directory vs
- * regular file). Throws an Error on unsafe paths or containment escapes.
+ * Walk from `rootDir` through `segments` using pinned directory file descriptors
+ * (`/proc/self/fd/<dirfd>/<segment>` with `O_DIRECTORY | O_NOFOLLOW`).
+ *
+ * - When `createMissing` is true, creates missing directory segments directly
+ *   under the pinned parent FD before opening them with `O_NOFOLLOW`.
+ * - When `allowMissing` is true (and `createMissing` is false), returns `null`
+ *   if any segment does not exist (`ENOENT`).
+ * - Throws `UnsafePathError` if any segment is a symlink or non-directory.
+ *
+ * Caller is responsible for closing the returned directory FD.
+ */
+function openDirChainNoFollow(
+  rootDir: string,
+  segments: string[],
+  opts: { allowMissing?: boolean; createMissing?: boolean } = {},
+): number | null {
+  const absRoot = resolve(rootDir);
+  let dirFd: number | null = null;
+  try {
+    dirFd = openSync(absRoot, fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0));
+  } catch (err: any) {
+    if (opts.allowMissing && err && err.code === "ENOENT") return null;
+    throw err;
+  }
+
+  let displayPath = absRoot;
+  for (const seg of segments) {
+    displayPath = join(displayPath, seg);
+    try {
+      const nextFd = openDirStepNoFollow(dirFd, seg, displayPath);
+      const prev = dirFd;
+      dirFd = nextFd;
+      safeClose(prev);
+    } catch (err: any) {
+      if (err && err.code === "ENOENT") {
+        if (opts.createMissing) {
+          try {
+            mkdirSync(`/proc/self/fd/${dirFd}/${seg}`);
+          } catch (mkErr: any) {
+            if (!mkErr || mkErr.code !== "EEXIST") {
+              safeClose(dirFd);
+              throw mkErr;
+            }
+          }
+          try {
+            const nextFd = openDirStepNoFollow(dirFd, seg, displayPath);
+            const prev = dirFd;
+            dirFd = nextFd;
+            safeClose(prev);
+            continue;
+          } catch (retryErr) {
+            safeClose(dirFd);
+            throw retryErr;
+          }
+        }
+        safeClose(dirFd);
+        if (opts.allowMissing) return null;
+      } else {
+        safeClose(dirFd);
+      }
+      throw err;
+    }
+  }
+  return dirFd;
+}
+
+/**
+ * Verify every existing path component from `rootDir` down to `targetPath`
+ * without following symlinks. Throws `UnsafePathError` on symlinks, non-directory
+ * ancestors, or mismatched final file type.
  */
 export function assertSafeSubpathNoSymlinks(
   rootDir: string,
   targetPath: string,
   opts: { allowMissing?: boolean; expectDir?: boolean } = {},
 ): void {
+  const segments = splitRelativeSegments(rootDir, targetPath);
   const absRoot = resolve(rootDir);
-  const absTarget = resolve(targetPath);
-  const rel = relative(absRoot, absTarget);
-  if (!rel || rel.startsWith("..") || rel.startsWith(sep)) {
-    throw new Error(`refusing unsafe path outside ${absRoot}: ${targetPath}`);
+  if (opts.expectDir) {
+    const fd = openDirChainNoFollow(rootDir, segments, { allowMissing: opts.allowMissing });
+    safeClose(fd);
+    return;
   }
-  const parts = rel.split(sep).filter(Boolean);
-  let cur = absRoot;
-  for (let i = 0; i < parts.length; i++) {
-    cur = join(cur, parts[i]);
-    const isFinal = i === parts.length - 1;
+  const parentSegs = segments.slice(0, -1);
+  const fileName = segments[segments.length - 1];
+  const parentFd = openDirChainNoFollow(rootDir, parentSegs, { allowMissing: opts.allowMissing });
+  if (parentFd === null) return;
+  try {
+    const finalPath = `/proc/self/fd/${parentFd}/${fileName}`;
     let st: ReturnType<typeof lstatSync>;
     try {
-      st = lstatSync(cur);
+      st = lstatSync(finalPath);
     } catch (err: any) {
-      if (err && err.code === "ENOENT") {
-        if (opts.allowMissing) return;
-        throw err;
-      }
+      if (err && err.code === "ENOENT" && opts.allowMissing) return;
       throw err;
     }
-    if (st.isSymbolicLink()) {
-      throw new Error(`refusing to traverse symlink at ${cur}`);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      throw new UnsafePathError(
+        `expected regular file at ${join(absRoot, ...segments)} (found symlink or special file)`,
+      );
     }
-    if (!isFinal) {
-      if (!st.isDirectory()) {
-        throw new Error(`refusing non-directory ancestor at ${cur}`);
-      }
-    } else if (opts.expectDir) {
-      if (!st.isDirectory()) {
-        throw new Error(`expected directory at ${cur}`);
-      }
-    } else if (!st.isFile()) {
-      throw new Error(`expected regular file at ${cur}`);
-    }
+  } finally {
+    safeClose(parentFd);
   }
 }
 
 /**
- * Atomically write UTF-8 `content` to `targetPath` via an exclusive (`O_EXCL`),
+ * Create a directory under `rootDir` step-by-step using pinned directory FDs
+ * and `O_NOFOLLOW`, rejecting any symlink or non-directory ancestor BEFORE
+ * creating or touching any child.
+ */
+export function ensureDirNoFollow(rootDir: string, targetDir: string): void {
+  const segments = splitRelativeSegments(rootDir, targetDir);
+  const fd = openDirChainNoFollow(rootDir, segments, { createMissing: true });
+  safeClose(fd);
+}
+
+/**
+ * Change ownership of a real directory under `rootDir` via pinned directory-FD
+ * traversal (`O_DIRECTORY | O_NOFOLLOW`) and descriptor-based `fchownSync`.
+ * Ignores non-root EPERM.
+ */
+export function chownDirNoFollow(
+  rootDir: string,
+  dirPath: string,
+  uid: number,
+  gid: number,
+): void {
+  const segments = splitRelativeSegments(rootDir, dirPath);
+  const fd = openDirChainNoFollow(rootDir, segments, { allowMissing: false });
+  if (fd === null) return;
+  try {
+    try {
+      fchownSync(fd, uid, gid);
+    } catch {
+      /* non-root */
+    }
+  } finally {
+    safeClose(fd);
+  }
+}
+
+/**
+ * Atomically write UTF-8 `content` to `targetPath` via an exclusive (`O_EXCL | O_NOFOLLOW`),
  * randomized sibling temp file with restrictive permissions, looping until
  * every byte is written, propagating real `fsyncSync` failures (EIO/ENOSPC/EDQUOT),
- * and unlinking the temp file on any failure so partial writes or symlinks can
- * never corrupt or redirect the destination.
+ * and unlinking the temp file on any failure.
+ *
+ * When `opts.rootDir` is provided, anchors temp creation, existing-target
+ * regular-file check, atomic rename, and error cleanup to the pinned parent
+ * directory FD (`/proc/self/fd/<parentFd>`).
  */
 export function atomicWriteFileExclusive(
   targetPath: string,
   content: string,
   opts: AtomicWriteOptions = {},
 ): void {
-  if (opts.rootDir) {
-    assertSafeSubpathNoSymlinks(opts.rootDir, targetPath, {
-      allowMissing: true,
-      expectDir: false,
-    });
-  }
   const mode = opts.mode ?? 0o600;
-  const dir = dirname(targetPath);
-  const name = basename(targetPath);
-  const tmpPath = opts.tmpPathFactory
-    ? opts.tmpPathFactory()
-    : join(dir, `.${name}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
   const writeChunk =
     opts.writeBufferFn ?? ((fd, buf, offset, len) => writeSync(fd, buf, offset, len));
   const syncFd = opts.fsyncFn ?? fsyncSync;
-
   const buf = Buffer.from(content, "utf-8");
+
+  let parentFd: number | null = null;
+  let tmpOpPath: string;
+  let destOpPath: string;
+
+  if (opts.rootDir) {
+    const segments = splitRelativeSegments(opts.rootDir, targetPath);
+    const parentSegs = segments.slice(0, -1);
+    const fileName = segments[segments.length - 1];
+    parentFd = openDirChainNoFollow(opts.rootDir, parentSegs, { allowMissing: false });
+    if (parentFd === null) {
+      throw new Error(`parent directory missing for ${targetPath}`);
+    }
+    const basePrefix = `/proc/self/fd/${parentFd}`;
+    destOpPath = `${basePrefix}/${fileName}`;
+    // Refuse replacing an existing symlink, directory, or FIFO at the destination.
+    try {
+      const existingSt = lstatSync(destOpPath);
+      if (existingSt.isSymbolicLink() || !existingSt.isFile()) {
+        safeClose(parentFd);
+        throw new UnsafePathError(
+          `refusing to replace symlink or non-regular file at ${targetPath}`,
+        );
+      }
+    } catch (err: any) {
+      if (err instanceof UnsafePathError) throw err;
+      if (!err || err.code !== "ENOENT") {
+        safeClose(parentFd);
+        throw err;
+      }
+    }
+    const tmpName = opts.tmpPathFactory
+      ? basename(opts.tmpPathFactory())
+      : `.${fileName}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+    tmpOpPath = `${basePrefix}/${tmpName}`;
+  } else {
+    const dir = dirname(targetPath);
+    const fileName = basename(targetPath);
+    destOpPath = targetPath;
+    tmpOpPath = opts.tmpPathFactory
+      ? opts.tmpPathFactory()
+      : join(dir, `.${fileName}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
+  }
+
   let fd: number | null = null;
   let created = false;
   try {
     fd = openSync(
-      tmpPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      tmpOpPath,
+      fsConstants.O_WRONLY |
+        fsConstants.O_CREAT |
+        fsConstants.O_EXCL |
+        (fsConstants.O_NOFOLLOW ?? 0),
       mode,
     );
     created = true;
@@ -122,7 +319,7 @@ export function atomicWriteFileExclusive(
     while (offset < buf.length) {
       const written = writeChunk(fd, buf, offset, buf.length - offset);
       if (!Number.isFinite(written) || written <= 0) {
-        throw new Error(`short write to ${tmpPath}: wrote ${offset} of ${buf.length} bytes`);
+        throw new Error(`short write to ${targetPath}: wrote ${offset} of ${buf.length} bytes`);
       }
       offset += written;
     }
@@ -140,68 +337,89 @@ export function atomicWriteFileExclusive(
     const toClose = fd;
     fd = null;
     closeSync(toClose);
-    renameSync(tmpPath, targetPath);
+    renameSync(tmpOpPath, destOpPath);
   } catch (err) {
     if (fd !== null) {
       const toClose = fd;
       fd = null;
-      try { closeSync(toClose); } catch { /* ignore */ }
+      safeClose(toClose);
     }
     if (created) {
-      try { unlinkSync(tmpPath); } catch { /* ignore cleanup failure */ }
+      try { unlinkSync(tmpOpPath); } catch { /* ignore cleanup failure */ }
     }
     throw err;
+  } finally {
+    safeClose(parentFd);
   }
 }
 
 function openRegularFileNoFollow(rootDir: string, filePath: string): number | null {
-  assertSafeSubpathNoSymlinks(rootDir, filePath, { allowMissing: true, expectDir: false });
-  const absFile = resolve(filePath);
+  const segments = splitRelativeSegments(rootDir, filePath);
+  const parentSegs = segments.slice(0, -1);
+  const fileName = segments[segments.length - 1];
+  const parentFd = openDirChainNoFollow(rootDir, parentSegs, { allowMissing: true });
+  if (parentFd === null) return null;
+
   const flags =
     fsConstants.O_RDONLY |
     (fsConstants.O_NOFOLLOW ?? 0) |
     (fsConstants.O_NONBLOCK ?? 0) |
     (fsConstants.O_NOCTTY ?? 0);
-  let fd: number;
   try {
-    fd = openSync(absFile, flags);
-  } catch (err: any) {
-    if (err && err.code === "ENOENT") return null;
-    throw err;
+    let fd: number;
+    try {
+      fd = openSync(`/proc/self/fd/${parentFd}/${fileName}`, flags);
+    } catch (err: any) {
+      if (err && err.code === "ENOENT") return null;
+      if (err && err.code === "ELOOP") {
+        throw new UnsafePathError(`refusing to follow symlink at ${filePath}`);
+      }
+      throw err;
+    }
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      safeClose(fd);
+      throw new UnsafePathError(`refusing non-regular file at ${filePath}`);
+    }
+    return fd;
+  } finally {
+    safeClose(parentFd);
   }
-  const st = fstatSync(fd);
-  if (!st.isFile()) {
-    closeSync(fd);
-    throw new Error(`refusing non-regular file at ${absFile}`);
-  }
-  return fd;
 }
 
 /**
- * Read a UTF-8 regular file under `rootDir` without following symlinks in any
- * ancestor or the final component and without blocking on a FIFO (`O_NONBLOCK`).
- * Returns `null` if the file (or an ancestor) does not exist (`ENOENT`).
- * Throws on symlinks, non-regular files (e.g. FIFO/directory), or read errors.
+ * Read a regular file's raw bytes under `rootDir` using pinned directory FDs,
+ * `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`, and `fstatSync().isFile()`.
+ * Returns `null` on `ENOENT`; throws `UnsafePathError` on symlinks or FIFOs.
  */
-export function readRegularFileNoFollow(rootDir: string, filePath: string): string | null {
+export function readRegularFileBufferNoFollow(rootDir: string, filePath: string): Buffer | null {
   let fd: number | null = null;
   try {
     fd = openRegularFileNoFollow(rootDir, filePath);
     if (fd === null) return null;
-    return readFileSync(fd, "utf-8");
+    return readFileSync(fd);
   } finally {
     if (fd !== null) {
       const toClose = fd;
       fd = null;
-      try { closeSync(toClose); } catch { /* ignore */ }
+      safeClose(toClose);
     }
   }
 }
 
 /**
- * Tighten permissions on a regular file under `rootDir` without ever following
- * symlinks in either its ancestor directories or the final path component, and
- * without blocking on a FIFO (`O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`).
+ * Read a UTF-8 regular file under `rootDir` using pinned directory FDs,
+ * `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`, and `fstatSync().isFile()`.
+ * Returns `null` on `ENOENT`; throws `UnsafePathError` on symlinks or FIFOs.
+ */
+export function readRegularFileNoFollow(rootDir: string, filePath: string): string | null {
+  const buf = readRegularFileBufferNoFollow(rootDir, filePath);
+  return buf === null ? null : buf.toString("utf-8");
+}
+
+/**
+ * Tighten permissions on a regular file under `rootDir` using pinned directory
+ * FDs (`O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`) and `fchmodSync`.
  * Returns `true` if `fchmodSync` ran, `false` if absent or rejected as unsafe.
  */
 export function chmodRegularFileNoFollow(
@@ -221,41 +439,7 @@ export function chmodRegularFileNoFollow(
     if (fd !== null) {
       const toClose = fd;
       fd = null;
-      try { closeSync(toClose); } catch { /* ignore */ }
-    }
-  }
-}
-
-/**
- * Change ownership of a real directory under `rootDir` via descriptor-based
- * `fchownSync` (`O_RDONLY | O_NOFOLLOW | O_DIRECTORY`), refusing to follow
- * symlinks in any ancestor or the final directory. Ignores non-root EPERM.
- */
-export function chownDirNoFollow(
-  rootDir: string,
-  dirPath: string,
-  uid: number,
-  gid: number,
-): void {
-  assertSafeSubpathNoSymlinks(rootDir, dirPath, { allowMissing: false, expectDir: true });
-  const absDir = resolve(dirPath);
-  const flags =
-    fsConstants.O_RDONLY |
-    (fsConstants.O_NOFOLLOW ?? 0) |
-    (fsConstants.O_DIRECTORY ?? 0);
-  let fd: number | null = null;
-  try {
-    fd = openSync(absDir, flags);
-    const st = fstatSync(fd);
-    if (!st.isDirectory()) {
-      throw new Error(`expected directory at ${absDir}`);
-    }
-    try { fchownSync(fd, uid, gid); } catch { /* non-root */ }
-  } finally {
-    if (fd !== null) {
-      const toClose = fd;
-      fd = null;
-      try { closeSync(toClose); } catch { /* ignore */ }
+      safeClose(toClose);
     }
   }
 }

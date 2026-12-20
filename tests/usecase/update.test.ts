@@ -1,5 +1,5 @@
 import { test, expect, afterEach } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, statSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runUpdate, type UpdateDeps } from "../../src/usecase/update.js";
@@ -938,4 +938,24 @@ test("runUpdate logs a warning and retries Hub persistence when an in-progress s
   expect(readState(dir)?.bazarr_providers_provisioned).toEqual(["opensubtitles"]);
   const logTxt = readFileSync(join(dir, "update.log"), "utf-8");
   expect(logTxt).toContain("warning: could not persist Provider Hub state (simulated transient EIO)");
+});
+
+test("runUpdate aborts BEFORE docker compose when Bazarr config path traverses a symlink", async () => {
+  const dir = makeInstallDir(true, false);
+  const external = makeInstallDir(false, false);
+  mkdirSync(join(external, "config"), { recursive: true });
+  writeFileSync(join(external, "config", "config.yaml"), "auth:\n  apikey: external\n");
+  mkdirSync(join(dir, "config"), { recursive: true });
+  symlinkSync(external, join(dir, "config", "bazarr"));
+  writeState(dir, {
+    ...VALID_STATE,
+    install_dir: dir,
+    services_enabled: ["sonarr", "bazarr", "flaresolverr"],
+    api_keys: { bazarr: "BZKEY" },
+  });
+
+  const { deps, calls } = makeDeps();
+  await expect(silently(() => runUpdate(dir, deps))).rejects.toThrow(/symlink/);
+  // Must abort BEFORE running docker compose build/pull/up!
+  expect(calls).toHaveLength(0);
 });

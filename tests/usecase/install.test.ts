@@ -1,5 +1,5 @@
 import { describe, test, expect, afterEach } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -157,6 +157,35 @@ describe("writeBazarrConfigFile (atomic 0600 + reconfigure merge)", () => {
     const written = readFileSync(path, "utf-8");
     expect(written).toContain("secrets_encryption_key: fernet-123");
     expect(written).toContain("apikey: keep-me");
+  });
+
+  test("uses an exclusive randomized temp file and never follows a pre-existing predictable tmp symlink", () => {
+    const dir = mkdtempSync(join(tmpdir(), "arrstack-bz-sym-"));
+    try {
+      const cfgPath = join(dir, "config.yaml");
+      const externalTarget = join(dir, "untouched.txt");
+      writeFileSync(externalTarget, "keep-me");
+      symlinkSync(externalTarget, `${cfgPath}.tmp.${process.pid}`);
+
+      const outcome = writeBazarrConfigFile(
+        cfgPath,
+        {
+          bazarrApiKey: "a".repeat(32),
+          flaskSecret: "b".repeat(32),
+          adminUser: "admin",
+          adminPasswordHash: "pbkdf2:dead:beef",
+          radarrApiKey: "r",
+          sonarrApiKey: "s",
+        },
+        1000,
+        1000,
+      );
+      expect(outcome).toBe("created");
+      expect(readFileSync(externalTarget, "utf-8")).toBe("keep-me");
+      expect(readFileSync(cfgPath, "utf-8")).toContain("a".repeat(32));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -660,7 +689,10 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         return new Response(JSON.stringify({ job_id: 1 }), { status: 202 });
       }
       if (u.endsWith("/api/system/jobs?id=1")) {
-        return new Response(JSON.stringify({ data: [{ job_id: 1, session: "sess-1", status: "completed" }] }), { status: 200 });
+        return new Response(
+          JSON.stringify({ data: [{ job_id: 1, session: "sess-1", job_name: "Installing provider opensubtitles", status: "completed" }] }),
+          { status: 200 },
+        );
       }
       return new Response("{}", { status: 200 });
     }) as any;
@@ -841,7 +873,10 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         return new Response(JSON.stringify({ job_id: 11 }), { status: 202 });
       }
       if (u.endsWith("/api/system/jobs?id=11")) {
-        return new Response(JSON.stringify({ data: [{ job_id: 11, session: "sess-11", status: "completed" }] }), { status: 200 });
+        return new Response(
+          JSON.stringify({ data: [{ job_id: 11, session: "sess-11", job_name: "Installing provider opensubtitles", status: "completed" }] }),
+          { status: 200 },
+        );
       }
       return new Response("{}", { status: 200 });
     }) as any;
@@ -1062,7 +1097,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         // Read state.json from disk MID-POLL to prove accepted job 33 was persisted BEFORE polling finished!
         pendingJobsObservedMidPoll = readState(installDir)?.bazarr_providers_pending_jobs;
         return new Response(
-          JSON.stringify({ data: [{ job_id: 33, session: "sess-33", status: "completed" }] }),
+          JSON.stringify({ data: [{ job_id: 33, session: "sess-33", job_name: "Installing provider opensubtitles", status: "completed" }] }),
           { status: 200 },
         );
       }
@@ -1301,7 +1336,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       }
       if (u.endsWith("/api/system/jobs?id=88")) {
         return new Response(
-          JSON.stringify({ data: [{ job_id: 88, session: "sess-88", status: "completed" }] }),
+          JSON.stringify({ data: [{ job_id: 88, session: "sess-88", job_name: "Installing provider addic7ed", status: "completed" }] }),
           { status: 200 },
         );
       }

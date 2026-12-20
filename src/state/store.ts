@@ -1,4 +1,13 @@
-import { readFileSync, writeFileSync, renameSync, existsSync, unlinkSync } from "node:fs";
+import {
+  readFileSync,
+  renameSync,
+  existsSync,
+  unlinkSync,
+  openSync,
+  writeSync,
+  closeSync,
+  constants as fsConstants,
+} from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { StateSchema, type State } from "./schema.js";
@@ -107,11 +116,26 @@ export function writeState(installDir: string, state: State): void {
     `.${STATE_FILE}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`,
   );
   const serialized = JSON.stringify(state, null, 2);
-  writeFileSync(tmpPath, serialized, { flag: "wx", mode: 0o600 });
+  let fd: number | null = null;
+  let created = false;
   try {
+    fd = openSync(
+      tmpPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      0o600,
+    );
+    created = true;
+    writeSync(fd, serialized, undefined, "utf-8");
+    closeSync(fd);
+    fd = null;
     renameSync(tmpPath, statePath);
   } catch (err) {
-    try { unlinkSync(tmpPath); } catch { /* ignore cleanup failure */ }
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    if (created) {
+      try { unlinkSync(tmpPath); } catch { /* ignore cleanup failure */ }
+    }
     throw err;
   }
 }

@@ -6,6 +6,13 @@ import {
 } from "../../src/wiring/bazarr-providerhub";
 
 const IDS = ["opensubtitles", "embeddedsubtitles", "yifysubtitles", "opensubtitlescom", "addic7ed"];
+const DISPLAY_NAMES: Record<string, string> = {
+  opensubtitles: "OpenSubtitles.org",
+  embeddedsubtitles: "Embedded Subtitles",
+  yifysubtitles: "YIFY Subtitles",
+  opensubtitlescom: "OpenSubtitles.com",
+  addic7ed: "Addic7ed",
+};
 
 function fakeCatalog(opts: { canonical?: boolean } = {}) {
   const canonical = opts.canonical ?? true;
@@ -16,14 +23,16 @@ function fakeCatalog(opts: { canonical?: boolean } = {}) {
         ? {
             source: "official",
             provider_id: id,
+            name: DISPLAY_NAMES[id],
             version: "1.0.0",
             trusted: true,
-            manifest: { provider_id: id },
+            manifest: { provider_id: id, name: DISPLAY_NAMES[id] },
           }
         : {
             source: "official",
             trusted: true,
             provider_id: id,
+            name: DISPLAY_NAMES[id],
             manifest: { provider_id: id, source: { id: "official", trusted: true } },
           },
     ),
@@ -452,10 +461,16 @@ describe("configureBazarrProviderHub", () => {
       if (u.endsWith("/api/system/jobs?id=99")) {
         jobPolls += 1;
         if (jobPolls === 1) {
-          return new Response(JSON.stringify({ data: [{ job_id: 99, session: "sess-99", status: "running" }] }), { status: 200 });
+          return new Response(
+            JSON.stringify({ data: [{ job_id: 99, session: "sess-99", job_name: "Installing provider OpenSubtitles.org", status: "running" }] }),
+            { status: 200 },
+          );
         }
         providerStates.set("opensubtitles", { state: "active", enabled: false });
-        return new Response(JSON.stringify({ data: [{ job_id: 99, session: "sess-99", status: "completed" }] }), { status: 200 });
+        return new Response(
+          JSON.stringify({ data: [{ job_id: 99, session: "sess-99", job_name: "Installing provider OpenSubtitles.org", status: "completed" }] }),
+          { status: 200 },
+        );
       }
       if (u.endsWith("/providers/opensubtitles") && init.method === "PATCH") {
         providerStates.set("opensubtitles", { state: "active", enabled: true });
@@ -493,7 +508,15 @@ describe("configureBazarrProviderHub", () => {
       }
       if (u.endsWith("/api/system/jobs?id=77")) {
         return new Response(
-          JSON.stringify({ data: [{ job_id: 77, session: "sess-77", status: "failed", error: { message: "bundle signature invalid" } }] }),
+          JSON.stringify({
+            data: [{
+              job_id: 77,
+              session: "sess-77",
+              job_name: "Installing provider OpenSubtitles.org",
+              status: "failed",
+              error: { message: "bundle signature invalid" },
+            }],
+          }),
           { status: 200 },
         );
       }
@@ -602,7 +625,10 @@ describe("configureBazarrProviderHub", () => {
       if (u.endsWith("/api/system/jobs?id=202")) {
         jobPolls += 1;
         providerStates.set("opensubtitles", { state: "active", enabled: true });
-        return new Response(JSON.stringify({ data: [{ job_id: 202, session: "sess-202", status: "completed" }] }), { status: 200 });
+        return new Response(
+          JSON.stringify({ data: [{ job_id: 202, session: "sess-202", job_name: "Installing provider OpenSubtitles.org", status: "completed" }] }),
+          { status: 200 },
+        );
       }
       return new Response("{}", { status: 200 });
     }) as any;
@@ -808,7 +834,7 @@ describe("configureBazarrProviderHub", () => {
           return new Response("temporarily unavailable", { status: jobsHttpStatus });
         }
         return new Response(
-          JSON.stringify({ data: [{ job_id: 55, session: jobSession, status: jobStatus }] }),
+          JSON.stringify({ data: [{ job_id: 55, session: jobSession, job_name: "Installing provider OpenSubtitles.org", status: jobStatus }] }),
           { status: 200 },
         );
       }
@@ -1042,7 +1068,7 @@ describe("configureBazarrProviderHub", () => {
         restartPolls += 1;
         if (restartPolls === 1) {
           return new Response(
-            JSON.stringify({ data: [{ job_id: 55, session: "sess-A", status: "running" }] }),
+            JSON.stringify({ data: [{ job_id: 55, session: "sess-A", job_name: "Installing provider OpenSubtitles.org", status: "running" }] }),
             { status: 200 },
           );
         }
@@ -1165,12 +1191,12 @@ describe("configureBazarrProviderHub", () => {
     expect(unrelatedRecovery.provisioned).toContain("opensubtitles");
     expect(unrelatedRecovery.pendingJobs).toEqual({});
 
-    // Recovery run where lookup returns a CORROBORATED nonterminal install job ("Installing provider opensubtitles", sess-R):
-    // MUST persist session "sess-R" (dropping awaiting_session) and NOT mark provisioned!
+    // Recovery run where lookup returns a CORROBORATED nonterminal install job ("Installing provider OpenSubtitles.org", sess-R):
+    // MUST match real Bazarr+ displayName ("OpenSubtitles.org"), persist session "sess-R", and NOT mark provisioned!
     partEJobResponse = () =>
       new Response(
         JSON.stringify({
-          data: [{ job_id: 55, session: "sess-R", job_name: "Installing provider opensubtitles", status: "running" }],
+          data: [{ job_id: 55, session: "sess-R", job_name: "Installing provider OpenSubtitles.org", status: "running" }],
         }),
         { status: 200 },
       );
@@ -1206,7 +1232,12 @@ describe("configureBazarrProviderHub", () => {
 
     // Same-session failure ("sess-R"): clears pending & retries installation!
     partEJobResponse = () =>
-      new Response(JSON.stringify({ data: [{ job_id: 55, session: "sess-R", status: "failed" }] }), { status: 200 });
+      new Response(
+        JSON.stringify({
+          data: [{ job_id: 55, session: "sess-R", job_name: "Installing provider OpenSubtitles.org", status: "failed" }],
+        }),
+        { status: 200 },
+      );
     const recoveredFailed = await configureBazarrProviderHub({
       apiKey: "K",
       mode: "update",
@@ -1218,6 +1249,50 @@ describe("configureBazarrProviderHub", () => {
     });
     expect(malformedInitPosts).toBe(2);
     expect(recoveredFailed.pendingJobs).toEqual({});
+
+    // Part F: Restart BEFORE the first successful poll in waitForInstalled -> reused job_id 55
+    // belongs to an unrelated failed job ("Syncing Sonarr episodes"). Must NOT adopt its session
+    // and must NOT treat its failure as ProviderInstallFailedError (keeps awaiting_session pending)!
+    const preFirstPollLogs: string[] = [];
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({ data: IDS.slice(1).map((provider_id) => ({ provider_id, state: "active", enabled: true })) }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+        return new Response(JSON.stringify({ job_id: 55 }), { status: 202 });
+      }
+      if (u.endsWith("/api/system/jobs?id=55")) {
+        return new Response(
+          JSON.stringify({
+            data: [{
+              job_id: 55,
+              session: "sess-RESTARTED",
+              job_name: "Syncing Sonarr episodes",
+              status: "failed",
+              error: { message: "unrelated failure" },
+            }],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+    const preFirstPollRes = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "install",
+      base: "http://bz.test",
+      pollTimeoutMs: 30,
+      pollIntervalMs: 5,
+      log: (m) => preFirstPollLogs.push(m),
+    });
+    expect(preFirstPollRes.pendingJobs).toEqual({ opensubtitles: { job_id: 55, awaiting_session: true } });
+    expect(preFirstPollLogs.some((m) => m.includes("unrelated failure"))).toBe(false);
   });
 
   test("falls back to { manifest } payload for older catalogs lacking source/version", async () => {

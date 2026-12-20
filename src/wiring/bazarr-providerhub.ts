@@ -555,6 +555,7 @@ export async function configureBazarrProviderHub(
               notifyProgress();
             }
           },
+          entry?.name,
         );
       } catch (waitErr) {
         if (waitErr instanceof ProviderInstallFailedError) {
@@ -588,9 +589,9 @@ export async function configureBazarrProviderHub(
 
 /**
  * Verify that a Bazarr+ `/api/system/jobs` `job_name` matches a Provider Hub
- * installation job for `providerId` (`bazarr/provider_hub/jobs.py:181`:
- * `f"Installing {_noun(...)} {name or provider_id}"`), preventing recovery of an
- * `awaiting_session` job from adopting an unrelated job after a backend restart.
+ * installation job for `providerId` (`bazarr/provider_hub/jobs.py:205`:
+ * `f"Installing {_noun(...)} {name or provider_id}"`), preventing initial or
+ * recovered job polling from adopting an unrelated job after a backend restart.
  */
 function matchesProviderInstallJobName(
   jobName: string | undefined,
@@ -882,6 +883,7 @@ async function waitForInstalled(
   jobId?: number,
   wasPreviouslyFailed = false,
   onJobSession?: (session: string) => void,
+  displayName?: string,
 ): Promise<void> {
   const start = Date.now();
   let capturedSession: string | undefined;
@@ -897,14 +899,19 @@ async function waitForInstalled(
           const job = lookup.job;
           const jobSession =
             typeof job.session === "string" && job.session.trim() ? job.session.trim() : undefined;
-          if (!capturedSession && jobSession) {
-            capturedSession = jobSession;
-            onJobSession?.(capturedSession);
-          }
-          if (capturedSession && jobSession && jobSession !== capturedSession) {
-            // Bazarr+ restarted mid-poll and reused jobId for an unrelated job;
-            // ignore this foreign job row and check provider state directly.
+          const isForeignBeforeCapture =
+            !capturedSession && !matchesProviderInstallJobName(job.job_name, id, displayName);
+          const isForeignAfterCapture =
+            Boolean(capturedSession && jobSession && jobSession !== capturedSession);
+          if (isForeignBeforeCapture || isForeignAfterCapture) {
+            // Bazarr+ restarted before/during polling and reused jobId for an
+            // unrelated job; ignore this foreign job row (never adopt its
+            // session or act on its failure) and check provider state directly.
           } else {
+            if (!capturedSession && jobSession) {
+              capturedSession = jobSession;
+              onJobSession?.(capturedSession);
+            }
             if (job.status === "failed" || job.status === "cancelled") {
               throw new ProviderInstallFailedError(`install failed: ${formatJobError(job)}`);
             }

@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, realpathSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import { exec } from "../lib/exec.js";
@@ -21,6 +21,8 @@ const PURGE_ENTRIES = [
   "config",
   "caddy",
 ] as const;
+
+const STATE_TMP_FILE_RE = /^\.state\.json\.\d+\.[0-9a-f]{16}\.tmp$/;
 
 export function ociOwnerIdPath(installDir: string): string {
   return join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id");
@@ -148,6 +150,23 @@ export async function purgeInstallDirDetailed(
     }
   }
 
+  // Also remove any orphaned randomized state temp files created by writeState().
+  try {
+    for (const name of readdirSync(installDir)) {
+      if (!STATE_TMP_FILE_RE.test(name)) continue;
+      const target = join(installDir, name);
+      try {
+        await rm(target, { force: true });
+        removed.push(target);
+      } catch {
+        partial = true;
+        preserved.push(target);
+      }
+    }
+  } catch {
+    // installDir may not exist yet on an empty/fresh path.
+  }
+
   return { removed, preserved, partial };
 }
 
@@ -169,28 +188,37 @@ async function assertNoWorkingDirContainers(
   run: ExecFn,
   context: string,
 ): Promise<void> {
-  const workingDir = resolve(installDir);
-  const ps = await run(
-    [
-      "docker",
-      "ps",
-      "-a",
-      "-q",
-      "--filter",
-      `label=com.docker.compose.project.working_dir=${workingDir}`,
-    ],
-    { timeoutMs: 15_000 },
-  );
-  if (ps.ok && ps.stdout.trim() === "") {
-    return;
+  // Query both lexical resolved path and realpath (e.g. /home -> /var/home on
+  // Fedora Atomic) so containers started under either spelling are always caught.
+  const candidates = new Set<string>([resolve(installDir)]);
+  try {
+    candidates.add(realpathSync(installDir));
+  } catch {
+    // Directory may not exist; lexical spelling alone is fine.
   }
-  const psDetail = ps.ok
-    ? `project containers still exist (${ps.stdout.trim().split(/\s+/).length})`
-    : `could not verify containers stopped (${ps.stderr.trim() || `exit ${ps.code}`})`;
-  throw new Error(
-    `Cannot proceed with destructive teardown: ${context}; ${psDetail}. ` +
-      `Stop the stack cleanly first so running services and config/ are not corrupted.`,
-  );
+  for (const workingDir of candidates) {
+    const ps = await run(
+      [
+        "docker",
+        "ps",
+        "-a",
+        "-q",
+        "--filter",
+        `label=com.docker.compose.project.working_dir=${workingDir}`,
+      ],
+      { timeoutMs: 15_000 },
+    );
+    if (ps.ok && ps.stdout.trim() === "") {
+      continue;
+    }
+    const psDetail = ps.ok
+      ? `project containers still exist (${ps.stdout.trim().split(/\s+/).length})`
+      : `could not verify containers stopped (${ps.stderr.trim() || `exit ${ps.code}`})`;
+    throw new Error(
+      `Cannot proceed with destructive teardown: ${context}; ${psDetail}. ` +
+        `Stop the stack cleanly first so running services and config/ are not corrupted.`,
+    );
+  }
 }
 
 /**
@@ -337,9 +365,18 @@ export async function resetInstallDirForFresh(
     );
   }
 
+  // Re-evaluate post-shutdown so an oci_owner_id created by Bazarr+ right
+  // before shutdown completed is still preserved if OCI cleanup was incomplete.
+  const postOwnerCheck = validateBazarrOciOwnerPath(installDir);
+  if (postOwnerCheck.status === "unsafe") {
+    throw new Error(
+      `Cannot continue fresh install: ${postOwnerCheck.error}. ` +
+        `Remove or relocate it manually before running 'arrstack install --fresh'.`,
+    );
+  }
   const preserveOwner =
     ociCleanup.incomplete &&
-    (ownerPathCheck.status === "ok" || ownerPathCheck.status === "unreadable");
+    (postOwnerCheck.status === "ok" || postOwnerCheck.status === "unreadable");
   const purgeRes = await purgeInstallDirDetailed(installDir, {
     preserveOciOwnerId: preserveOwner,
   });

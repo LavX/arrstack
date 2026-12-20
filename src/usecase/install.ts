@@ -6,8 +6,16 @@ import {
   chmodSync,
   existsSync,
   renameSync,
+  openSync,
+  writeSync,
+  closeSync,
+  fchmodSync,
+  fchownSync,
+  unlinkSync,
+  constants as fsConstants,
 } from "node:fs";
-import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+import { dirname, join } from "node:path";
 
 import type { PendingHubJob, State } from "../state/schema.js";
 import { reconcileServices } from "../state/reconcile.js";
@@ -210,11 +218,34 @@ export function writeBazarrConfigFile(
     content = renderBazarrConfig(opts);
     outcome = "created";
   }
-  const tmpPath = `${configPath}.tmp.${process.pid}`;
-  writeFileSync(tmpPath, content, { mode: 0o600 });
-  try { chmodSync(tmpPath, 0o600); } catch { /* ignore */ }
-  try { chownSync(tmpPath, puid, pgid); } catch { /* non-root */ }
-  renameSync(tmpPath, configPath);
+  const tmpPath = join(
+    dirname(configPath),
+    `.config.yaml.${process.pid}.${randomBytes(8).toString("hex")}.tmp`,
+  );
+  let fd: number | null = null;
+  let created = false;
+  try {
+    fd = openSync(
+      tmpPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
+      0o600,
+    );
+    created = true;
+    writeSync(fd, content, undefined, "utf-8");
+    try { fchmodSync(fd, 0o600); } catch { /* ignore */ }
+    try { fchownSync(fd, puid, pgid); } catch { /* non-root */ }
+    closeSync(fd);
+    fd = null;
+    renameSync(tmpPath, configPath);
+  } catch (err) {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    if (created) {
+      try { unlinkSync(tmpPath); } catch { /* ignore */ }
+    }
+    throw err;
+  }
   return outcome;
 }
 

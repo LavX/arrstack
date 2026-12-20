@@ -46,6 +46,7 @@ test("purgeInstallDir removes installer-generated files (including stale state.j
 
   writeFileSync(join(installDir, "state.json"), "{}");
   writeFileSync(join(installDir, "state.json.tmp"), "{}");
+  writeFileSync(join(installDir, ".state.json.99999.0123456789abcdef.tmp"), "{}");
   writeFileSync(join(installDir, "admin.txt"), "user\npass\n");
   writeFileSync(join(installDir, "docker-compose.yml"), "version: '3'\n");
   writeFileSync(join(installDir, ".env"), "FOO=bar\n");
@@ -66,6 +67,7 @@ test("purgeInstallDir removes installer-generated files (including stale state.j
   for (const entry of [
     "state.json",
     "state.json.tmp",
+    ".state.json.99999.0123456789abcdef.tmp",
     "admin.txt",
     "docker-compose.yml",
     ".env",
@@ -292,6 +294,33 @@ test("resetInstallDirForFresh (--fresh) removes managed OCI resources, preserves
   });
   expect(caddyRes.partial).toBe(true);
   expect(existsSync(join(caddyEaccesDir, "state.json"))).toBe(false);
+
+  // Case 4: oci_owner_id was absent during preflight, created right before shutdown completed,
+  // and OCI cleanup failed -> post-shutdown preservation MUST keep the newly created oci_owner_id!
+  const lateOwnerDir = makeTempDir("arrstack-fresh-late-owner-");
+  writeFileSync(join(lateOwnerDir, "docker-compose.yml"), "services:\n  bazarr:\n    image: x\n");
+  writeFileSync(join(lateOwnerDir, "state.json"), "{}");
+  const lateRes = await resetInstallDirForFresh(lateOwnerDir, {
+    log: () => {},
+    warn: () => {},
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("down")) {
+        // Bazarr+ writes oci_owner_id before shutdown finishes!
+        const lateHub = join(lateOwnerDir, "config", "bazarr", "provider_hub");
+        mkdirSync(lateHub, { recursive: true });
+        writeFileSync(join(lateHub, "oci_owner_id"), `${ownerId}\n`);
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      }
+      if (argv[1] === "ps" && argv.includes("label=bazarr-plus.managed=true")) {
+        return { ok: false, code: 1, stdout: "", stderr: "daemon offline" };
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  expect(lateRes.ociCleanup.incomplete).toBe(true);
+  expect(lateRes.ownerIdPreserved).toBe(true);
+  expect(readFileSync(join(lateOwnerDir, "config", "bazarr", "provider_hub", "oci_owner_id"), "utf-8").trim()).toBe(ownerId);
 });
 
 test("in-place purge never traverses a symlinked config/bazarr, and resetInstallDirForFresh aborts BEFORE deleting state or running Docker cleanup on symlinked config/bazarr or oci_owner_id", async () => {
@@ -477,4 +506,33 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
     execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
   });
   expect(existsSync(join(noComposeClean, "config"))).toBe(false);
+
+  // 6. Symlinked parent directory (e.g. /home -> /var/home): working-dir label check queries BOTH
+  //    lexical path and realpath so a container registered under realpath is still caught!
+  const aliasRoot = makeTempDir("arrstack-alias-");
+  const realDir = join(aliasRoot, "real-stack");
+  const linkDir = join(aliasRoot, "link-stack");
+  mkdirSync(realDir, { recursive: true });
+  writeFileSync(join(realDir, "state.json"), "{}");
+  symlinkSync(realDir, linkDir);
+  const seenFilters: string[] = [];
+  await expect(
+    resetInstallDirForFresh(linkDir, {
+      log: () => {},
+      warn: () => {},
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        const f = argv.find((a) => a.startsWith("label=com.docker.compose.project.working_dir="));
+        if (f) {
+          seenFilters.push(f);
+          if (f.endsWith(`=${realDir}`)) {
+            return { ok: true, code: 0, stdout: "real-path-ctr\n", stderr: "" };
+          }
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    }),
+  ).rejects.toThrow(/project containers still exist/);
+  expect(seenFilters).toContain(`label=com.docker.compose.project.working_dir=${linkDir}`);
+  expect(seenFilters).toContain(`label=com.docker.compose.project.working_dir=${realDir}`);
 });

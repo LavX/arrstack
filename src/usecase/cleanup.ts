@@ -40,6 +40,17 @@ export interface PurgeDetailedResult {
   partial: boolean;
 }
 
+function pathExistsNoFollow(p: string): boolean {
+  try {
+    lstatSync(p);
+    return true;
+  } catch (err: any) {
+    if (err && err.code === "ENOENT") return false;
+    // Permission or other stat error means something is there; treat as present.
+    return true;
+  }
+}
+
 /**
  * Recursively remove everything under `current` EXCEPT `keepPath` and its
  * ancestor directories. Leaves `keepPath` completely untouched in place (works
@@ -105,6 +116,9 @@ export async function purgeInstallDirDetailed(
 
   for (const entry of PURGE_ENTRIES) {
     const target = join(installDir, entry);
+    if (!pathExistsNoFollow(target)) {
+      continue;
+    }
     try {
       if (shouldKeepInPlace && entry === "config") {
         const kept = await removeExceptInPlace(target, keepOwnerPath, preserved);
@@ -118,8 +132,6 @@ export async function purgeInstallDirDetailed(
         removed.push(target);
       }
     } catch {
-      // force:true already swallows ENOENT; any other error (e.g. EACCES on a
-      // single nested file) should not abort the purge of the remaining entries.
       partial = true;
       preserved.push(target);
     }
@@ -137,30 +149,98 @@ export async function purgeInstallDir(
 }
 
 /**
- * When `docker compose down` exits non-zero, verify via `docker compose ps -a -q`
- * whether any compose containers still exist. Abort destructive teardown unless
- * confirmed empty so a running installation's config/state is never wiped underneath it.
+ * Stop the Compose stack for `installDir` and verify that no project containers
+ * remain before destructive OCI cleanup or purge.
+ *
+ * - If `docker-compose.yml` exists: runs `docker compose down` and, if it fails,
+ *   confirms via `docker compose ps -a -q` that zero containers remain.
+ * - If `docker-compose.yml` is missing but install files exist: independently
+ *   checks `docker ps -a -q --filter label=com.docker.compose.project.working_dir=<dir>`
+ *   to confirm zero containers remain for this install directory.
  */
-export async function assertComposeStopped(
-  composeFile: string,
-  downStderr: string,
-  run: ExecFn,
+export async function ensureStackStopped(
+  installDir: string,
+  opts: {
+    execFn?: ExecFn;
+    removeOrphans?: boolean;
+    log?: (msg: string) => void;
+    warn?: (msg: string) => void;
+  } = {},
 ): Promise<void> {
+  const run = opts.execFn ?? exec;
+  const log = opts.log ?? console.log;
+  const warn = opts.warn ?? console.warn;
+  const composeFile = join(installDir, "docker-compose.yml");
+
+  if (existsSync(composeFile)) {
+    log("Stopping and removing existing containers...");
+    const downArgs = ["docker", "compose", "-f", composeFile, "down"];
+    if (opts.removeOrphans) downArgs.push("--remove-orphans");
+    const down = await run(downArgs, { timeoutMs: 120_000 });
+    if (down.ok) {
+      return;
+    }
+    warn(`docker compose down returned an error: ${down.stderr}`);
+    const ps = await run(
+      ["docker", "compose", "-f", composeFile, "ps", "-a", "-q"],
+      { timeoutMs: 15_000 },
+    );
+    if (ps.ok && ps.stdout.trim() === "") {
+      return;
+    }
+    const detail = down.stderr.trim() || "docker compose down failed";
+    const psDetail = ps.ok
+      ? `containers still exist (${ps.stdout.trim().split(/\s+/).length})`
+      : `could not verify containers stopped (${ps.stderr.trim() || `exit ${ps.code}`})`;
+    throw new Error(
+      `Cannot proceed with destructive teardown: ${detail}; ${psDetail}. ` +
+        `Stop the stack cleanly first so running services and config/ are not corrupted.`,
+    );
+  }
+
+  const hasFootprint = PURGE_ENTRIES.some((entry) =>
+    pathExistsNoFollow(join(installDir, entry)),
+  );
+  if (!hasFootprint) {
+    return;
+  }
+
+  const workingDir = resolve(installDir);
   const ps = await run(
-    ["docker", "compose", "-f", composeFile, "ps", "-a", "-q"],
+    [
+      "docker",
+      "ps",
+      "-a",
+      "-q",
+      "--filter",
+      `label=com.docker.compose.project.working_dir=${workingDir}`,
+    ],
     { timeoutMs: 15_000 },
   );
   if (ps.ok && ps.stdout.trim() === "") {
     return;
   }
-  const detail = downStderr.trim() || "docker compose down failed";
   const psDetail = ps.ok
-    ? `containers still exist (${ps.stdout.trim().split(/\s+/).length})`
+    ? `project containers still exist (${ps.stdout.trim().split(/\s+/).length})`
     : `could not verify containers stopped (${ps.stderr.trim() || `exit ${ps.code}`})`;
   throw new Error(
-    `Cannot proceed with destructive teardown: ${detail}; ${psDetail}. ` +
+    `Cannot proceed with destructive teardown: docker-compose.yml is missing and ${psDetail}. ` +
       `Stop the stack cleanly first so running services and config/ are not corrupted.`,
   );
+}
+
+export function validateInstallFlags(opts: {
+  fresh?: boolean;
+  resume?: boolean;
+  yes?: boolean;
+}): string | null {
+  if (opts.fresh && opts.resume) {
+    return "--fresh and --resume cannot be combined. Use '--fresh' for a clean wipe or '--resume' to continue an existing install.";
+  }
+  if (opts.yes && !opts.resume) {
+    return "--yes requires --resume. Use 'arrstack install --resume --yes' to finish an existing install.";
+  }
+  return null;
 }
 
 export interface FreshResetResult {
@@ -176,7 +256,7 @@ export interface FreshResetResult {
  * stack (aborting if containers remain running), cleans up Bazarr+ managed OCI
  * containers/networks/cache volumes while `oci_owner_id` is still present, and
  * purges installer-owned files (preserving `oci_owner_id` in place if OCI
- * cleanup was incomplete).
+ * cleanup was incomplete, and aborting if any symlink or unsafe path remains).
  */
 export async function resetInstallDirForFresh(
   installDir: string,
@@ -186,18 +266,12 @@ export async function resetInstallDirForFresh(
   const log = opts.log ?? console.log;
   const warn = opts.warn ?? console.warn;
 
-  const composeFile = join(installDir, "docker-compose.yml");
-  if (existsSync(composeFile)) {
-    log("Stopping and removing existing containers...");
-    const down = await run(
-      ["docker", "compose", "-f", composeFile, "down", "--remove-orphans"],
-      { timeoutMs: 120_000 },
-    );
-    if (!down.ok) {
-      warn(`docker compose down returned an error: ${down.stderr}`);
-      await assertComposeStopped(composeFile, down.stderr, run);
-    }
-  }
+  await ensureStackStopped(installDir, {
+    execFn: run,
+    removeOrphans: true,
+    log,
+    warn,
+  });
 
   const ociCleanup = await cleanupBazarrManagedOci(installDir, {
     execFn: run,
@@ -224,8 +298,17 @@ export async function resetInstallDirForFresh(
   }
 
   const ownerPath = ociOwnerIdPath(installDir);
+  const absOwnerPath = resolve(ownerPath);
+  const unsafePreserved = purgeRes.preserved.filter((p) => resolve(p) !== absOwnerPath);
+  if (unsafePreserved.length > 0) {
+    throw new Error(
+      `Cannot continue fresh install: unsafe or non-removable path(s) remain in ${installDir} (${unsafePreserved.join(", ")}). ` +
+        `Remove or relocate them manually before running 'arrstack install --fresh'.`,
+    );
+  }
+
   const ownerIdPreserved = ociCleanup.incomplete && existsSync(ownerPath);
-  if (ownerIdPreserved && !purgeRes.preserved.includes(resolve(ownerPath))) {
+  if (ownerIdPreserved && !purgeRes.preserved.includes(absOwnerPath)) {
     warn(`Preserved ${ownerPath} so remaining OCI resources can be cleaned up.`);
   }
 

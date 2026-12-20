@@ -4,7 +4,7 @@ import { readStateOrExplain } from "../state/store.js";
 import { exec } from "../lib/exec.js";
 import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
 import {
-  assertComposeStopped,
+  ensureStackStopped,
   ociOwnerIdPath,
   purgeInstallDirDetailed,
 } from "./cleanup.js";
@@ -24,19 +24,14 @@ export async function runUninstall(
     throw new Error(`No state.json found in ${installDir}. Nothing to uninstall.`);
   }
 
-  const composeFile = join(installDir, "docker-compose.yml");
-
-  console.log("Stopping and removing containers...");
-  const down = await run(
-    ["docker", "compose", "-f", composeFile, "down"],
-    { timeoutMs: 120_000 },
-  );
-  if (!down.ok) {
-    console.warn(`docker compose down returned an error: ${down.stderr}`);
-    if (purge) {
-      await assertComposeStopped(composeFile, down.stderr, run);
-    }
-  }
+  // Stop Compose containers and confirm none remain before removing managed OCI
+  // resources or purging config/ (for both ordinary uninstall and --purge).
+  await ensureStackStopped(installDir, {
+    execFn: run,
+    removeOrphans: false,
+    log: (msg) => console.log(msg),
+    warn: (msg) => console.warn(msg),
+  });
 
   // Clean up Bazarr+ managed OCI workers/networks (and cache volumes when purging)
   // AFTER stopping Bazarr+ and BEFORE purging config/ (which holds oci_owner_id).

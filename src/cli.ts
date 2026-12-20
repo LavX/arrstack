@@ -11,7 +11,7 @@ import { runResume } from "./usecase/resume.js";
 import { showPassword } from "./usecase/show-password.js";
 import { runUninstall } from "./usecase/uninstall.js";
 import { tailLogs } from "./usecase/logs.js";
-import { resetInstallDirForFresh } from "./usecase/cleanup.js";
+import { resetInstallDirForFresh, validateInstallFlags } from "./usecase/cleanup.js";
 import { runHosts, revertHosts } from "./usecase/hosts.js";
 import { shellQuote } from "./lib/shell.js";
 import { join, resolve } from "node:path";
@@ -47,19 +47,26 @@ program
   .option("--yes", "skip the wizard and finish an existing install non-interactively (requires --resume)")
   .option("--install-dir <path>", "installation directory", `${process.env.HOME}/arrstack`)
   .action(async (opts) => {
+    const flagError = validateInstallFlags(opts);
+    if (flagError) {
+      console.error(`\n${flagError}\n`);
+      process.exit(1);
+    }
+
     const installDir = resolve(opts.installDir ?? `${process.env.HOME}/arrstack`);
     if (opts.fresh) {
-      await resetInstallDirForFresh(installDir);
+      try {
+        await resetInstallDirForFresh(installDir);
+      } catch (err: any) {
+        console.error(`\nError: ${err?.message ?? String(err)}\n`);
+        process.exit(1);
+      }
     }
     // --fresh purges the dir (removing admin.txt) just above, so only guard a
     // resume/reconfigure over an existing install.
     if (!opts.fresh) guardAdminTxtReadable(installDir);
 
     if (opts.yes) {
-      if (!opts.resume) {
-        console.error("\n--yes requires --resume. Use 'arrstack install --resume --yes' to finish an existing install.\n");
-        process.exit(1);
-      }
       try {
         const result = await runResume(installDir);
         console.log("\nInstall complete.");

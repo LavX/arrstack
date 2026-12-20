@@ -1142,7 +1142,8 @@ describe("configureBazarrProviderHub", () => {
     expect(secondMalformed.provisioned).not.toContain("opensubtitles");
     expect(secondMalformed.pendingJobs).toEqual({ opensubtitles: { job_id: 55, awaiting_session: true } });
 
-    // Recovery run where lookup succeeds with nonterminal "running": MUST preserve pending & NOT mark provisioned!
+    // Recovery run where lookup succeeds with nonterminal "running" (sess-R):
+    // MUST persist session "sess-R" (dropping awaiting_session) and NOT mark provisioned!
     partEJobResponse = () =>
       new Response(JSON.stringify({ data: [{ job_id: 55, session: "sess-R", status: "running" }] }), { status: 200 });
     const recoveredRunning = await configureBazarrProviderHub({
@@ -1156,9 +1157,26 @@ describe("configureBazarrProviderHub", () => {
     });
     expect(malformedInitPosts).toBe(1);
     expect(recoveredRunning.provisioned).not.toContain("opensubtitles");
-    expect(recoveredRunning.pendingJobs).toEqual({ opensubtitles: { job_id: 55, awaiting_session: true } });
+    expect(recoveredRunning.pendingJobs).toEqual({ opensubtitles: { job_id: 55, session: "sess-R" } });
 
-    // Subsequent run where that job terminates in "failed": clears pending & retries installation!
+    // Cross-session restart: job 55 now fails under DIFFERENT session "sess-OTHER" ->
+    // MUST NOT retry (preserves removed provider via session-mismatch guard)!
+    partEJobResponse = () =>
+      new Response(JSON.stringify({ data: [{ job_id: 55, session: "sess-OTHER", status: "failed" }] }), { status: 200 });
+    const crossSessionFailed = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: recoveredRunning.provisioned,
+      pendingJobs: recoveredRunning.pendingJobs,
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(malformedInitPosts).toBe(1);
+    expect(crossSessionFailed.provisioned).toContain("opensubtitles");
+    expect(crossSessionFailed.pendingJobs).toEqual({});
+
+    // Same-session failure ("sess-R"): clears pending & retries installation!
     partEJobResponse = () =>
       new Response(JSON.stringify({ data: [{ job_id: 55, session: "sess-R", status: "failed" }] }), { status: 200 });
     const recoveredFailed = await configureBazarrProviderHub({

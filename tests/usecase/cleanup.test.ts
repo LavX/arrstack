@@ -54,10 +54,10 @@ test("purgeInstallDir removes installer-generated files and preserves sibling st
   expect(existsSync(join(storageRoot, "media", "tv", "episode.mkv"))).toBe(true);
 });
 
-test("purgeInstallDir is idempotent when files are already absent", async () => {
+test("purgeInstallDir is idempotent when files are already absent and does not claim nonexistent files were removed", async () => {
   const installDir = mkdtempSync(join(tmpdir(), "arrstack-purge-empty-"));
-  await expect(purgeInstallDir(installDir)).resolves.toBeDefined();
-  await expect(purgeInstallDir(installDir)).resolves.toBeDefined();
+  expect(await purgeInstallDir(installDir)).toEqual([]);
+  expect(await purgeInstallDir(installDir)).toEqual([]);
   expect(existsSync(installDir)).toBe(true);
 });
 
@@ -123,6 +123,7 @@ test("runUninstall cleans Bazarr+ managed OCI resources before purging config/ a
   mkdirSync(failHub, { recursive: true });
   writeFileSync(join(failHub, "oci_owner_id"), `${ownerId}\n`);
   writeFileSync(join(failDir, "config", "bazarr", "other.txt"), "delete me");
+  writeFileSync(join(failDir, "docker-compose.yml"), "services:\n  bazarr:\n    image: x\n");
   writeState(failDir, {
     schema_version: 1,
     installer_version: "1.2.3",
@@ -243,7 +244,7 @@ test("resetInstallDirForFresh (--fresh) removes managed OCI containers & cache v
   }
 });
 
-test("in-place purge never traverses a symlinked config/bazarr into external host files", async () => {
+test("in-place purge never traverses a symlinked config/bazarr and resetInstallDirForFresh refuses to proceed over the preserved symlink", async () => {
   const root = mkdtempSync(join(tmpdir(), "arrstack-symlink-"));
   const installDir = join(root, "stack");
   const externalDir = join(root, "external-bazarr");
@@ -262,36 +263,59 @@ test("in-place purge never traverses a symlinked config/bazarr into external hos
   expect(existsSync(join(installDir, "config", "sonarr"))).toBe(false);
   expect(readFileSync(join(externalDir, "user-data.txt"), "utf-8")).toBe("precious host data");
   expect(existsSync(join(externalDir, "provider_hub", "oci_owner_id"))).toBe(true);
+
+  // End-to-end --fresh teardown with incomplete OCI cleanup MUST abort rather than allowing install to write through the symlink!
+  await expect(
+    resetInstallDirForFresh(installDir, {
+      log: () => {},
+      warn: () => {},
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv[1] === "ps" && argv.includes("label=bazarr-plus.managed=true")) {
+          return { ok: false, code: 1, stdout: "", stderr: "daemon offline" };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    }),
+  ).rejects.toThrow(/unsafe or non-removable path/);
+  expect(readFileSync(join(externalDir, "user-data.txt"), "utf-8")).toBe("precious host data");
 });
 
-test("resetInstallDirForFresh and runUninstall --purge abort destructive teardown when docker compose down fails with containers still present", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "arrstack-downfail-"));
-  mkdirSync(join(dir, "config", "bazarr", "provider_hub"), { recursive: true });
-  writeFileSync(join(dir, "config", "bazarr", "provider_hub", "oci_owner_id"), "aabbccdd11223344\n");
-  writeFileSync(join(dir, "config", "bazarr", "keep.txt"), "running");
-  writeFileSync(join(dir, "docker-compose.yml"), "services:\n  bazarr:\n    image: x\n");
-  writeState(dir, {
-    schema_version: 1,
-    installer_version: "1.2.3",
-    install_dir: dir,
-    storage_root: "/data",
-    extra_paths: [],
-    admin: { username: "admin" },
-    services_enabled: ["bazarr"],
-    gpu: { vendor: "none" },
-    remote_access: { mode: "none" },
-    local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
-    vpn: { enabled: false },
-    timezone: "UTC",
-    puid: 1000,
-    pgid: 1000,
-    subtitle_languages: ["en"],
-    api_keys: {},
-    secrets: {},
-  });
+test("teardown guards handle failed down (running vs ps-fail vs empty) and missing docker-compose.yml for both --fresh and uninstall", async () => {
+  const makeStack = (withCompose: boolean) => {
+    const dir = mkdtempSync(join(tmpdir(), "arrstack-guard-"));
+    mkdirSync(join(dir, "config", "bazarr", "provider_hub"), { recursive: true });
+    writeFileSync(join(dir, "config", "bazarr", "provider_hub", "oci_owner_id"), "aabbccdd11223344\n");
+    writeFileSync(join(dir, "config", "bazarr", "keep.txt"), "running");
+    if (withCompose) {
+      writeFileSync(join(dir, "docker-compose.yml"), "services:\n  bazarr:\n    image: x\n");
+    }
+    writeState(dir, {
+      schema_version: 1,
+      installer_version: "1.2.3",
+      install_dir: dir,
+      storage_root: "/data",
+      extra_paths: [],
+      admin: { username: "admin" },
+      services_enabled: ["bazarr"],
+      gpu: { vendor: "none" },
+      remote_access: { mode: "none" },
+      local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
+      vpn: { enabled: false },
+      timezone: "UTC",
+      puid: 1000,
+      pgid: 1000,
+      subtitle_languages: ["en"],
+      api_keys: {},
+      secrets: {},
+    });
+    return dir;
+  };
 
+  // 1. down fails + containers remain -> abort for --fresh, uninstall --purge, AND ordinary uninstall!
+  const runningDir = makeStack(true);
   const ociCalls: string[][] = [];
-  const failingDownExec = async (cmd: string | string[]) => {
+  const runningExec = async (cmd: string | string[]) => {
     const argv = Array.isArray(cmd) ? cmd : [cmd];
     if (argv.includes("down")) return { ok: false, code: 1, stdout: "", stderr: "cannot stop bazarr" };
     if (argv.includes("ps") && argv.includes("-q")) {
@@ -300,15 +324,67 @@ test("resetInstallDirForFresh and runUninstall --purge abort destructive teardow
     ociCalls.push(argv);
     return { ok: true, code: 0, stdout: "", stderr: "" };
   };
-
   await expect(
-    resetInstallDirForFresh(dir, { execFn: failingDownExec, log: () => {}, warn: () => {} }),
+    resetInstallDirForFresh(runningDir, { execFn: runningExec, log: () => {}, warn: () => {} }),
   ).rejects.toThrow(/Cannot proceed with destructive teardown/);
-  await expect(runUninstall(dir, true, { execFn: failingDownExec })).rejects.toThrow(
+  await expect(runUninstall(runningDir, true, { execFn: runningExec })).rejects.toThrow(
     /Cannot proceed with destructive teardown/,
   );
-  // Neither OCI cleanup nor purge ran; state.json and config/ survive intact.
+  await expect(runUninstall(runningDir, false, { execFn: runningExec })).rejects.toThrow(
+    /Cannot proceed with destructive teardown/,
+  );
   expect(ociCalls).toHaveLength(0);
-  expect(existsSync(join(dir, "state.json"))).toBe(true);
-  expect(existsSync(join(dir, "config", "bazarr", "keep.txt"))).toBe(true);
+  expect(existsSync(join(runningDir, "state.json"))).toBe(true);
+  expect(existsSync(join(runningDir, "config", "bazarr", "keep.txt"))).toBe(true);
+
+  // 2. down fails + ps itself fails -> abort fail-closed!
+  const psFailExec = async (cmd: string | string[]) => {
+    const argv = Array.isArray(cmd) ? cmd : [cmd];
+    if (argv.includes("down")) return { ok: false, code: 1, stdout: "", stderr: "daemon error" };
+    if (argv.includes("ps")) return { ok: false, code: 1, stdout: "", stderr: "daemon unreachable" };
+    return { ok: true, code: 0, stdout: "", stderr: "" };
+  };
+  await expect(
+    resetInstallDirForFresh(runningDir, { execFn: psFailExec, log: () => {}, warn: () => {} }),
+  ).rejects.toThrow(/could not verify containers stopped/);
+  await expect(runUninstall(runningDir, true, { execFn: psFailExec })).rejects.toThrow(
+    /could not verify containers stopped/,
+  );
+
+  // 3. down fails + compose ps -a -q returns empty -> confirmed stopped, proceeds cleanly!
+  const downFailEmptyExec = async (cmd: string | string[]) => {
+    const argv = Array.isArray(cmd) ? cmd : [cmd];
+    if (argv.includes("down")) return { ok: false, code: 1, stdout: "", stderr: "network already removed" };
+    return { ok: true, code: 0, stdout: "", stderr: "" };
+  };
+  const emptyFreshDir = makeStack(true);
+  await resetInstallDirForFresh(emptyFreshDir, { execFn: downFailEmptyExec, log: () => {}, warn: () => {} });
+  expect(existsSync(join(emptyFreshDir, "config"))).toBe(false);
+
+  const emptyUninstDir = makeStack(true);
+  await runUninstall(emptyUninstDir, true, { execFn: downFailEmptyExec });
+  expect(existsSync(join(emptyUninstDir, "config"))).toBe(false);
+
+  // 4. Missing docker-compose.yml: aborts when label check finds running containers, proceeds when empty!
+  const noComposeRunning = makeStack(false);
+  const labelRunningExec = async (cmd: string | string[]) => {
+    const argv = Array.isArray(cmd) ? cmd : [cmd];
+    if (argv[1] === "ps" && argv.some((a) => a.includes("com.docker.compose.project.working_dir="))) {
+      return { ok: true, code: 0, stdout: "orphan-ctr-1\n", stderr: "" };
+    }
+    return { ok: true, code: 0, stdout: "", stderr: "" };
+  };
+  await expect(
+    resetInstallDirForFresh(noComposeRunning, { execFn: labelRunningExec, log: () => {}, warn: () => {} }),
+  ).rejects.toThrow(/docker-compose\.yml is missing/);
+  await expect(runUninstall(noComposeRunning, true, { execFn: labelRunningExec })).rejects.toThrow(
+    /docker-compose\.yml is missing/,
+  );
+  expect(existsSync(join(noComposeRunning, "state.json"))).toBe(true);
+
+  const noComposeClean = makeStack(false);
+  await runUninstall(noComposeClean, true, {
+    execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+  });
+  expect(existsSync(join(noComposeClean, "config"))).toBe(false);
 });

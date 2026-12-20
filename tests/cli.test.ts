@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { spawnSync } from "bun";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -35,6 +35,29 @@ test("install --yes without --resume fails with a clear error", () => {
     const { stderr, exitCode } = runCli("install", "--yes", "--install-dir", dir);
     expect(exitCode).toBe(1);
     expect(stderr).toContain("--yes requires --resume");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("install --fresh with invalid flag combinations (--yes or --resume) fails BEFORE deleting state or config", () => {
+  const dir = mkdtempSync(join(tmpdir(), "arrstack-cli-fresh-"));
+  try {
+    mkdirSync(join(dir, "config", "bazarr"), { recursive: true });
+    writeFileSync(join(dir, "state.json"), '{"keep":true}');
+    writeFileSync(join(dir, "config", "bazarr", "keep.txt"), "safe");
+
+    const r1 = runCli("install", "--fresh", "--yes", "--install-dir", dir);
+    expect(r1.exitCode).toBe(1);
+    expect(r1.stderr).toContain("--yes requires --resume");
+    expect(existsSync(join(dir, "state.json"))).toBe(true);
+    expect(existsSync(join(dir, "config", "bazarr", "keep.txt"))).toBe(true);
+
+    const r2 = runCli("install", "--fresh", "--resume", "--yes", "--install-dir", dir);
+    expect(r2.exitCode).toBe(1);
+    expect(r2.stderr).toContain("--fresh and --resume cannot be combined");
+    expect(existsSync(join(dir, "state.json"))).toBe(true);
+    expect(existsSync(join(dir, "config", "bazarr", "keep.txt"))).toBe(true);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

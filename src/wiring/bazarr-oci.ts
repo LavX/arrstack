@@ -507,16 +507,18 @@ export async function cleanupBazarrManagedOci(
         if (!hasOurLabels(labels, ownerId)) {
           continue;
         }
-        // Mirror Bazarr+ 2.8.3 oci.py:301-303, 879-887 & docker_api.py:104-106:
-        // require valid plugin label, cache role, and exact canonical volume name.
-        const pluginId =
-          typeof labels?.[PLUGIN_LABEL] === "string" ? labels[PLUGIN_LABEL].trim() : "";
-        const role =
-          typeof labels?.[ROLE_LABEL] === "string" ? labels[ROLE_LABEL].trim() : "";
-        if (!PLUGIN_ID_RE.test(pluginId) || role !== ROLE_CACHE) {
+        // Mirror Bazarr+ 2.8.3 oci.py:301-303, 879-887, 2155-2161 & docker_api.py:104-106:
+        // require exact untrimmed plugin label, cache role, and canonical volume name.
+        const rawPlugin = labels?.[PLUGIN_LABEL];
+        const rawRole = labels?.[ROLE_LABEL];
+        if (
+          typeof rawPlugin !== "string" ||
+          !PLUGIN_ID_RE.test(rawPlugin) ||
+          rawRole !== ROLE_CACHE
+        ) {
           continue;
         }
-        const expectedVolName = `bazarr-plus-${ownerId.slice(0, 8)}-${pluginId}-cache`;
+        const expectedVolName = `bazarr-plus-${ownerId.slice(0, 8)}-${rawPlugin}-cache`;
         if (verifiedName !== expectedVolName) {
           continue;
         }

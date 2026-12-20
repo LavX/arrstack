@@ -26,6 +26,8 @@ const VOL_FOREIGN = "bazarr-plus-deadbeef-other-cache";
 const VOL_BAD_NAME = "custom-not-bazarr-cache";
 const VOL_BAD_ROLE = "bazarr-plus-deadbeef-badrole-cache";
 const VOL_BAD_PLUGIN = "bazarr-plus-deadbeef-badplugin-cache";
+const VOL_WS_PLUGIN = "bazarr-plus-deadbeef-wsplugin-cache";
+const VOL_WS_ROLE = "bazarr-plus-deadbeef-wsrole-cache";
 
 describe("cleanupBazarrManagedOci", () => {
   let dir = "";
@@ -231,7 +233,7 @@ describe("cleanupBazarrManagedOci", () => {
         return {
           ok: true,
           code: 0,
-          stdout: [VOL_OURS, VOL_FOREIGN, VOL_BAD_NAME, VOL_BAD_ROLE, VOL_BAD_PLUGIN].join("\n") + "\n",
+          stdout: [VOL_OURS, VOL_FOREIGN, VOL_BAD_NAME, VOL_BAD_ROLE, VOL_BAD_PLUGIN, VOL_WS_PLUGIN, VOL_WS_ROLE].join("\n") + "\n",
           stderr: "",
         };
       }
@@ -285,6 +287,26 @@ describe("cleanupBazarrManagedOci", () => {
               "bazarr-plus.owner": OWNER_ID,
               "bazarr-plus.plugin": "INVALID-PLUGIN",
               "bazarr-plus.role": "cache",
+              "bazarr-plus.creator": SELF_ID,
+            },
+          },
+          [VOL_WS_PLUGIN]: {
+            Name: VOL_WS_PLUGIN,
+            Labels: {
+              "bazarr-plus.managed": "true",
+              "bazarr-plus.owner": OWNER_ID,
+              "bazarr-plus.plugin": " wsplugin ",
+              "bazarr-plus.role": "cache",
+              "bazarr-plus.creator": SELF_ID,
+            },
+          },
+          [VOL_WS_ROLE]: {
+            Name: VOL_WS_ROLE,
+            Labels: {
+              "bazarr-plus.managed": "true",
+              "bazarr-plus.owner": OWNER_ID,
+              "bazarr-plus.plugin": "wsrole",
+              "bazarr-plus.role": " cache ",
               "bazarr-plus.creator": SELF_ID,
             },
           },

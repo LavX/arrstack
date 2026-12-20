@@ -414,17 +414,26 @@ describe("buildStateFromWizard", () => {
     expect(withoutBazarr.services_enabled).not.toContain("bazarr-docker-proxy");
   });
 
-  test("preserves bazarr_legacy_translator_confirm_pending, bazarr_legacy_translator_removed_at, bazarr_providers_provisioned, and install_completed_at across wizard reconfigure", () => {
-    const existing = buildStateFromWizard(makeWizardState());
+  test("preserves bazarr_legacy_translator_confirm_pending, bazarr_legacy_translator_removed_at, bazarr_providers_provisioned, bazarr_providers_pending_jobs, install_completed_at, and install_dir across wizard reconfigure", () => {
+    const existing = buildStateFromWizard(makeWizardState(), null, "/srv/alt");
     existing.bazarr_legacy_translator_confirm_pending = true;
     existing.bazarr_legacy_translator_removed_at = "2026-12-20T12:00:00.000Z";
     existing.bazarr_providers_provisioned = ["opensubtitles", "addic7ed"];
+    existing.bazarr_providers_pending_jobs = { yifysubtitles: 42 };
     existing.install_completed_at = "2026-12-19T00:00:00.000Z";
-    const rebuilt = buildStateFromWizard(makeWizardState(), existing);
-    expect(rebuilt.bazarr_legacy_translator_confirm_pending).toBe(true);
-    expect(rebuilt.bazarr_legacy_translator_removed_at).toBe("2026-12-20T12:00:00.000Z");
-    expect(rebuilt.bazarr_providers_provisioned).toEqual(["opensubtitles", "addic7ed"]);
-    expect(rebuilt.install_completed_at).toBe("2026-12-19T00:00:00.000Z");
+    existing.bazarr_managed_containers = true;
+
+    const rebuiltFromExisting = buildStateFromWizard(makeWizardState({ bazarrManagedContainers: true }), existing);
+    expect(rebuiltFromExisting.install_dir).toBe("/srv/alt");
+    expect(rebuiltFromExisting.bazarr_legacy_translator_confirm_pending).toBe(true);
+    expect(rebuiltFromExisting.bazarr_legacy_translator_removed_at).toBe("2026-12-20T12:00:00.000Z");
+    expect(rebuiltFromExisting.bazarr_providers_provisioned).toEqual(["opensubtitles", "addic7ed"]);
+    expect(rebuiltFromExisting.bazarr_providers_pending_jobs).toEqual({ yifysubtitles: 42 });
+    expect(rebuiltFromExisting.install_completed_at).toBe("2026-12-19T00:00:00.000Z");
+
+    // Explicit CLI --install-dir overrides default ~/arrstack even for a fresh install.
+    const freshCustom = buildStateFromWizard(makeWizardState(), null, "/srv/custom-stack");
+    expect(freshCustom.install_dir).toBe("/srv/custom-stack");
   });
 
   test("installer_version is a non-empty string", () => {

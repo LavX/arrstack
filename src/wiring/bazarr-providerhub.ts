@@ -56,6 +56,11 @@ export interface ProviderHubOptions {
   // defaults were previously attempted (for upgrades from older installs) so
   // user-removed providers are not reinstalled. Pass [] for a brand-new Bazarr.
   previouslyProvisioned?: string[];
+  // Accepted HTTP 202 install jobs whose polling timed out on an earlier run.
+  pendingJobs?: Record<string, number | null>;
+  // Incremental persistence callback invoked when an async 202 job is accepted
+  // or resolved so a mid-run crash/timeout never loses job tracking.
+  onProgress?: (progress: ProviderHubResult) => void;
   // Admin credentials for Bazarr+ 2.8+ password confirmation required by
   // POST /api/provider-hub/installations (form or basic auth).
   username?: string;
@@ -70,6 +75,7 @@ export interface ProviderHubOptions {
 
 export interface ProviderHubResult {
   provisioned: string[];
+  pendingJobs: Record<string, number | null>;
 }
 
 interface CatalogEntry {
@@ -271,17 +277,63 @@ export async function configureBazarrProviderHub(
         : [],
   );
   const provisioned = new Set<string>(previouslyProvisioned);
+  const pendingJobs: Record<string, number | null> = { ...(opts.pendingJobs ?? {}) };
+  const notifyProgress = (): void => {
+    try {
+      opts.onProgress?.({
+        provisioned: [...provisioned],
+        pendingJobs: { ...pendingJobs },
+      });
+    } catch {
+      // Persistence errors are reported by the caller's callback.
+    }
+  };
 
   for (const target of targets) {
     try {
       const rows = await listProviderRows(base, headers);
       const existing = rows.get(target.id);
 
+      // Reconcile any previously accepted async 202 job whose polling timed out.
+      if (!existing && Object.prototype.hasOwnProperty.call(pendingJobs, target.id)) {
+        const priorJobId = pendingJobs[target.id];
+        if (priorJobId !== null) {
+          const job = await fetchSystemJob(base, headers, priorJobId);
+          if (job && (job.status === "failed" || job.status === "cancelled")) {
+            delete pendingJobs[target.id];
+            notifyProgress();
+          } else if (job && (job.status === "pending" || job.status === "running")) {
+            log(`Provider Hub: ${target.id} install job ${priorJobId} is still ${job.status}; skipping`);
+            continue;
+          } else {
+            // Job completed (or evicted from in-memory queue after restart) and
+            // provider is now absent: preserve the user's removal choice.
+            delete pendingJobs[target.id];
+            provisioned.add(target.id);
+            notifyProgress();
+            log(
+              `Provider Hub: ${target.id} accepted job ${priorJobId} already resolved and provider is absent; not reinstalling`,
+            );
+            continue;
+          }
+        } else {
+          delete pendingJobs[target.id];
+          provisioned.add(target.id);
+          notifyProgress();
+          log(
+            `Provider Hub: ${target.id} had an unresolved prior install and is absent; not reinstalling`,
+          );
+          continue;
+        }
+      }
+
       // Respect explicit user removal: never reinstall a provider the user
       // deliberately removed, whether Bazarr+ still holds a transient "removed"
       // row or has already deleted the row after removal completed.
       if (existing && existing.state === "removed") {
+        delete pendingJobs[target.id];
         provisioned.add(target.id);
+        notifyProgress();
         log(`Provider Hub: ${target.id} was removed by user; preserving choice`);
         continue;
       }
@@ -296,7 +348,9 @@ export async function configureBazarrProviderHub(
       // enabled (enabled === true). If disabled or missing enabled state,
       // skip unattended retry so Bazarr+ cannot auto-enable it on reinstall.
       if (mode === "update" && existing?.state === "failed" && existing.enabled !== true) {
+        delete pendingJobs[target.id];
         provisioned.add(target.id);
+        notifyProgress();
         log(
           `Provider Hub: ${target.id} is failed and not explicitly enabled; skipping unattended retry`,
         );
@@ -312,7 +366,9 @@ export async function configureBazarrProviderHub(
           existing.state === "staged");
 
       if (alreadyInstalled) {
+        delete pendingJobs[target.id];
         provisioned.add(target.id);
+        notifyProgress();
         // In update/reconfigure mode, never re-enable user-disabled providers
         // or touch config. In fresh install mode, only enable if explicitly
         // disabled (fresh 2.8+ boots already seed enabled_providers as enabled).
@@ -344,16 +400,31 @@ export async function configureBazarrProviderHub(
       const res = await postInstallWithConfirm(installBody);
       if (!res.ok) throw new Error(`install returned ${res.status}`);
       const jobId = await extractJobId(res);
-      await waitForInstalled(
-        base,
-        headers,
-        target.id,
-        timeoutMs,
-        intervalMs,
-        jobId,
-        wasPreviouslyFailed,
-      );
+      // Persist accepted job BEFORE polling so a timeout or crash never loses
+      // evidence that Bazarr+ accepted this installation asynchronously.
+      pendingJobs[target.id] = jobId ?? null;
+      notifyProgress();
+      try {
+        await waitForInstalled(
+          base,
+          headers,
+          target.id,
+          timeoutMs,
+          intervalMs,
+          jobId,
+          wasPreviouslyFailed,
+        );
+      } catch (waitErr) {
+        const msg = (waitErr as Error).message ?? "";
+        if (msg.startsWith("install failed:")) {
+          delete pendingJobs[target.id];
+          notifyProgress();
+        }
+        throw waitErr;
+      }
+      delete pendingJobs[target.id];
       provisioned.add(target.id);
+      notifyProgress();
 
       const patch = await fetch(`${base}/api/provider-hub/providers/${target.id}`, {
         method: "PATCH",
@@ -371,7 +442,7 @@ export async function configureBazarrProviderHub(
     }
   }
 
-  return { provisioned: [...provisioned] };
+  return { provisioned: [...provisioned], pendingJobs };
 }
 
 function buildInstallPayload(entry: CatalogEntry | undefined): Record<string, unknown> | null {

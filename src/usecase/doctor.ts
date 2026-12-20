@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { readState } from "../state/store.js";
+import { readStateOrExplain } from "../state/store.js";
 import type { State } from "../state/schema.js";
 import { runPreflight, type CheckResult } from "../platform/preflight.js";
 import { exec } from "../lib/exec.js";
@@ -69,8 +69,9 @@ async function getContainerStatuses(composeFile: string): Promise<ContainerStatu
 }
 
 export function isInstallIncomplete(
-  state: Pick<State, "install_started_at" | "install_completed_at">,
+  state: Pick<State, "install_started_at" | "install_completed_at" | "install_in_progress">,
 ): boolean {
+  if (state.install_in_progress === true) return true;
   if (!state.install_completed_at) return true;
   if (!state.install_started_at) return false;
   const startedMs = Date.parse(state.install_started_at);
@@ -79,7 +80,7 @@ export function isInstallIncomplete(
 }
 
 export async function runDoctor(installDir: string): Promise<void> {
-  const state = readState(installDir);
+  const state = readStateOrExplain(installDir);
   if (!state) {
     throw new Error(`No state.json found in ${installDir}. Run 'arrstack install' first.`);
   }
@@ -87,15 +88,16 @@ export async function runDoctor(installDir: string): Promise<void> {
   let allOk = true;
 
   // A failed install or interrupted reconfigure writes state.json before the
-  // docker steps (with a fresh install_started_at) and never reaches the final
-  // state write. Containers can still be started by hand and answer health
-  // checks while wiring never finished. Surface that here.
+  // docker steps (with install_in_progress: true and a fresh install_started_at)
+  // and never reaches the final state write. Surface that here.
   if (isInstallIncomplete(state)) {
     section("Install state");
     allOk = false;
     const reason = !state.install_completed_at
       ? "state.json has no install_completed_at timestamp"
-      : `reconfigure started (${state.install_started_at}) after last completion (${state.install_completed_at})`;
+      : state.install_in_progress
+        ? `reconfigure started (${state.install_started_at ?? "unknown"}) did not complete`
+        : `reconfigure started (${state.install_started_at}) after last completion (${state.install_completed_at})`;
     fail(
       "Install incomplete",
       reason,

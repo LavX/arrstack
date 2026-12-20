@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync, statSync 
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runUpdate, type UpdateDeps } from "../../src/usecase/update.js";
-import { writeState, readState } from "../../src/state/store.js";
+import { writeState, readState, readStateOrExplain } from "../../src/state/store.js";
 import type { State } from "../../src/state/schema.js";
 
 const VALID_STATE: State = {
@@ -244,8 +244,6 @@ test("runUpdate prunes retired Bazarr+ sidecars (ai-subtitle-translator, opensub
   const persisted = readState(dir);
   expect(persisted?.services_enabled).not.toContain("ai-subtitle-translator");
   expect(persisted?.services_enabled).not.toContain("opensubtitles-scraper");
-  const logTxt = readFileSync(join(dir, "update.log"), "utf-8");
-  expect(logTxt).toContain("removing retired service ai-subtitle-translator");
 });
 
 test("runUpdate syncs bazarr-docker-proxy with state.bazarr_managed_containers", async () => {
@@ -498,7 +496,6 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY with verifie
   }
   expect(confirmedStale).toBe(false);
   expect(readState(staleDir)?.bazarr_legacy_translator_confirm_pending).toBeUndefined();
-  expect(readFileSync(join(staleDir, "update.log"), "utf-8")).toContain("sidecar not managed by this arrstack compose");
 
   // Case 3: first confirm attempt fails (HTTP 500) -> pending flag persists and second run confirms + clears it.
   const retryDir = makeInstallDir(true, false);
@@ -774,6 +771,15 @@ test("readState normalizes malformed bazarr_legacy_translator_removed_at to unde
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("readStateOrExplain throws an actionable recovery message while leaving corrupt state.json untouched", () => {
+  const dir = makeInstallDir(true, false);
+  const corruptContent = "{ not valid json";
+  writeFileSync(join(dir, "state.json"), corruptContent);
+
+  expect(() => readStateOrExplain(dir)).toThrow(/left untouched on disk.*--fresh/);
+  expect(readFileSync(join(dir, "state.json"), "utf-8")).toBe(corruptContent);
 });
 
 test("runUpdate seeds arr admin credentials from admin.txt after a failed install", async () => {

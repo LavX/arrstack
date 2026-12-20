@@ -14,6 +14,7 @@ type Screen = "welcome" | "wizard" | "progress" | "done";
 
 interface AppProps {
   existingState?: State | null;
+  installDir?: string;
 }
 
 interface ProgressRunnerProps {
@@ -51,7 +52,7 @@ function ProgressRunner({ state, adminPassword, onDone }: ProgressRunnerProps) {
   return <ProgressView steps={steps} error={error} />;
 }
 
-export function App({ existingState }: AppProps) {
+export function App({ existingState, installDir }: AppProps) {
   const [screen, setScreen] = useState<Screen>(existingState ? "wizard" : "welcome");
   const [wizardState, setWizardState] = useState<State | null>(null);
   const [adminPassword, setAdminPassword] = useState<string>("");
@@ -83,6 +84,7 @@ export function App({ existingState }: AppProps) {
       {screen === "wizard" && (
         <Form
           initial={existingState}
+          installDir={installDir}
           isReconfigure={existingState != null}
           onSubmit={onWizardSubmit}
           onCancel={onWizardCancel}

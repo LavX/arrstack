@@ -85,6 +85,7 @@ export interface WizardState {
 export function buildStateFromWizard(
   ws: WizardState,
   existing?: Partial<State> | null,
+  installDir?: string,
 ): State {
   const catalog = loadCatalog();
   const enabledIds = ws.services.filter((s) => s.checked).map((s) => s.id);
@@ -166,7 +167,7 @@ export function buildStateFromWizard(
   return {
     schema_version: 1,
     installer_version: VERSION,
-    install_dir: `${process.env.HOME}/arrstack`,
+    install_dir: installDir ?? existing?.install_dir ?? `${process.env.HOME}/arrstack`,
     storage_root: ws.storageRoot,
     extra_paths: extraPaths,
     admin: { username: ws.adminUsername },
@@ -212,6 +213,9 @@ export function buildStateFromWizard(
       : {}),
     ...(existing?.bazarr_providers_provisioned
       ? { bazarr_providers_provisioned: [...existing.bazarr_providers_provisioned] }
+      : {}),
+    ...(existing?.bazarr_providers_pending_jobs
+      ? { bazarr_providers_pending_jobs: { ...existing.bazarr_providers_pending_jobs } }
       : {}),
     ...(existing?.install_completed_at
       ? { install_completed_at: existing.install_completed_at }
@@ -278,7 +282,12 @@ export function safeSystemId(raw: number | undefined): number {
   return raw === undefined || raw === 0 ? 1000 : raw;
 }
 
-export function useWizardState(existingState?: Partial<State> | null) {
+export function useWizardState(
+  existingState?: Partial<State> | null,
+  installDir?: string,
+) {
+  const targetInstallDir =
+    installDir ?? existingState?.install_dir ?? `${process.env.HOME ?? "."}/arrstack`;
   const timezone = detectTimezone();
   // Never default PUID/PGID to 0. Under sudo/as root, getuid()/getgid() return
   // 0, but LinuxServer.io images break when run as root ("usermod: user abc is
@@ -303,8 +312,7 @@ export function useWizardState(existingState?: Partial<State> | null) {
   const [adminPassword, setAdminPassword] = useState(() => {
     // Reuse the password from a prior install/attempt so reconfigure and
     // --resume don't rotate it out from under already-running containers.
-    const dir = existingState?.install_dir ?? `${process.env.HOME ?? "."}/arrstack`;
-    return readExistingAdminPassword(dir) ?? generatePassword();
+    return readExistingAdminPassword(targetInstallDir) ?? generatePassword();
   });
 
   const [detectedGpus, setDetectedGpus] = useState<GpuInfo[]>([]);
@@ -547,7 +555,7 @@ export function useWizardState(existingState?: Partial<State> | null) {
       diskInfo,
       portConflicts,
     };
-    return buildStateFromWizard(ws, existingState);
+    return buildStateFromWizard(ws, existingState, targetInstallDir);
   }
 
   return {

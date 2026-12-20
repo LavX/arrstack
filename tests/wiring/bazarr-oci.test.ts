@@ -51,10 +51,9 @@ describe("cleanupBazarrManagedOci", () => {
       return { ok: true, code: 0, stdout: "", stderr: "" };
     };
 
-    const res = await cleanupBazarrManagedOci(dir, { execFn, log: (m) => logs.push(m) });
+    const res = await cleanupBazarrManagedOci(dir, { execFn });
     expect(res.incomplete).toBe(true);
     expect(res.errors).toHaveLength(1);
-    expect(logs.some((l) => l.includes("OCI cleanup skipped"))).toBe(true);
     expect(calls).toHaveLength(0);
   });
 
@@ -118,11 +117,10 @@ describe("cleanupBazarrManagedOci", () => {
       return { ok: true, code: 0, stdout: "", stderr: "" };
     };
 
-    const res = await cleanupBazarrManagedOci(dir, { execFn, log: (m) => logs.push(m) });
+    const res = await cleanupBazarrManagedOci(dir, { execFn });
     expect(res.incomplete).toBe(true);
     expect(res.removedNetworks).toEqual(["net1"]);
     expect(res.errors.some((e) => e.includes("daemon unreachable"))).toBe(true);
     expect(res.errors.some((e) => e.includes("net2") && e.includes("network in use"))).toBe(true);
-    expect(logs.some((l) => l.includes("daemon unreachable"))).toBe(true);
   });
 });

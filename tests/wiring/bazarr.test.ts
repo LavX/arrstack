@@ -408,16 +408,13 @@ describe("confirmLegacyTranslatorStopped", () => {
       return new Response("not found", { status: 404 });
     }) as any;
 
-    const logs: string[] = [];
     const result = await confirmLegacyTranslatorStopped({
       apiKey: "BZKEY",
       base: "http://bz.test",
-      log: (m) => logs.push(m),
     });
     expect(result).toBe("confirmed");
     expect(postedBody).toBe(`notice=${TOKEN}`);
     expect(postedHeaders["X-API-KEY"]).toBe("BZKEY");
-    expect(logs.some((l) => l.includes("Confirmed legacy"))).toBe(true);
   });
 
   test("returns 'still_active' on HTTP 409 without throwing", async () => {

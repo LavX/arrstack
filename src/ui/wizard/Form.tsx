@@ -17,6 +17,7 @@ import { generatePassword } from "../../lib/random.js";
 
 export interface FormProps {
   initial?: Partial<State> | null;
+  installDir?: string;
   isReconfigure: boolean;
   onSubmit: (state: State, adminPassword: string) => void;
   onCancel?: () => void;
@@ -73,8 +74,8 @@ function sectionFieldCount(
 
 const SECTION_COUNT = 9;
 
-export function Form({ initial, isReconfigure, onSubmit, onCancel }: FormProps) {
-  const ws = useWizardState(initial ?? undefined);
+export function Form({ initial, installDir, isReconfigure, onSubmit, onCancel }: FormProps) {
+  const ws = useWizardState(initial ?? undefined, installDir);
 
   const [activeSectionIndex, setActiveSectionIndex] = useState(0);
   const [activeFieldIndex, setActiveFieldIndex] = useState(0);

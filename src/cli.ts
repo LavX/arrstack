@@ -4,7 +4,7 @@ import { VERSION } from "./version.js";
 import { render } from "ink";
 import React from "react";
 import { App } from "./ui/App.js";
-import { readState, adminTxtGuardMessage } from "./state/store.js";
+import { readStateOrExplain, adminTxtGuardMessage } from "./state/store.js";
 import { runDoctor } from "./usecase/doctor.js";
 import { runUpdate } from "./usecase/update.js";
 import { runResume } from "./usecase/resume.js";
@@ -90,8 +90,18 @@ program
       return;
     }
 
-    const existing = opts.fresh ? null : readState(installDir);
-    const { waitUntilExit } = render(React.createElement(App, { existingState: existing }));
+    let existing: ReturnType<typeof readStateOrExplain> = null;
+    if (!opts.fresh) {
+      try {
+        existing = readStateOrExplain(installDir);
+      } catch (err: any) {
+        console.error(`\n${err?.message ?? String(err)}\n`);
+        process.exit(1);
+      }
+    }
+    const { waitUntilExit } = render(
+      React.createElement(App, { existingState: existing, installDir }),
+    );
     await waitUntilExit();
   });
 
@@ -170,8 +180,16 @@ program
 program.action(async () => {
   const installDir = `${process.env.HOME}/arrstack`;
   guardAdminTxtReadable(installDir);
-  const existing = readState(installDir);
-  const { waitUntilExit } = render(React.createElement(App, { existingState: existing }));
+  let existing: ReturnType<typeof readStateOrExplain> = null;
+  try {
+    existing = readStateOrExplain(installDir);
+  } catch (err: any) {
+    console.error(`\n${err?.message ?? String(err)}\n`);
+    process.exit(1);
+  }
+  const { waitUntilExit } = render(
+    React.createElement(App, { existingState: existing, installDir }),
+  );
   await waitUntilExit();
 });
 

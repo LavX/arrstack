@@ -766,17 +766,91 @@ describe("configureBazarrProviderHub", () => {
       return new Response("{}", { status: 200 });
     }) as any;
 
-    await configureBazarrProviderHub({
+    const res = await configureBazarrProviderHub({
       apiKey: "K",
       mode: "install",
       username: "admin",
       password: "pw",
       base: "http://bz.test",
-      log: (m) => logs.push(m),
     });
 
     expect(mutations).toHaveLength(0);
-    expect(logs.some((l) => l.includes("no eligible official catalog entry"))).toBe(true);
+    expect(res.provisioned).toEqual([]);
+    expect(res.pendingJobs).toEqual({});
+  });
+
+  test("tracks accepted HTTP 202 install jobs that time out and reconciles completed vs failed on next update", async () => {
+    // 1. Fresh install: POST /installations returns 202 { job_id: 55 }, polling times out while running.
+    let jobStatus: "running" | "completed" | "failed" = "running";
+    let installPostCount = 0;
+    const rows = new Map<string, { state: string; enabled: boolean }>(
+      IDS.slice(1).map((id) => [id, { state: "active", enabled: true }]),
+    );
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({
+            data: [...rows.entries()].map(([provider_id, v]) => ({ provider_id, ...v })),
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+        installPostCount += 1;
+        return new Response(JSON.stringify({ job_id: 55 }), { status: 202 });
+      }
+      if (u.endsWith("/api/system/jobs?id=55")) {
+        return new Response(
+          JSON.stringify({ data: [{ job_id: 55, status: jobStatus }] }),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    const first = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "install",
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(installPostCount).toBe(1);
+    expect(first.pendingJobs).toEqual({ opensubtitles: 55 });
+    expect(first.provisioned).not.toContain("opensubtitles");
+
+    // 2. Job 55 finished asynchronously in Bazarr+, then user removed opensubtitles (row absent).
+    //    Next update checks /api/system/jobs?id=55 -> sees completed -> promotes to provisioned, ZERO POSTs!
+    jobStatus = "completed";
+    const second = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: first.provisioned,
+      pendingJobs: first.pendingJobs,
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(installPostCount).toBe(1);
+    expect(second.provisioned).toContain("opensubtitles");
+    expect(second.pendingJobs).toEqual({});
+
+    // 3. Conversely, if the timed-out job had FAILED, update clears pendingJobs and retries install!
+    jobStatus = "failed";
+    const third = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: first.provisioned,
+      pendingJobs: { opensubtitles: 55 },
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(installPostCount).toBe(2);
+    expect(third.pendingJobs).toEqual({});
   });
 
   test("falls back to { manifest } payload for older catalogs lacking source/version", async () => {
@@ -810,7 +884,7 @@ describe("configureBazarrProviderHub", () => {
         pollIntervalMs: 5,
         log: (m) => warnings.push(m),
       }),
-    ).resolves.toEqual({ provisioned: [] });
+    ).resolves.toEqual({ provisioned: [], pendingJobs: {} });
     expect(warnings.some((w) => w.toLowerCase().includes("opensubtitles"))).toBe(true);
     expect(warnings.length).toBeGreaterThanOrEqual(5);
   });

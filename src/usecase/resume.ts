@@ -1,4 +1,4 @@
-import { readState, readAdminCredentials } from "../state/store.js";
+import { readStateOrExplain, readAdminCredentials } from "../state/store.js";
 import { runInstall, type InstallResult, type StepUpdate } from "./install.js";
 import { VERSION } from "../version.js";
 
@@ -30,7 +30,7 @@ export async function runResume(
   installDir: string,
   opts: RunResumeOptions = {},
 ): Promise<InstallResult> {
-  const state = readState(installDir);
+  const state = readStateOrExplain(installDir);
   if (!state) {
     throw new Error(`No state.json found in ${installDir}. Run 'arrstack install' first.`);
   }

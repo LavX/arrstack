@@ -10,7 +10,7 @@ import {
   rmSync,
 } from "node:fs";
 import { join } from "node:path";
-import { readState, writeState, readAdminCredentials } from "../state/store.js";
+import { readStateOrExplain, writeState, readAdminCredentials } from "../state/store.js";
 import { reconcileServices } from "../state/reconcile.js";
 import { exec } from "../lib/exec.js";
 import { getServicesByIds } from "../catalog/index.js";
@@ -64,7 +64,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     throw new Error(`no arrstack install found at ${installDir}`);
   }
 
-  const state = readState(installDir);
+  const state = readStateOrExplain(installDir);
   if (!state) {
     throw new Error(`No state.json found in ${installDir}. Run 'arrstack install' first.`);
   }
@@ -328,29 +328,44 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       logAndEcho("[update] Provider Hub: ensuring default subtitle providers");
       const creds = readAdminCredentials(installDir);
       const bazarrApiKey = activeState.api_keys["bazarr"] ?? "";
+      const persistHubState = (
+        provisioned: string[],
+        pendingJobs: Record<string, number | null>,
+      ): void => {
+        const prevList = activeState.bazarr_providers_provisioned ?? [];
+        const prevJobs = activeState.bazarr_providers_pending_jobs ?? {};
+        const listChanged =
+          activeState.bazarr_providers_provisioned === undefined ||
+          provisioned.length !== prevList.length ||
+          provisioned.some((id, i) => prevList[i] !== id);
+        const jobsChanged = JSON.stringify(pendingJobs) !== JSON.stringify(prevJobs);
+        if (!listChanged && !jobsChanged) return;
+        const { bazarr_providers_pending_jobs: _oldJobs, ...rest } = activeState;
+        activeState = {
+          ...rest,
+          bazarr_providers_provisioned: provisioned,
+          ...(Object.keys(pendingJobs).length > 0
+            ? { bazarr_providers_pending_jobs: pendingJobs }
+            : {}),
+        };
+        writeState(installDir, {
+          ...activeState,
+          last_updated_at: new Date().toISOString(),
+        });
+      };
+
       try {
         const hubRes = await configureBazarrProviderHub({
           apiKey: bazarrApiKey,
           mode: "update",
           previouslyProvisioned: activeState.bazarr_providers_provisioned,
+          pendingJobs: activeState.bazarr_providers_pending_jobs,
+          onProgress: (p) => persistHubState(p.provisioned, p.pendingJobs),
           username: creds?.username ?? activeState.admin.username,
           password: creds?.password,
           log: (m) => logAndEcho(`[update]   ${m}`),
         });
-        const prevList = activeState.bazarr_providers_provisioned ?? [];
-        const changedList =
-          hubRes.provisioned.length !== prevList.length ||
-          hubRes.provisioned.some((id, i) => prevList[i] !== id);
-        if (changedList) {
-          activeState = {
-            ...activeState,
-            bazarr_providers_provisioned: hubRes.provisioned,
-          };
-          writeState(installDir, {
-            ...activeState,
-            last_updated_at: new Date().toISOString(),
-          });
-        }
+        persistHubState(hubRes.provisioned, hubRes.pendingJobs);
       } catch (err) {
         logAndEcho(`[update]   Provider Hub wiring skipped: ${(err as Error).message}`);
       }

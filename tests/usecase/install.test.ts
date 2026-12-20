@@ -937,8 +937,9 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
 
     // 2. Reconfigure of a previously completed install fails at pull ->
     //    install_started_at > install_completed_at so doctor STILL flags incomplete!
+    const { install_in_progress: _inProg, ...baseFresh } = stFreshFail;
     const completedState: State = {
-      ...stFreshFail,
+      ...baseFresh,
       install_started_at: "2026-11-30T23:55:00.000Z",
       install_completed_at: "2026-12-01T00:00:00.000Z",
     };
@@ -960,10 +961,94 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
 
     const stReconfigFail = readState(installDir)!;
     expect(stReconfigFail.install_completed_at).toBe("2026-12-01T00:00:00.000Z");
+    expect(stReconfigFail.install_in_progress).toBe(true);
     expect(isInstallIncomplete(stReconfigFail)).toBe(true);
+
+    // Even if the wall clock stepped backwards (install_started_at < install_completed_at),
+    // install_in_progress: true still reports incomplete!
+    expect(
+      isInstallIncomplete({
+        install_started_at: "2026-11-01T00:00:00.000Z",
+        install_completed_at: "2026-12-01T00:00:00.000Z",
+        install_in_progress: true,
+      }),
+    ).toBe(true);
   });
 
-  test("runInstall recovers on-disk completion/migration/provisioned fields when input State omits them and persists Hub history immediately", async () => {
+  test("runInstall persists newly provisioned Hub provider ID immediately before downstream steps (survives qBittorrent failure)", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
+    dirs.push(installDir, storageDir);
+
+    // Fresh install: Step 8b writes bazarr_providers_provisioned: [].
+    const installedIds: string[] = [];
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) return new Response(JSON.stringify([]), { status: 200 });
+      if (u.includes("/api/system/languages")) return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
+      if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) {
+        return new Response(
+          JSON.stringify({
+            entries: [
+              { source: "official", provider_id: "opensubtitles", version: "1.0.0", trusted: true },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({
+            data: installedIds.map((id) => ({ provider_id: id, state: "active", enabled: true })),
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+        const parsed = JSON.parse(String(init.body));
+        installedIds.push(parsed.provider_id);
+        return new Response(JSON.stringify({ job_id: 33 }), { status: 202 });
+      }
+      if (u.endsWith("/api/system/jobs?id=33")) {
+        return new Response(JSON.stringify({ data: [{ job_id: 33, status: "completed" }] }), { status: 200 });
+      }
+      if (u.includes("/api/v2/auth/login")) {
+        // Return "Fails." so configureQbit throws the specific qBittorrent login error immediately.
+        return new Response("Fails.", { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    await expect(
+      runInstall(
+        makeState(installDir, storageDir, {
+          services_enabled: ["bazarr", "qbittorrent"],
+          bazarr_providers_provisioned: undefined,
+        }),
+        "AdminPass123!",
+        () => {},
+        {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        },
+      ),
+    ).rejects.toThrow(/qBittorrent login failed/);
+
+    // Step 15 never ran, yet immediate post-Hub persistence saved the newly installed ID!
+    const saved = readState(installDir)!;
+    expect(installedIds).toEqual(["opensubtitles"]);
+    expect(saved.bazarr_providers_provisioned).toEqual(["opensubtitles"]);
+    expect(saved.install_in_progress).toBe(true);
+  });
+
+  test("runInstall recovers all four on-disk historical fields when input State omits them", async () => {
     const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
     const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
     dirs.push(installDir, storageDir);
@@ -1005,51 +1090,43 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           { status: 200 },
         );
       }
-      if (u.includes("/api/v2/auth/login")) {
-        // Fail qBittorrent wiring AFTER Hub succeeds to prove Hub history persisted immediately!
-        return new Response("qbit down", { status: 500 });
-      }
       if (init.method === "POST" || init.method === "PATCH") hubMutations += 1;
       return new Response("{}", { status: 200 });
     }) as any;
 
-    // Pass a fresh State missing all four historical fields, plus qbittorrent so install aborts AFTER Hub.
-    await expect(
-      runInstall(
-        makeState(installDir, storageDir, {
-          services_enabled: ["bazarr", "qbittorrent"],
-          install_completed_at: undefined,
-          bazarr_providers_provisioned: undefined,
-          bazarr_legacy_translator_confirm_pending: undefined,
-          bazarr_legacy_translator_removed_at: undefined,
-        }),
-        "AdminPass123!",
-        () => {},
-        {
-          now: () => fixedNow,
-          getHostIpFn: async () => "127.0.0.1",
-          waitForHealthFn: async () => {},
-          legacyConfirmTimeoutMs: 20,
-          legacyConfirmIntervalMs: 5,
-          bazarrPingWaitMs: 20,
-          execFn: async (cmd) => {
-            const argv = Array.isArray(cmd) ? cmd : [cmd];
-            if (argv.includes("ps") && argv.includes("bazarr")) {
-              return { ok: true, code: 0, stdout: "bz-cid\n", stderr: "" };
-            }
-            if (argv[1] === "inspect") {
-              // StartedAt BEFORE removed_at -> pending flag & removed_at stay preserved.
-              return { ok: true, code: 0, stdout: "2026-12-20T13:50:00.000Z\n", stderr: "" };
-            }
-            return { ok: true, code: 0, stdout: "", stderr: "" };
-          },
+    await runInstall(
+      makeState(installDir, storageDir, {
+        services_enabled: ["bazarr"],
+        install_completed_at: undefined,
+        bazarr_providers_provisioned: undefined,
+        bazarr_legacy_translator_confirm_pending: undefined,
+        bazarr_legacy_translator_removed_at: undefined,
+      }),
+      "AdminPass123!",
+      () => {},
+      {
+        now: () => fixedNow,
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        execFn: async (cmd) => {
+          const argv = Array.isArray(cmd) ? cmd : [cmd];
+          if (argv.includes("ps") && argv.includes("bazarr")) {
+            return { ok: true, code: 0, stdout: "bz-cid\n", stderr: "" };
+          }
+          if (argv[1] === "inspect") {
+            return { ok: true, code: 0, stdout: "2026-12-20T13:50:00.000Z\n", stderr: "" };
+          }
+          return { ok: true, code: 0, stdout: "", stderr: "" };
         },
-      ),
-    ).rejects.toThrow();
+      },
+    );
 
     expect(hubMutations).toBe(0);
     const saved = readState(installDir)!;
-    expect(saved.install_completed_at).toBe("2026-12-19T00:00:00.000Z");
+    expect(saved.install_in_progress).toBeUndefined();
     expect(saved.bazarr_providers_provisioned).toEqual(["opensubtitles", "addic7ed"]);
     expect(saved.bazarr_legacy_translator_confirm_pending).toBe(true);
     expect(saved.bazarr_legacy_translator_removed_at).toBe("2026-12-20T13:59:00.000Z");

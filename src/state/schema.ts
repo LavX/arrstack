@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-const StrictIsoDatetime = z.string().datetime();
+export const StrictIsoDatetime = z.string().datetime({ offset: true });
 
 export const StateSchema = z.object({
   schema_version: z.literal(1),
@@ -82,6 +82,11 @@ export const StateSchema = z.object({
   // removal completes, so update/reconfigure uses this list to avoid
   // silently reinstalling providers the user deliberately removed.
   bazarr_providers_provisioned: z.array(z.string()).optional(),
+  // Accepted HTTP 202 Subtitle Hub install jobs whose polling timed out before
+  // reaching a terminal state; reconciled on the next update/reconfigure via
+  // GET /api/system/jobs?id=<jobId> so completed-then-removed providers are
+  // never reinstalled while failed jobs can still be retried.
+  bazarr_providers_pending_jobs: z.record(z.string(), z.number().int().nullable()).optional(),
   api_keys: z.record(z.string(), z.string()),
   // Long-lived generated secrets that are NOT service API keys but must still
   // survive reconfigure/resume. Rotating the Flask secret would invalidate all
@@ -95,6 +100,9 @@ export const StateSchema = z.object({
     .default({}),
   install_started_at: z.string().datetime().optional(),
   install_completed_at: z.string().datetime().optional(),
+  // Set by Step 8b / mid-install snapshots and cleared only by the final state
+  // write, so doctor detects interrupted reconfigures even across backward clock steps.
+  install_in_progress: z.boolean().optional(),
   last_updated_at: z.string().datetime().optional(),
 });
 

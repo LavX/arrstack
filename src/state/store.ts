@@ -14,6 +14,23 @@ export function readState(installDir: string): State | null {
   return StateSchema.parse(data);
 }
 
+// Guarded entry-point loader: preserves a corrupt or unreadable state.json on
+// disk untouched and throws an actionable recovery error instead of a raw
+// SyntaxError/ZodError stack trace.
+export function readStateOrExplain(installDir: string): State | null {
+  const statePath = join(installDir, STATE_FILE);
+  try {
+    return readState(installDir);
+  } catch (err: any) {
+    const detail = err?.message ?? String(err);
+    throw new Error(
+      `Cannot load ${statePath} (${detail}). ` +
+        `The existing file was left untouched on disk. ` +
+        `Repair or back up ${statePath}, or re-run with 'arrstack install --fresh --install-dir ${installDir}' to start clean.`,
+    );
+  }
+}
+
 /**
  * True when admin.txt exists but cannot be read. This happens when a prior
  * `sudo arrstack install` left it owned by root and a later non-sudo run hits

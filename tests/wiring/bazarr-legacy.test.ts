@@ -137,11 +137,17 @@ describe("legacy translator container ownership verification", () => {
     };
     expect(await canClearLegacyConfirmOnNone(dir, undefined, removedAtMs + 600_000, trackingExec)).toBe(false);
     expect(await canClearLegacyConfirmOnNone(dir, "not-a-date", removedAtMs + 600_000, trackingExec)).toBe(false);
-    // Parseable non-ISO strings (which Date.parse accepts) must also fail closed!
+    // Parseable non-ISO strings and invalid calendar dates must fail closed!
     expect(await canClearLegacyConfirmOnNone(dir, "0", removedAtMs + 600_000, trackingExec)).toBe(false);
     expect(await canClearLegacyConfirmOnNone(dir, "2025", removedAtMs + 600_000, trackingExec)).toBe(false);
     expect(await canClearLegacyConfirmOnNone(dir, "1/1/1970", removedAtMs + 600_000, trackingExec)).toBe(false);
+    expect(await canClearLegacyConfirmOnNone(dir, "2025-02-31T00:00:00Z", removedAtMs + 600_000, trackingExec)).toBe(false);
     expect(inspectCalls).toBe(0);
+
+    // Offset-qualified ISO datetime is accepted by the shared Zod validator.
+    expect(
+      await canClearLegacyConfirmOnNone(dir, "2026-12-20T14:00:00+02:00", removedAtMs + 330_000, trackingExec),
+    ).toBe(true);
 
     // 329,999 ms elapsed with StartedAt before removal -> keeps pending.
     expect(await canClearLegacyConfirmOnNone(dir, removedAtIso, removedAtMs + 329_999, trackingExec)).toBe(false);

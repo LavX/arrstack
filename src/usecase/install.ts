@@ -320,6 +320,15 @@ export async function runInstall(
           ],
         }
       : {}),
+    ...(state.bazarr_providers_pending_jobs ?? diskState?.bazarr_providers_pending_jobs
+      ? {
+          bazarr_providers_pending_jobs: {
+            ...(state.bazarr_providers_pending_jobs ??
+              diskState?.bazarr_providers_pending_jobs ??
+              {}),
+          },
+        }
+      : {}),
     ...(state.bazarr_legacy_translator_confirm_pending ??
     diskState?.bazarr_legacy_translator_confirm_pending
       ? { bazarr_legacy_translator_confirm_pending: true }
@@ -340,6 +349,9 @@ export async function runInstall(
   let bazarrProvidersProvisioned: string[] | undefined = effectiveState.bazarr_providers_provisioned
     ? [...effectiveState.bazarr_providers_provisioned]
     : undefined;
+  let bazarrProvidersPendingJobs: Record<string, number | null> = {
+    ...(effectiveState.bazarr_providers_pending_jobs ?? {}),
+  };
   const isLegacyPreHistoryBazarr = () =>
     Boolean(effectiveState.install_completed_at && bazarrConfigMerged);
 
@@ -347,8 +359,8 @@ export async function runInstall(
 
   // Mutable install-time state
   const apiKeys: Record<string, string> = { ...state.api_keys };
-  // Captured once so the pre-docker snapshot and the final state agree on it.
-  const installStartedAt = new Date().toISOString();
+  // Captured once from the injected clock so snapshots and tests stay consistent.
+  const installStartedAt = new Date(d.now()).toISOString();
   let bcryptPassword = "";
   let pbkdf2Hash = "";
   let bazarrHash = "";
@@ -656,8 +668,11 @@ export async function runInstall(
       bazarr_legacy_translator_confirm_pending: _prevPending,
       bazarr_legacy_translator_removed_at: _prevRemovedAt,
       bazarr_providers_provisioned: _prevProv,
+      bazarr_providers_pending_jobs: _prevJobs,
+      install_in_progress: _prevInProg,
       ...baseState
     } = effectiveState;
+    const hasPendingJobs = Object.keys(bazarrProvidersPendingJobs).length > 0;
     writeState(installDir, {
       ...baseState,
       ...(legacyConfirmPending ? { bazarr_legacy_translator_confirm_pending: true } : {}),
@@ -667,9 +682,11 @@ export async function runInstall(
       ...(bazarrProvidersProvisioned !== undefined
         ? { bazarr_providers_provisioned: bazarrProvidersProvisioned }
         : {}),
+      ...(hasPendingJobs ? { bazarr_providers_pending_jobs: bazarrProvidersPendingJobs } : {}),
       api_keys: apiKeys,
       secrets,
       install_started_at: installStartedAt,
+      install_in_progress: true,
     });
   };
 
@@ -936,27 +953,42 @@ export async function runInstall(
   if (has("bazarr")) {
     const hubMode =
       Boolean(effectiveState.install_completed_at) || bazarrConfigMerged ? "update" : "install";
-    // Apply the legacy 5-provider baseline ONLY when upgrading a pre-existing
-    // Bazarr instance (install_completed_at + existing config.yaml merged);
-    // brand-new Bazarr instances already initialized bazarrProvidersProvisioned = [].
-    const previouslyProvisioned =
-      bazarrProvidersProvisioned ?? (isLegacyPreHistoryBazarr() ? undefined : []);
+    // Step 8b already initialized bazarrProvidersProvisioned to [] for any
+    // brand-new Bazarr, leaving it undefined only for legacy pre-history upgrades.
+    const previouslyProvisioned = bazarrProvidersProvisioned;
     await runStep("Installing Bazarr subtitle providers (Provider Hub)", onStep, log, async () => {
+      let hubCompleted = false;
       try {
         const hubRes = await configureBazarrProviderHub({
           apiKey: apiKeys["bazarr"] ?? "",
           mode: hubMode,
           previouslyProvisioned,
+          pendingJobs: bazarrProvidersPendingJobs,
+          onProgress: (progress) => {
+            bazarrProvidersProvisioned = progress.provisioned;
+            bazarrProvidersPendingJobs = progress.pendingJobs;
+            try {
+              persistSnapshotState();
+            } catch (writeErr) {
+              log.warn("state-write", `could not persist Hub progress: ${(writeErr as Error).message}`);
+            }
+          },
           username: effectiveState.admin.username,
           password: adminPassword,
           log: (m) => log.info("provider-hub", m),
         });
         bazarrProvidersProvisioned = hubRes.provisioned;
-        // Persist provisioned history immediately so a failure in a later
-        // wiring step (qBittorrent, Sonarr/Radarr, Jellyseerr) never loses it.
-        persistSnapshotState();
+        bazarrProvidersPendingJobs = hubRes.pendingJobs;
+        hubCompleted = true;
       } catch (err) {
         log.warn("provider-hub", `skipped: ${(err as Error).message}`);
+      }
+      if (hubCompleted) {
+        try {
+          persistSnapshotState();
+        } catch (writeErr) {
+          log.warn("state-write", `could not persist Hub state: ${(writeErr as Error).message}`);
+        }
       }
     });
   }
@@ -1118,8 +1150,12 @@ export async function runInstall(
     const {
       bazarr_legacy_translator_confirm_pending: _prevPending,
       bazarr_legacy_translator_removed_at: _prevRemovedAt,
+      bazarr_providers_pending_jobs: _prevJobs,
+      install_in_progress: _prevInProg,
       ...baseState
     } = effectiveState;
+    const hasPendingJobs = Object.keys(bazarrProvidersPendingJobs).length > 0;
+    const completedAt = new Date(d.now()).toISOString();
     const finalState: State = {
       ...baseState,
       ...(legacyConfirmPending ? { bazarr_legacy_translator_confirm_pending: true } : {}),
@@ -1129,11 +1165,12 @@ export async function runInstall(
       ...(bazarrProvidersProvisioned !== undefined
         ? { bazarr_providers_provisioned: bazarrProvidersProvisioned }
         : {}),
+      ...(hasPendingJobs ? { bazarr_providers_pending_jobs: bazarrProvidersPendingJobs } : {}),
       api_keys: apiKeys,
       secrets,
       install_started_at: installStartedAt,
-      install_completed_at: new Date().toISOString(),
-      last_updated_at: new Date().toISOString(),
+      install_completed_at: completedAt,
+      last_updated_at: completedAt,
     };
     writeState(installDir, finalState);
   });

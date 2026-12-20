@@ -1,5 +1,6 @@
 import { existsSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { StrictIsoDatetime } from "../state/schema.js";
 import { exec, type ExecResult } from "../lib/exec.js";
 
 export type LegacyExecFn = (
@@ -183,15 +184,9 @@ export async function getBazarrContainerStartedAtMs(
 // (WATCH_SECONDS = 300). Only treat an uninterrupted "none" window as final
 // when Bazarr+ started at or after sidecar removal OR >5.5 minutes have passed.
 const LEGACY_DRAIN_WATCH_CLEAR_MS = 330_000;
-const STRICT_ISO_DATETIME_RE =
-  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 export function isValidIsoTimestamp(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    STRICT_ISO_DATETIME_RE.test(value) &&
-    Number.isFinite(Date.parse(value))
-  );
+  return StrictIsoDatetime.safeParse(value).success;
 }
 
 export async function canClearLegacyConfirmOnNone(

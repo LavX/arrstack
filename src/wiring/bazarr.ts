@@ -487,7 +487,7 @@ export async function findLegacyTranslatorNotice(
       throw new Error("GET /api/system/announcements returned a malformed announcement row");
     }
     const row = raw as Record<string, unknown>;
-    if (typeof row.text !== "string" || row.text.trim().length === 0) {
+    if (typeof row.text !== "string") {
       throw new Error("GET /api/system/announcements returned a row without valid text");
     }
     if (
@@ -498,6 +498,11 @@ export async function findLegacyTranslatorNotice(
       throw new Error("GET /api/system/announcements returned a row with invalid action type");
     }
     if (row.action === "confirm_legacy_translator_stopped") {
+      if (row.text.trim().length === 0) {
+        throw new Error(
+          "GET /api/system/announcements returned confirm_legacy_translator_stopped with empty text",
+        );
+      }
       if (typeof row.action_token !== "string" || !ACTION_TOKEN_HEX_RE.test(row.action_token)) {
         throw new Error(
           "GET /api/system/announcements returned confirm_legacy_translator_stopped with invalid action_token",
@@ -590,7 +595,7 @@ export async function confirmLegacyTranslatorStopped(
     signal: AbortSignal.timeout(Math.max(1, postTimeoutMs)),
   });
 
-  if (res.status === 204 || res.ok) {
+  if (res.status === 204) {
     log("Confirmed legacy ai-subtitle-translator sidecar stopped; in-process AI translation resumed");
     return "confirmed";
   }

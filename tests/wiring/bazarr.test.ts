@@ -374,9 +374,9 @@ describe("confirmLegacyTranslatorStopped", () => {
 
   const TOKEN = "0123456789abcdef0123456789abcdef";
 
-  test("returns 'none' when no legacy translator announcement is present", async () => {
+  test("returns 'none' when no legacy translator announcement is present (including remote rows with empty string text)", async () => {
     globalThis.fetch = (async () =>
-      new Response(JSON.stringify({ data: [{ text: "Other notice" }] }), { status: 200 })) as any;
+      new Response(JSON.stringify({ data: [{ text: "Other notice" }, { text: "" }] }), { status: 200 })) as any;
     const result = await confirmLegacyTranslatorStopped({ apiKey: "K", base: "http://bz.test" });
     expect(result).toBe("none");
   });
@@ -556,6 +556,7 @@ describe("confirmLegacyTranslatorStopped", () => {
       [{ action: 123 }],
       [{ text: "Notice", action: 123 }],
       [{ text: "AI paused", action: "confirm_legacy_translator_stopped" }],
+      [{ text: "   ", action: "confirm_legacy_translator_stopped", action_token: TOKEN }],
       [{ text: "AI paused", action: "confirm_legacy_translator_stopped", action_token: "not-a-valid-32-char-hex-token!!!" }],
       [null],
       // Mixed payload: a valid confirmation notice followed by a malformed object MUST still reject!
@@ -572,8 +573,27 @@ describe("confirmLegacyTranslatorStopped", () => {
           pollTimeoutMs: 40,
           pollIntervalMs: 5,
         }),
-      ).rejects.toThrow(/invalid action_token|malformed announcement row|without valid text|invalid action type/);
+      ).rejects.toThrow(/invalid action_token|malformed announcement row|without valid text|invalid action type|empty text/);
     }
+  });
+
+  test("rejects unexpected HTTP 200 on confirmation POST (requires exact HTTP 204)", async () => {
+    globalThis.fetch = (async (url: any) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/announcements")) {
+        return new Response(
+          JSON.stringify({
+            data: [{ text: "AI paused", action: "confirm_legacy_translator_stopped", action_token: TOKEN }],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("unexpected ok", { status: 200 });
+    }) as any;
+
+    await expect(
+      confirmLegacyTranslatorStopped({ apiKey: "K", base: "http://bz.test" }),
+    ).rejects.toThrow(/HTTP 200/);
   });
 
   test("enforces the total deadline through the confirmation POST (aborts delayed POST)", async () => {

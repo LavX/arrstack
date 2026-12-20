@@ -11,6 +11,8 @@ import {
   type StepUpdate,
 } from "../../src/usecase/install.js";
 import { readState } from "../../src/state/store.js";
+import { buildStateFromWizard, type WizardState } from "../../src/ui/wizard/useWizardState.js";
+import { runUpdate } from "../../src/usecase/update.js";
 import type { State } from "../../src/state/schema.js";
 
 // Import the unexported runStep via a local re-implementation for isolation
@@ -689,5 +691,222 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     await expect(
       runInstall(makeState(installDir, storageDir), "AdminPass123!", () => {}, deps),
     ).rejects.toThrow(/3 consecutive HTTP 401/);
+  });
+
+  test("wizard-to-install reconfigure of a completed legacy install preserves absent removed providers (ZERO POST/PATCH)", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
+    dirs.push(installDir, storageDir);
+
+    // Existing Bazarr config.yaml from a completed main-era install (no bazarr_providers_provisioned).
+    const bzCfgDir = join(installDir, "config", "bazarr", "config");
+    mkdirSync(bzCfgDir, { recursive: true });
+    writeFileSync(join(bzCfgDir, "config.yaml"), "auth:\n  apikey: legacy-key\n  type: form\n", { mode: 0o600 });
+
+    const legacyState = makeState(installDir, storageDir, {
+      install_completed_at: "2026-12-01T00:00:00.000Z",
+      bazarr_providers_provisioned: undefined,
+      api_keys: { bazarr: "legacy-key" },
+    });
+
+    // Build reconfigure state through the REAL wizard state builder.
+    const ws: WizardState = {
+      storageRoot: storageDir,
+      extraPaths: "",
+      services: [{ id: "bazarr", name: "Bazarr+", checked: true }],
+      adminUsername: "admin",
+      timezone: "UTC",
+      puid: legacyState.puid,
+      pgid: legacyState.pgid,
+      gpuVendor: "none",
+      detectedGpus: [],
+      remoteMode: "none",
+      remoteDomain: "",
+      remoteToken: "",
+      localDnsEnabled: false,
+      localDnsTld: "local",
+      localDnsInstallDnsmasq: false,
+      vpnMode: "none",
+      vpnProvider: "mullvad",
+      vpnPrivateKey: "",
+      vpnAddresses: "",
+      vpnCountries: "",
+      vpnEndpointIp: "",
+      vpnEndpointPort: "",
+      vpnServerPublicKey: "",
+      subtitleLanguages: "en",
+      bazarrManagedContainers: false,
+    };
+    const wizardBuilt: State = {
+      ...buildStateFromWizard(ws, legacyState),
+      install_dir: installDir,
+    };
+    expect(wizardBuilt.install_completed_at).toBe("2026-12-01T00:00:00.000Z");
+
+    let hubMutations = 0;
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) return new Response(JSON.stringify([]), { status: 200 });
+      if (u.includes("/api/system/languages")) return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
+      if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) {
+        return new Response(
+          JSON.stringify({
+            entries: [{ source: "official", provider_id: "addic7ed", version: "1.0.0", trusted: true }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/providers")) {
+        // User removed addic7ed before reconfiguring (row deleted).
+        return new Response(
+          JSON.stringify({ data: [{ provider_id: "opensubtitles", state: "active", enabled: true }] }),
+          { status: 200 },
+        );
+      }
+      if (init.method === "POST" || init.method === "PATCH") hubMutations += 1;
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    await runInstall(wizardBuilt, "AdminPass123!", () => {}, {
+      getHostIpFn: async () => "127.0.0.1",
+      waitForHealthFn: async () => {},
+      legacyConfirmTimeoutMs: 20,
+      legacyConfirmIntervalMs: 5,
+      bazarrPingWaitMs: 20,
+      execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+    });
+
+    expect(hubMutations).toBe(0);
+    expect(readState(installDir)?.bazarr_providers_provisioned).toContain("addic7ed");
+  });
+
+  test("fresh install transient Provider Hub failure persists empty [] history so next arrstack update recovers and installs defaults", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
+    dirs.push(installDir, storageDir);
+
+    let catalogDown = true;
+    const installedIds: string[] = [];
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) return new Response(JSON.stringify([]), { status: 200 });
+      if (u.includes("/api/system/languages")) return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
+      if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) {
+        if (catalogDown) return new Response("not ready", { status: 404 });
+        return new Response(
+          JSON.stringify({
+            entries: [{ source: "official", provider_id: "opensubtitles", version: "1.0.0", trusted: true }],
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({
+            data: installedIds.map((id) => ({ provider_id: id, state: "active", enabled: true })),
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+        const parsed = JSON.parse(String(init.body));
+        installedIds.push(parsed.provider_id);
+        return new Response(JSON.stringify({ job_id: 11 }), { status: 202 });
+      }
+      if (u.endsWith("/api/system/jobs?id=11")) {
+        return new Response(JSON.stringify({ data: [{ job_id: 11, status: "completed" }] }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    // Fresh install with Hub catalog temporarily returning 503.
+    await runInstall(
+      makeState(installDir, storageDir, { bazarr_providers_provisioned: undefined }),
+      "AdminPass123!",
+      () => {},
+      {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      },
+    );
+    expect(readState(installDir)?.bazarr_providers_provisioned).toEqual([]);
+
+    // Next update sees explicit [] history (NOT legacy undefined) and installs opensubtitles!
+    catalogDown = false;
+    const origLog = console.log;
+    const origWrite = process.stdout.write.bind(process.stdout);
+    console.log = () => {};
+    process.stdout.write = () => true;
+    try {
+      await runUpdate(installDir, {
+        runStreaming: async () => ({ ok: true, code: 0 }),
+        captureImages: async () => new Map(),
+        pruneImages: async () => ({ ok: true, message: "" }),
+        checkHealth: async () => true,
+        seedArrAdmin: async () => "exists",
+        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        now: Date.now,
+      });
+    } finally {
+      console.log = origLog;
+      process.stdout.write = origWrite;
+    }
+
+    expect(installedIds).toEqual(["opensubtitles"]);
+    expect(readState(installDir)?.bazarr_providers_provisioned).toEqual(["opensubtitles"]);
+  });
+
+  test("runInstall persists verified legacy removal evidence even when docker compose up fails partially", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-inst-"));
+    const storageDir = mkdtempSync(join(tmpdir(), "arrstack-store-"));
+    dirs.push(installDir, storageDir);
+
+    let clockMs = Date.parse("2026-12-20T12:00:00.000Z");
+    let upAttempted = false;
+    await expect(
+      runInstall(
+        makeState(installDir, storageDir, {
+          services_enabled: ["bazarr", "ai-subtitle-translator"],
+        }),
+        "AdminPass123!",
+        () => {},
+        {
+          now: () => clockMs,
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            if (argv.includes("up")) {
+              clockMs = Date.parse("2026-12-20T12:00:45.000Z");
+              upAttempted = true;
+              return { ok: false, code: 1, stdout: "", stderr: "another container failed" };
+            }
+            if (argv[1] === "ps" && argv.includes("label=com.docker.compose.service=ai-subtitle-translator") && !upAttempted) {
+              return { ok: true, code: 0, stdout: `old-ctr\tarrstack\tai-subtitle-translator\t${installDir}\n`, stderr: "" };
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        },
+      ),
+    ).rejects.toThrow(/docker compose up failed/);
+
+    const st = readState(installDir)!;
+    expect(st.bazarr_legacy_translator_confirm_pending).toBe(true);
+    expect(st.bazarr_legacy_translator_removed_at).toBe("2026-12-20T12:00:45.000Z");
   });
 });

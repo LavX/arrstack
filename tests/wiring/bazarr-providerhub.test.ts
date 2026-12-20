@@ -577,6 +577,50 @@ describe("configureBazarrProviderHub", () => {
     }
   });
 
+  test("update mode DOES retry a failed provider when enabled === true", async () => {
+    let jobPolls = 0;
+    const providerStates = new Map<string, { state: string; enabled: boolean }>(
+      IDS.slice(1).map((id) => [id, { state: "active", enabled: true }]),
+    );
+    providerStates.set("opensubtitles", { state: "failed", enabled: true });
+
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({
+            data: [...providerStates.entries()].map(([provider_id, v]) => ({ provider_id, ...v })),
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+        return new Response(JSON.stringify({ job_id: 202 }), { status: 202 });
+      }
+      if (u.endsWith("/api/system/jobs?id=202")) {
+        jobPolls += 1;
+        providerStates.set("opensubtitles", { state: "active", enabled: true });
+        return new Response(JSON.stringify({ data: [{ job_id: 202, status: "completed" }] }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    const res = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: IDS,
+      base: "http://bz.test",
+      pollTimeoutMs: 1000,
+      pollIntervalMs: 5,
+    });
+
+    expect(jobPolls).toBe(1);
+    expect(providerStates.get("opensubtitles")).toEqual({ state: "active", enabled: true });
+    expect(res.provisioned).toContain("opensubtitles");
+  });
+
   test("update mode without prior provisioning history preserves absent defaults (legacy migration baseline) with ZERO mutations", async () => {
     let mutations = 0;
     globalThis.fetch = (async (url: any, init: any = {}) => {

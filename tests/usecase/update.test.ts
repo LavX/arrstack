@@ -702,6 +702,78 @@ test("runUpdate persists verified legacy removal evidence even when docker compo
   expect(st.bazarr_legacy_translator_removed_at).toBe("2026-12-20T12:00:00.000Z");
 });
 
+test("readState normalizes malformed bazarr_legacy_translator_removed_at to undefined while preserving pending flag, and delayed removal stamps post-verification time", async () => {
+  const dir = makeInstallDir(true, false);
+  // Write raw JSON containing a malformed removed_at string alongside pending=true.
+  const rawState = {
+    ...VALID_STATE,
+    install_dir: dir,
+    services_enabled: ["bazarr", "ai-subtitle-translator"],
+    api_keys: { bazarr: "BZKEY" },
+    bazarr_legacy_translator_confirm_pending: true,
+    bazarr_legacy_translator_removed_at: "not-a-valid-timestamp",
+  };
+  writeFileSync(join(dir, "state.json"), JSON.stringify(rawState, null, 2));
+
+  // readState must NOT abort on the malformed timestamp and must preserve pending=true.
+  const loaded = readState(dir);
+  expect(loaded).not.toBeNull();
+  expect(loaded!.bazarr_legacy_translator_confirm_pending).toBe(true);
+  expect(loaded!.bazarr_legacy_translator_removed_at).toBeUndefined();
+
+  // Delayed removal during a slow compose up with an intervening Bazarr restart:
+  // clock advances from T+0s (start of up) to T+60s (after removal verification).
+  // Intervening Bazarr restart at T+30s MUST NOT satisfy StartedAt >= removedAt (T+60s)!
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: any) => {
+    const u = String(url);
+    if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+    if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  }) as any;
+
+  try {
+    let clockMs = Date.parse("2026-12-20T12:00:00.000Z");
+    let upRan = false;
+    const { deps } = makeDeps({
+      now: () => clockMs,
+      runStreaming: async (argv) => {
+        if (argv.includes("up")) {
+          // Simulate slow compose up finishing at T+60s.
+          clockMs = Date.parse("2026-12-20T12:01:00.000Z");
+          upRan = true;
+        }
+        return { ok: true, code: 0 };
+      },
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
+        if (argv[1] === "ps" && argv.includes("label=com.docker.compose.service=ai-subtitle-translator") && !upRan) {
+          return { ok: true, code: 0, stdout: `ctr-slow\tarrstack\tai-subtitle-translator\t${dir}\n`, stderr: "" };
+        }
+        if (argv.includes("ps") && argv.includes("bazarr")) {
+          return { ok: true, code: 0, stdout: "bz-cid\n", stderr: "" };
+        }
+        if (argv[1] === "inspect") {
+          // Bazarr restarted at T+30s (BEFORE removal verified at T+60s) -> must NOT clear!
+          return { ok: true, code: 0, stdout: "2026-12-20T12:00:30.000Z\n", stderr: "" };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+
+    await silently(() => runUpdate(dir, deps));
+    const after = readState(dir)!;
+    expect(after.bazarr_legacy_translator_confirm_pending).toBe(true);
+    expect(after.bazarr_legacy_translator_removed_at).toBe("2026-12-20T12:01:00.000Z");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 test("runUpdate seeds arr admin credentials from admin.txt after a failed install", async () => {
   // Regression for #6: an install that aborts at docker compose pull leaves the
   // arr containers running with no user in SQLite, so the admin.txt password is

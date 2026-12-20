@@ -137,7 +137,6 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       );
     }
     let deployed = false;
-    let upStartedAtIso = new Date(d.now()).toISOString();
 
     let reconciled!: ReturnType<typeof reconcileServices>;
     try {
@@ -180,7 +179,6 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       }
 
       const upStart = d.now();
-      upStartedAtIso = new Date(upStart).toISOString();
       logAndEcho("[update] docker compose up -d --remove-orphans");
       const up = await d.runStreaming(
         ["docker", "compose", "-f", composeFile, "up", "-d", "--remove-orphans"],
@@ -195,6 +193,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
         // owned ai-subtitle-translator orphan before another service failed.
         // Persist verified removal evidence onto the pre-update state before
         // rolling back compose/Caddyfile so automatic confirmation is not lost.
+        // Stamp the timestamp immediately AFTER verification succeeds.
         if (preLegacy.ok && preLegacy.containerIds.length > 0) {
           const removedBeforeFail = await verifyLegacyTranslatorContainersRemoved(
             installDir,
@@ -205,7 +204,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
             writeState(installDir, {
               ...state,
               bazarr_legacy_translator_confirm_pending: true,
-              bazarr_legacy_translator_removed_at: upStartedAtIso,
+              bazarr_legacy_translator_removed_at: new Date(d.now()).toISOString(),
             });
           }
         }
@@ -263,7 +262,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     let legacyConfirmPending =
       Boolean(activeState.bazarr_legacy_translator_confirm_pending) || removedOwnedLegacy;
     let legacyRemovedAtIso = removedOwnedLegacy
-      ? upStartedAtIso
+      ? new Date(d.now()).toISOString()
       : activeState.bazarr_legacy_translator_removed_at;
     // Never fail open on a persisted pending flag lacking a removal timestamp:
     // stamp a conservative observation time so the normal grace period applies.

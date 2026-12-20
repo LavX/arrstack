@@ -7,6 +7,7 @@ import {
   assertInstallRootUnchanged,
   ensureStackStopped,
   findMediaPurgeConflict,
+  findMountedPurgeConflict,
   hasPinnedOciOwnerId,
   ociOwnerIdPath,
   pinInstallRoot,
@@ -68,6 +69,10 @@ export async function runUninstall(
       ]);
       if (mediaConflict) {
         throw new Error(`Cannot proceed with uninstall --purge: ${mediaConflict}`);
+      }
+      const mountConflict = findMountedPurgeConflict(installDir);
+      if (mountConflict) {
+        throw new Error(`Cannot proceed with uninstall --purge: ${mountConflict}`);
       }
     }
 

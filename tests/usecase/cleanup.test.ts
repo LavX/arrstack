@@ -18,6 +18,7 @@ import {
   assertNoForeignProjectContainers,
   ensureStackStopped,
   findMediaPurgeConflict,
+  findMountedPurgeConflict,
   purgeInstallDir,
   purgeInstallDirDetailed,
   resetInstallDirForFresh,
@@ -1442,4 +1443,39 @@ test("assertNoForeignProjectContainers covers config failure, ps failure, malfor
       ),
     ).resolves.toBeUndefined();
   }
+});
+
+test("findMountedPurgeConflict and purgeInstallDirDetailed refuse and stop at mount boundaries (including same-filesystem bind mounts and spaces)", async () => {
+  const root = makeTempDir("arrstack-mount-guard-");
+  const stackDir = join(root, "My Stack");
+  mkdirSync(join(stackDir, "config", "mounted-sub"), { recursive: true });
+  writeFileSync(join(stackDir, "config", "mounted-sub", "keep.txt"), "external-bind-data");
+  writeFileSync(join(stackDir, "config", "normal.txt"), "removable");
+
+  // 1. Pre-flight mountinfo check catches octal-escaped space paths (\040) under config/
+  const escapedTarget = join(stackDir, "config", "mounted-sub").replace(/ /g, "\\040");
+  const fakeMountInfo = `101 45 0:37 /ext ${escapedTarget} rw,relatime - ext4 /dev/sda1 rw\n`;
+  expect(findMountedPurgeConflict(stackDir, fakeMountInfo)).toContain("mounted path");
+  expect(findMountedPurgeConflict(stackDir, "45 1 0:37 /root / rw - ext4 /dev/sda1 rw\n")).toBeNull();
+
+  // purgeInstallDirDetailed aborts BEFORE deleting anything when mountinfo reports a nested mount
+  await expect(
+    purgeInstallDirDetailed(stackDir, { mountInfoText: fakeMountInfo }),
+  ).rejects.toThrow(/mounted path/);
+  expect(existsSync(join(stackDir, "config", "normal.txt"))).toBe(true);
+  expect(existsSync(join(stackDir, "config", "mounted-sub", "keep.txt"))).toBe(true);
+
+  // 2. Even if a same-filesystem bind mount appears concurrently after preflight,
+  //    per-FD mount ID comparison stops traversal and preserves mounted-sub intact.
+  const mountedLogical = join(stackDir, "config", "mounted-sub");
+  const res = await purgeInstallDirDetailed(stackDir, {
+    mountInfoText: "45 1 0:37 /root / rw - ext4 /dev/sda1 rw\n",
+    getFdMountId: (_fd, logicalPath) => (logicalPath === mountedLogical ? 999 : 45),
+  });
+  expect(res.partial).toBe(true);
+  expect(res.preserved).toContain(mountedLogical);
+  expect(existsSync(join(stackDir, "config", "normal.txt"))).toBe(false);
+  expect(readFileSync(join(stackDir, "config", "mounted-sub", "keep.txt"), "utf-8")).toBe(
+    "external-bind-data",
+  );
 });

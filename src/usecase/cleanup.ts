@@ -6,6 +6,7 @@ import {
   lstatSync,
   openSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmdirSync,
   statSync,
@@ -376,6 +377,16 @@ export interface PurgeOptions {
    * regression tests).
    */
   onBeforeRemoveChild?: (logicalPath: string) => void;
+  /**
+   * Optional override for `/proc/self/mountinfo` contents (for deterministic unit
+   * tests of mount-boundary detection).
+   */
+  mountInfoText?: string;
+  /**
+   * Optional override for resolving a directory FD's Linux mount ID (for
+   * deterministic unit tests of same-filesystem bind-mount traversal guards).
+   */
+  getFdMountId?: (fd: number, logicalPath: string) => number | null;
 }
 
 export interface PurgeDetailedResult {
@@ -424,11 +435,87 @@ function pathExistsNoFollow(p: string): boolean {
  * mode 000 or owned by root) and never follows a symlink along the preserved
  * chain. Returns `true` if any descendant was preserved (kept or unremovable).
  */
+function decodeMountinfoPath(raw: string): string {
+  return raw.replace(/\\([0-7]{3})/g, (_, oct: string) =>
+    String.fromCharCode(parseInt(oct, 8)),
+  );
+}
+
+/**
+ * Inspect Linux `/proc/self/mountinfo` to detect any mounted filesystem or
+ * same-filesystem bind mount at or beneath any purge target in `installDir`.
+ * Returns a human-readable refusal message when a mount intersects a purge
+ * target (or when mount info cannot be verified on Linux), or `null` if safe.
+ */
+export function findMountedPurgeConflict(
+  installDir: string,
+  mountInfoText?: string,
+): string | null {
+  let rawMountInfo: string;
+  if (mountInfoText !== undefined) {
+    rawMountInfo = mountInfoText;
+  } else {
+    if (process.platform !== "linux") return null;
+    try {
+      rawMountInfo = readFileSync("/proc/self/mountinfo", "utf-8");
+    } catch (err: any) {
+      return `could not inspect /proc/self/mountinfo to verify no mounts exist beneath purge targets (${err?.message ?? String(err)})`;
+    }
+  }
+
+  const canon = canonicalizePathStrict(installDir);
+  if (!canon.ok) {
+    return canon.error;
+  }
+
+  const rootVariants = new Set<string>([canon.path, resolve(installDir)]);
+  const purgeTargets: string[] = [];
+  for (const root of rootVariants) {
+    for (const entry of PURGE_ENTRIES) {
+      purgeTargets.push(join(root, entry));
+    }
+  }
+
+  for (const rawLine of rawMountInfo.split("\n")) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const fields = line.split(" ");
+    if (fields.length < 5) continue;
+    const mountPoint = decodeMountinfoPath(fields[4]);
+    for (const target of purgeTargets) {
+      if (mountPoint === target || mountPoint.startsWith(`${target}/`)) {
+        return (
+          `mounted path '${mountPoint}' is at or beneath purge target '${target}'. ` +
+          `Unmount external mounts before running '--fresh' or 'uninstall --purge'.`
+        );
+      }
+    }
+  }
+  return null;
+}
+
+export function readFdMountId(fd: number): number | null {
+  try {
+    const info = readFileSync(`/proc/self/fdinfo/${fd}`, "utf-8");
+    const m = info.match(/^mnt_id:\s*(\d+)$/m);
+    return m ? Number(m[1]) : null;
+  } catch {
+    return null;
+  }
+}
+
+interface MountGuardContext {
+  rootDev: number;
+  rootMountId: number | null;
+  getFdMountId: (fd: number, logicalPath: string) => number | null;
+}
+
 function removeDirContentsPinned(
   dirFd: number,
   logicalDirPath: string,
   keepSegments: readonly string[] | null,
   preserved: string[],
+  mountGuard: MountGuardContext,
   onBeforeRemoveChild?: (logicalPath: string) => void,
 ): boolean {
   let entries: string[];
@@ -452,6 +539,7 @@ function removeDirContentsPinned(
         join(logicalDirPath, child),
         childKeep,
         preserved,
+        mountGuard,
         onBeforeRemoveChild,
       )
     ) {
@@ -463,10 +551,12 @@ function removeDirContentsPinned(
 
 /**
  * Remove child `name` under pinned directory FD `parentFd` without ever
- * resolving symlinks or re-walking string paths from the root.
+ * resolving symlinks, crossing mount boundaries (including same-filesystem
+ * bind mounts via Linux `mnt_id`), or re-walking string paths from the root.
  *
- * Returns `true` if `name` (or any descendant) was preserved (kept or failed to
- * delete, such as root-owned Caddy EACCES), `false` if `name` is gone.
+ * Returns `true` if `name` (or any descendant) was preserved (kept, crossed a
+ * mount boundary, or failed to delete, such as root-owned Caddy EACCES),
+ * `false` if `name` is gone.
  */
 function removeEntryPinned(
   parentFd: number,
@@ -474,6 +564,7 @@ function removeEntryPinned(
   logicalPath: string,
   keepSegments: readonly string[] | null,
   preserved: string[],
+  mountGuard: MountGuardContext,
   onBeforeRemoveChild?: (logicalPath: string) => void,
 ): boolean {
   onBeforeRemoveChild?.(logicalPath);
@@ -534,11 +625,31 @@ function removeEntryPinned(
 
   let anyPreserved = false;
   try {
+    // Stop at mount boundaries (both cross-filesystem via dev and same-filesystem
+    // bind mounts via Linux fdinfo mnt_id) so external mounted data is never deleted.
+    let childDev: number;
+    try {
+      childDev = fstatSync(dirFd).dev;
+    } catch {
+      preserved.push(logicalPath);
+      return true;
+    }
+    const childMountId = mountGuard.getFdMountId(dirFd, logicalPath);
+    if (
+      childDev !== mountGuard.rootDev ||
+      (mountGuard.rootMountId !== null &&
+        (childMountId === null || childMountId !== mountGuard.rootMountId))
+    ) {
+      preserved.push(logicalPath);
+      return true;
+    }
+
     anyPreserved = removeDirContentsPinned(
       dirFd,
       logicalPath,
       keepSegments,
       preserved,
+      mountGuard,
       onBeforeRemoveChild,
     );
   } finally {
@@ -660,6 +771,11 @@ export async function purgeInstallDirDetailed(
 ): Promise<PurgeDetailedResult> {
   const absInstallDir = resolve(installDir);
 
+  const mountConflict = findMountedPurgeConflict(installDir, opts.mountInfoText);
+  if (mountConflict) {
+    throw new Error(`Cannot safely purge ${installDir}: ${mountConflict}`);
+  }
+
   const removed: string[] = [];
   const preserved: string[] = [];
   let partial = false;
@@ -697,6 +813,16 @@ export async function purgeInstallDirDetailed(
       );
     }
 
+    const rootDev = fstatSync(rootFd).dev;
+    const getFdMountId = opts.getFdMountId ?? ((fd: number) => readFdMountId(fd));
+    const rootMountId = getFdMountId(rootFd, absInstallDir);
+    if (process.platform === "linux" && rootMountId === null) {
+      throw new Error(
+        `Cannot safely purge ${installDir}: could not read Linux mount ID from /proc/self/fdinfo/${rootFd}.`,
+      );
+    }
+    const mountGuard: MountGuardContext = { rootDev, rootMountId, getFdMountId };
+
     const shouldKeepInPlace =
       Boolean(opts.preserveOciOwnerId) &&
       pathExistsNoFollow(`/proc/self/fd/${rootFd}/config/bazarr/provider_hub/oci_owner_id`);
@@ -716,6 +842,7 @@ export async function purgeInstallDirDetailed(
         absTarget,
         keepSegs,
         preserved,
+        mountGuard,
         opts.onBeforeRemoveChild,
       );
       if (kept) {
@@ -1134,6 +1261,11 @@ export async function resetInstallDirForFresh(
       if (mediaConflict) {
         throw new Error(`Cannot continue fresh install: ${mediaConflict}`);
       }
+    }
+
+    const mountConflict = findMountedPurgeConflict(installDir);
+    if (mountConflict) {
+      throw new Error(`Cannot continue fresh install: ${mountConflict}`);
     }
 
     // Preflight the OCI owner path chain BEFORE stopping containers or deleting

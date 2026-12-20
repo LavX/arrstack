@@ -19,8 +19,8 @@ When something is wrong enough that re-running the wizard is the fastest fix. Th
 Media under `storage_root` (default `~/arrstack/data/`) and `extra_paths` is preserved; the installer refuses to install or purge if any configured media path falls inside a purge target such as `<install-dir>/config/` or `<install-dir>/caddy/`. You delete media yourself, deliberately, with `rm`.
 
 **Partial purge and bind-mount notes:**
-- If Bazarr+ managed OCI cleanup was incomplete (for example, Docker was unreachable), `config/bazarr/provider_hub/oci_owner_id` is preserved in place so orphan cleanup can still be run later, and any root-owned unreadable entries (such as Caddy state) are reported as partial-purge leftovers rather than aborting.
-- Recursive purge removes all contents inside `<install-dir>/config/`, including contents mounted into service directories via host bind mounts (`mount --bind`). Unmount any external bind-mounted config directories before running `--fresh` or `uninstall --purge`.
+- If Bazarr+ managed OCI cleanup was incomplete (for example, Docker was unreachable), `config/bazarr/provider_hub/oci_owner_id` is preserved in place so orphan cleanup can still be run later, and any root-owned unreadable entries (such as Caddy config files) are reported as partial-purge leftovers (`arrstack install --fresh` aborts on partial purges rather than launching the wizard over leftover files).
+- Recursive purge checks `/proc/self/mountinfo` and Linux per-FD mount IDs and refuses to run or traverse across mount boundaries (including same-filesystem bind mounts) at or beneath `<install-dir>/config/` or `<install-dir>/caddy/`. Unmount any external bind-mounted config directories before running `--fresh` or `uninstall --purge`.
 
 ---
 
@@ -130,7 +130,7 @@ The installer never deletes your media directory for you. If you want to wipe th
       exit 1
     fi
   done <<< "$EXTRA_PATHS"
-  NESTED_MOUNTS=$(findmnt -rn -o TARGET | awk -v p="$REAL_STORAGE/" 'index($0, p) == 1')
+  NESTED_MOUNTS=$(findmnt -J -l -o TARGET | jq -r --arg p "$REAL_STORAGE/" '.. | objects | .target? // empty | select(startswith($p))')
   if [[ -n "$NESTED_MOUNTS" ]]; then
     echo "Refusing full wipe: nested mount(s) found under $REAL_STORAGE:" >&2
     printf '%s\n' "$NESTED_MOUNTS" >&2
@@ -152,9 +152,14 @@ The installer never deletes your media directory for you. If you want to wipe th
     exit 1
   fi
 
-  # 5. Delete the verified primary media root (if $REAL_STORAGE is itself a mount point, clear
-  #    its contents instead of attempting to remove the mount point directory; nested mounts
-  #    were already rejected in step 1b)
+  # 5. Re-check nested mounts immediately before deletion, then delete the verified primary media root
+  #    (if $REAL_STORAGE is itself a mount point, clear its contents instead of attempting to rmdir it)
+  NESTED_MOUNTS=$(findmnt -J -l -o TARGET | jq -r --arg p "$REAL_STORAGE/" '.. | objects | .target? // empty | select(startswith($p))')
+  if [[ -n "$NESTED_MOUNTS" ]]; then
+    echo "Refusing full wipe: nested mount(s) appeared under $REAL_STORAGE:" >&2
+    printf '%s\n' "$NESTED_MOUNTS" >&2
+    exit 1
+  fi
   if mountpoint -q -- "$REAL_STORAGE"; then
     find "$REAL_STORAGE" -mindepth 1 -maxdepth 1 -xdev -exec rm -rf --one-file-system -- {} +
   else

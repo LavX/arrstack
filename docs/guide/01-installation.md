@@ -78,6 +78,7 @@ arrstack doctor           Health check existing install
 arrstack update           Pull latest images and restart
 arrstack show-password    Print admin credentials
 arrstack logs <service>   Tail logs for a single service
+arrstack validate-state <path>  Validate a state.json file (or '-' for stdin) against StateSchema
 arrstack uninstall        Remove containers and optionally data
 ```
 

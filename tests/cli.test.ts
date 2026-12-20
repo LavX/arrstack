@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { spawnSync } from "bun";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, symlinkSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -156,7 +156,7 @@ test("CLI fails cleanly when HOME is unset or relative without --install-dir, wh
   }
 });
 
-test("validate-state validates JSON files and stdin ('-') against StateSchema and rejects invalid/symlink inputs", () => {
+test("validate-state validates JSON files and stdin ('-') against StateSchema", () => {
   const dir = mkdtempSync(join(tmpdir(), "arrstack-cli-validate-"));
   try {
     const validState = {
@@ -213,6 +213,52 @@ test("validate-state validates JSON files and stdin ('-') against StateSchema an
       stdin: Buffer.from(JSON.stringify({ storage_root: "/mnt/media" })),
     });
     expect(incomplete.exitCode).toBe(1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("validate-state rejects unsafe media paths, malformed JSON, symlinks, directories, and FIFOs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "arrstack-cli-validate-edge-"));
+  try {
+    const validState = {
+      schema_version: 1,
+      installer_version: "1.2.3",
+      install_dir: "/home/user/arrstack",
+      storage_root: "/home/user/arrstack/data",
+      extra_paths: [],
+      admin: { username: "admin" },
+      services_enabled: ["sonarr"],
+      gpu: { vendor: "none" },
+      remote_access: { mode: "none" },
+      local_dns: { enabled: true, tld: "local", install_dnsmasq: true },
+      vpn: { enabled: false },
+      timezone: "UTC",
+      puid: 1000,
+      pgid: 1000,
+      subtitle_languages: ["en"],
+      api_keys: {},
+      secrets: {},
+    };
+    const validPath = join(dir, "state.json");
+    writeFileSync(validPath, JSON.stringify(validState));
+
+    // Unsafe media paths (tilde, '$', ':', edge whitespace, nested inside config/) fail
+    for (const badPatch of [
+      { storage_root: "~/arrstack/data" },
+      { storage_root: "/srv/$MEDIA/data" },
+      { storage_root: "/srv/disk:1/data" },
+      { storage_root: " /srv/media" },
+      { storage_root: "/home/user/arrstack/config/media" },
+      { extra_paths: ["/srv/disk:2/movies"] },
+    ]) {
+      const badPathRes = spawnSync(["bun", "run", cliPath, "validate-state", "-"], {
+        cwd: repoRoot,
+        stdin: Buffer.from(JSON.stringify({ ...validState, ...badPatch })),
+      });
+      expect(badPathRes.exitCode).toBe(1);
+      expect(badPathRes.stderr.toString()).toContain("Invalid state.json");
+    }
 
     // Symlink target is rejected (O_NOFOLLOW)
     const linkPath = join(dir, "link-state.json");
@@ -220,7 +266,54 @@ test("validate-state validates JSON files and stdin ('-') against StateSchema an
     const linkRes = runCli("validate-state", linkPath);
     expect(linkRes.exitCode).toBe(1);
     expect(linkRes.stderr).toContain("Invalid state.json");
+
+    // Malformed JSON and directories fail cleanly
+    const badJson = spawnSync(["bun", "run", cliPath, "validate-state", "-"], {
+      cwd: repoRoot,
+      stdin: Buffer.from("{not-json"),
+    });
+    expect(badJson.exitCode).toBe(1);
+    expect(badJson.stderr.toString()).toContain("Invalid state.json");
+
+    const dirRes = runCli("validate-state", dir);
+    expect(dirRes.exitCode).toBe(1);
+    expect(dirRes.stderr).toContain("not a regular file");
+
+    // FIFO (named pipe) without a writer must fail cleanly without hanging (O_NONBLOCK)
+    const fifoPath = join(dir, "state.fifo");
+    const mkfifoRes = spawnSync(["mkfifo", fifoPath]);
+    if (mkfifoRes.exitCode === 0) {
+      const fifoRes = spawnSync(["bun", "run", cliPath, "validate-state", fifoPath], {
+        cwd: repoRoot,
+        timeout: 3000,
+      });
+      expect(fifoRes.exitCode).toBe(1);
+      expect(fifoRes.stderr.toString()).toContain("not a regular file");
+    }
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("install --fresh aborts with exit 1 when purge is partial instead of launching the wizard", () => {
+  const dir = mkdtempSync(join(tmpdir(), "arrstack-cli-partial-"));
+  const lockedSubdir = join(dir, "config", "locked");
+  try {
+    mkdirSync(lockedSubdir, { recursive: true });
+    writeFileSync(join(lockedSubdir, "db.sqlite"), "keep");
+    chmodSync(lockedSubdir, 0o500);
+
+    // No docker-compose.yml and no state.json, so resetInstallDirForFresh skips Docker
+    // and attempts to purge config/ directly, hitting EACCES on locked/db.sqlite.
+    const res = runCli("install", "--fresh", "--install-dir", dir);
+    expect(res.exitCode).toBe(1);
+    expect(res.stderr).toContain("Fresh install aborted after partial purge");
+  } finally {
+    try {
+      chmodSync(lockedSubdir, 0o700);
+    } catch {
+      /* ignore */
+    }
     rmSync(dir, { recursive: true, force: true });
   }
 });

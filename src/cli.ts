@@ -13,7 +13,9 @@ import { showPassword } from "./usecase/show-password.js";
 import { runUninstall } from "./usecase/uninstall.js";
 import { tailLogs } from "./usecase/logs.js";
 import {
+  findMediaPurgeConflict,
   resetInstallDirForFresh,
+  validateAbsoluteMediaPaths,
   validateInstallDirPath,
   validateInstallFlags,
 } from "./usecase/cleanup.js";
@@ -94,7 +96,18 @@ program
     const installDir = resolveValidatedInstallDir(opts.installDir);
     if (opts.fresh) {
       try {
-        await resetInstallDirForFresh(installDir);
+        const purgeResult = await resetInstallDirForFresh(installDir);
+        if (purgeResult.partial) {
+          const details =
+            purgeResult.preserved.length > 0
+              ? purgeResult.preserved.join(", ")
+              : "one or more previous install files";
+          const hint = purgeResult.ownerIdPreserved
+            ? "Bazarr+ OCI cleanup was incomplete (oci_owner_id preserved) and/or leftover files could not be removed. Resolve them before re-running 'arrstack install --fresh'."
+            : "Leftover unreadable files or mount boundaries prevented a clean purge. Remove or unmount them before re-running 'arrstack install --fresh'.";
+          console.error(`\nError: Fresh install aborted after partial purge (${details}). ${hint}\n`);
+          process.exit(1);
+        }
       } catch (err: any) {
         console.error(`\nError: ${err?.message ?? String(err)}\n`);
         process.exit(1);
@@ -251,6 +264,22 @@ program
           .map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`)
           .join("; ");
         console.error(`Invalid state.json: ${issues}`);
+        process.exit(1);
+      }
+      const installDirErr = validateInstallDirPath(result.data.install_dir);
+      if (installDirErr) {
+        console.error(`Invalid state.json: ${installDirErr}`);
+        process.exit(1);
+      }
+      const mediaPaths = [result.data.storage_root, ...(result.data.extra_paths ?? [])];
+      const mediaErr = validateAbsoluteMediaPaths(mediaPaths);
+      if (mediaErr) {
+        console.error(`Invalid state.json: ${mediaErr}`);
+        process.exit(1);
+      }
+      const conflictErr = findMediaPurgeConflict(result.data.install_dir, mediaPaths);
+      if (conflictErr) {
+        console.error(`Invalid state.json: ${conflictErr}`);
         process.exit(1);
       }
       console.log("OK");

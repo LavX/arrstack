@@ -19,28 +19,41 @@ Your media library is irreplaceable to you. Your configs took an hour of tuning 
   TMP=""
 )
 
-# Media: rsync to a separate disk, nightly (verify backup mount and source files BEFORE --delete;
-# add `mountpoint -q /path/to/source` if your media also lives on a separate mount)
+# Media: rsync to a separate disk, nightly (verify backup mount, per-library source files,
+# and a --max-delete cap BEFORE deleting anything; add `mountpoint -q` for each separate source mount)
 (
-  set -Eeuo pipefail
+  set -euo pipefail
   trap 'echo "Media backup aborted at line $LINENO" >&2' ERR
+  SRC="$HOME/arrstack/data/media"
+  DST="/mnt/backup/media"
   mountpoint -q /mnt/backup
-  SRC_FILE=$(find ~/arrstack/data/media -type f -print -quit)
-  [[ -n "$SRC_FILE" ]] || { echo "Refusing rsync --delete: no files found under ~/arrstack/data/media" >&2; exit 1; }
-  rsync -aAX --delete ~/arrstack/data/media/ /mnt/backup/media/
+  SRC_FILE=$(find "$SRC" \( -type d ! -readable -prune \) -o -type f -print -quit)
+  [[ -n "$SRC_FILE" ]] || { echo "Refusing rsync --delete: no files found under $SRC" >&2; exit 1; }
+  for sub in tv movies music; do
+    if [[ -d "$DST/$sub" ]] && [[ -n "$(find "$DST/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)" ]]; then
+      SUB_FILE=$(find "$SRC/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)
+      [[ -n "$SUB_FILE" ]] || { echo "Refusing rsync --delete: $SRC/$sub has no files (unmounted?)" >&2; exit 1; }
+    fi
+  done
+  rsync -aAX --delete --max-delete=50 "$SRC/" "$DST/"
 )
 
 # Restore on a NEW box (same user/UID; if UID or username differs, see "New host, lift and shift" below;
-# for the same host, see "Same host, rebuild from backup" below)
+# for the same host, see "Same host, rebuild from backup" below; requires an arrstack release with `validate-state`)
 (
-  set -Eeuo pipefail
+  set -euo pipefail
   trap 'echo "Restore aborted at line $LINENO" >&2' ERR
   ARCHIVE="arrstack-configs-YYYY-MM-DD.tar.gz"
-  command -v arrstack >/dev/null 2>&1 || curl -fsSL https://lavx.github.io/arrstack/install.sh | bash -s -- --version
-  if [[ -e "$HOME/arrstack/docker-compose.yml" ]]; then
-    echo "Refusing restore: $HOME/arrstack already has an install; use 'Same host, rebuild from backup'." >&2
-    exit 1
-  fi
+  HELP=$(arrstack --help 2>/dev/null || true)
+  [[ "$HELP" == *validate-state* ]] || curl -fsSL https://lavx.github.io/arrstack/install.sh | bash -s -- --version
+  HELP=$(arrstack --help 2>/dev/null || true)
+  [[ "$HELP" == *validate-state* ]] || { echo "arrstack on PATH is too old (missing validate-state); upgrade it first." >&2; exit 1; }
+  for existing in docker-compose.yml state.json admin.txt config .env Caddyfile; do
+    if [[ -e "$HOME/arrstack/$existing" || -L "$HOME/arrstack/$existing" ]]; then
+      echo "Refusing restore: $HOME/arrstack/$existing already exists; use 'Same host, rebuild from backup'." >&2
+      exit 1
+    fi
+  done
   sudo tar -tzf "$ARCHIVE" arrstack/state.json arrstack/admin.txt arrstack/config >/dev/null
   sudo tar -xOzf "$ARCHIVE" arrstack/state.json | arrstack validate-state - >/dev/null
   ADMIN_TXT=$(sudo tar -xOzf "$ARCHIVE" arrstack/admin.txt)
@@ -53,7 +66,7 @@ Your media library is irreplaceable to you. Your configs took an hour of tuning 
   rsync -aAX /mnt/backup/media/ "$STORAGE_ROOT/media/"
   test -d "$STORAGE_ROOT"
   test -d "$STORAGE_ROOT/media"
-  MEDIA_FILE=$(find "$STORAGE_ROOT/media" -type f -print -quit)
+  MEDIA_FILE=$(find "$STORAGE_ROOT/media" \( -type d ! -readable -prune \) -o -type f -print -quit)
   [[ -n "$MEDIA_FILE" ]] || {
     echo "Refusing restore: no files found under $STORAGE_ROOT/media (if intentionally empty, touch $STORAGE_ROOT/media/.arrstack-media first)" >&2
     exit 1
@@ -62,8 +75,11 @@ Your media library is irreplaceable to you. Your configs took an hour of tuning 
   while IFS= read -r extra; do
     [[ -z "$extra" ]] && continue
     test -d "$extra"
-    EXTRA_FILE=$(find "$extra" -type f -print -quit)
-    [[ -n "$EXTRA_FILE" ]] || { echo "Refusing restore: no files found under extra_path $extra" >&2; exit 1; }
+    EXTRA_FILE=$(find "$extra" \( -type d ! -readable -prune \) -o -type f -print -quit)
+    [[ -n "$EXTRA_FILE" ]] || {
+      echo "Refusing restore: no files found under extra_path $extra (if intentionally empty, touch $extra/.arrstack-media first)" >&2
+      exit 1
+    }
   done <<< "$EXTRA_PATHS"
   arrstack install --resume --yes    # recreate compose/containers over restored state + config + media
 )
@@ -153,26 +169,38 @@ ls -1t "$DEST"/arrstack-configs-*.tar.gz | tail -n +15 | xargs -r rm --
 
 ### Nightly media mirror
 
-Always verify the backup mount and that the source library actually has files (or a sentinel file you maintain) before running `rsync --delete`, so an unmounted source drive can never wipe the backup:
+Always verify the backup mount, every separate source mount, and per-library file presence (plus an `rsync --max-delete` cap) before running `rsync --delete`, so an unmounted source drive or subdirectory can never wipe the backup:
 
 ```bash
 (
-  set -Eeuo pipefail
+  set -euo pipefail
   trap 'echo "Media mirror aborted at line $LINENO" >&2' ERR
   SRC="$HOME/arrstack/data/media"
   DST="/mnt/backup/media"
 
-  # Verify destination mount (also check `mountpoint -q /path/to/source` if SRC is on a separate drive)
+  # Verify destination mount (add `mountpoint -q` for each separate source mount too, e.g. /mnt/movies)
   mountpoint -q /mnt/backup
   test -d "$SRC"
-  SRC_FILE=$(find "$SRC" -type f -print -quit)
+  SRC_FILE=$(find "$SRC" \( -type d ! -readable -prune \) -o -type f -print -quit)
   [[ -n "$SRC_FILE" ]] || {
     echo "Refusing rsync --delete: no files found under $SRC (unmounted source drive?)" >&2
     exit 1
   }
 
+  # Verify every backed-up library subdir still has files in SRC before allowing deletions
+  for sub in tv movies music; do
+    if [[ -d "$DST/$sub" ]] && [[ -n "$(find "$DST/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)" ]]; then
+      SUB_FILE=$(find "$SRC/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)
+      [[ -n "$SUB_FILE" ]] || {
+        echo "Refusing rsync --delete: $SRC/$sub has no files (unmounted library mount?)" >&2
+        exit 1
+      }
+    fi
+  done
+
   mkdir -p "$DST"
-  rsync -aAXH --info=progress2 --delete "$SRC/" "$DST/"
+  # --max-delete caps blast radius if an unexpected mass removal occurs (tune to your workflow)
+  rsync -aAXH --info=progress2 --delete --max-delete=50 "$SRC/" "$DST/"
 )
 ```
 
@@ -219,17 +247,20 @@ SQLite can be copied hot most of the time, but for a guaranteed-consistent confi
 
 ### Same host, rebuild from backup
 
-Preserve `~/arrstack/data` (the default `storage_root`) in place while replacing the broken config/state so services never start against an empty library. Note: if the current `~/arrstack/state.json` is missing, unreadable, or corrupted so `arrstack uninstall` cannot run, first stop containers safely with steps 1 and 2 of [Corrupted state.json](../troubleshooting/reinstall-recovery.md#corrupted-statejson), then change `MANUAL_SHUTDOWN=0` to `MANUAL_SHUTDOWN=1` inside the block below (it still runs the full archive preflight and independently verifies zero containers remain for `~/arrstack` before moving files aside).
+Preserve `~/arrstack/data` (the default `storage_root`) in place while replacing the broken config/state so services never start against an empty library. Note: the archive preflight requires an `arrstack` release that includes `validate-state` (releases after v1.2.3). If the current `~/arrstack/state.json` is missing, unreadable, or corrupted so `arrstack uninstall` cannot run, first stop containers safely with steps 1 and 2 of [Corrupted state.json](../troubleshooting/reinstall-recovery.md#corrupted-statejson), then change `MANUAL_SHUTDOWN=0` to `MANUAL_SHUTDOWN=1` inside the block below (it still runs the full archive preflight and independently verifies zero containers remain for `~/arrstack` before moving files aside).
 
 ```bash
 (
-  set -Eeuo pipefail
+  set -euo pipefail
   trap 'echo "Restore aborted at line $LINENO" >&2' ERR
   ARCHIVE="/mnt/backup/arrstack-configs/arrstack-configs-2026-04-16.tar.gz"
   MANUAL_SHUTDOWN=0  # set to 1 ONLY after completing steps 1-2 of Corrupted state.json
 
-  # 1. Reinstall the binary if missing (pass --version so install.sh does not launch the wizard)
-  command -v arrstack >/dev/null 2>&1 || curl -fsSL https://lavx.github.io/arrstack/install.sh | bash -s -- --version
+  # 1. Install or upgrade the binary if missing or older than validate-state support
+  HELP=$(arrstack --help 2>/dev/null || true)
+  [[ "$HELP" == *validate-state* ]] || curl -fsSL https://lavx.github.io/arrstack/install.sh | bash -s -- --version
+  HELP=$(arrstack --help 2>/dev/null || true)
+  [[ "$HELP" == *validate-state* ]] || { echo "arrstack on PATH is too old (missing validate-state); upgrade it first." >&2; exit 1; }
 
   # 2. Verify the backup archive against the installer's exact StateSchema, admin.txt credentials,
   #    and config/ BEFORE stopping anything
@@ -276,22 +307,22 @@ Preserve `~/arrstack/data` (the default `storage_root`) in place while replacing
 
   # 6. Verify configured storage_root, storage_root/media (real files present, not empty scaffolding),
   #    and extra_paths exist BEFORE starting containers (also verify `mountpoint -q` for external mounts;
-  #    if your library is intentionally empty, `touch "$STORAGE_ROOT/media/.arrstack-media"` first)
+  #    if a directory is intentionally empty, `touch <dir>/.arrstack-media` first)
   STORAGE_ROOT=$(jq -er '.storage_root | select(type == "string" and length > 0)' < ~/arrstack/state.json)
   test -d "$STORAGE_ROOT"
   test -d "$STORAGE_ROOT/media"
-  MEDIA_FILE=$(find "$STORAGE_ROOT/media" -type f -print -quit)
+  MEDIA_FILE=$(find "$STORAGE_ROOT/media" \( -type d ! -readable -prune \) -o -type f -print -quit)
   [[ -n "$MEDIA_FILE" ]] || {
-    echo "Refusing to start services: no files found under $STORAGE_ROOT/media (unmounted drive or empty scaffolding?)" >&2
+    echo "Refusing to start services: no files found under $STORAGE_ROOT/media (if intentionally empty, touch $STORAGE_ROOT/media/.arrstack-media first)" >&2
     exit 1
   }
   EXTRA_PATHS=$(jq -r '.extra_paths[]?' < ~/arrstack/state.json)
   while IFS= read -r extra; do
     [[ -z "$extra" ]] && continue
     test -d "$extra"
-    EXTRA_FILE=$(find "$extra" -type f -print -quit)
+    EXTRA_FILE=$(find "$extra" \( -type d ! -readable -prune \) -o -type f -print -quit)
     [[ -n "$EXTRA_FILE" ]] || {
-      echo "Refusing to start services: no files found under extra_path $extra (unmounted drive?)" >&2
+      echo "Refusing to start services: no files found under extra_path $extra (if intentionally empty, touch $extra/.arrstack-media first)" >&2
       exit 1
     }
   done <<< "$EXTRA_PATHS"
@@ -310,20 +341,25 @@ Prereqs on the new host: Docker, Compose v2, `jq`, `rsync`, and your config + me
 
 ```bash
 (
-  set -Eeuo pipefail
+  set -euo pipefail
   ARCHIVE="arrstack-configs-backup.tar.gz"
   TMP_STATE=""
   trap 'echo "Restore aborted at line $LINENO" >&2' ERR
   trap 'if [[ -n "${TMP_STATE:-}" ]]; then rm -f "$TMP_STATE"; fi' EXIT
 
-  # 1. Install binary if missing (pass --version so install.sh does not launch the wizard)
-  command -v arrstack >/dev/null 2>&1 || curl -fsSL https://lavx.github.io/arrstack/install.sh | bash -s -- --version
+  # 1. Install or upgrade the binary if missing or older than validate-state support
+  HELP=$(arrstack --help 2>/dev/null || true)
+  [[ "$HELP" == *validate-state* ]] || curl -fsSL https://lavx.github.io/arrstack/install.sh | bash -s -- --version
+  HELP=$(arrstack --help 2>/dev/null || true)
+  [[ "$HELP" == *validate-state* ]] || { echo "arrstack on PATH is too old (missing validate-state); upgrade it first." >&2; exit 1; }
 
-  # 2. Refuse to overwrite an existing install (prevents mixing restored SQLite DBs with live -wal/-shm files)
-  if [[ -e "$HOME/arrstack/docker-compose.yml" ]]; then
-    echo "Refusing restore: $HOME/arrstack already has an install; use 'Same host, rebuild from backup'." >&2
-    exit 1
-  fi
+  # 2. Refuse to overwrite any existing installer files or symlinks (prevents mixing restored DBs with live -wal/-shm files)
+  for existing in docker-compose.yml state.json admin.txt config .env Caddyfile; do
+    if [[ -e "$HOME/arrstack/$existing" || -L "$HOME/arrstack/$existing" ]]; then
+      echo "Refusing restore: $HOME/arrstack/$existing already exists; use 'Same host, rebuild from backup'." >&2
+      exit 1
+    fi
+  done
 
   # 3. Verify archive against the installer's exact StateSchema, admin.txt credentials, and config/ BEFORE extracting
   sudo tar -tzf "$ARCHIVE" arrstack/state.json arrstack/admin.txt arrstack/config >/dev/null
@@ -364,21 +400,21 @@ Prereqs on the new host: Docker, Compose v2, `jq`, `rsync`, and your config + me
 
   # 7. Verify configured storage_root, storage_root/media (real files present, not empty scaffolding),
   #    and extra_paths exist before starting containers (also verify `mountpoint -q` for external mounts;
-  #    if your library is intentionally empty, `touch "$STORAGE_ROOT/media/.arrstack-media"` first)
+  #    if a directory is intentionally empty, `touch <dir>/.arrstack-media` first)
   test -d "$STORAGE_ROOT"
   test -d "$STORAGE_ROOT/media"
-  MEDIA_FILE=$(find "$STORAGE_ROOT/media" -type f -print -quit)
+  MEDIA_FILE=$(find "$STORAGE_ROOT/media" \( -type d ! -readable -prune \) -o -type f -print -quit)
   [[ -n "$MEDIA_FILE" ]] || {
-    echo "Refusing to start services: no files found under $STORAGE_ROOT/media (unmounted or not restored?)" >&2
+    echo "Refusing to start services: no files found under $STORAGE_ROOT/media (if intentionally empty, touch $STORAGE_ROOT/media/.arrstack-media first)" >&2
     exit 1
   }
   EXTRA_PATHS=$(jq -r '.extra_paths[]?' < "$NEW_DIR/state.json")
   while IFS= read -r extra; do
     [[ -z "$extra" ]] && continue
     test -d "$extra"
-    EXTRA_FILE=$(find "$extra" -type f -print -quit)
+    EXTRA_FILE=$(find "$extra" \( -type d ! -readable -prune \) -o -type f -print -quit)
     [[ -n "$EXTRA_FILE" ]] || {
-      echo "Refusing to start services: no files found under extra_path $extra (unmounted drive?)" >&2
+      echo "Refusing to start services: no files found under extra_path $extra (if intentionally empty, touch $extra/.arrstack-media first)" >&2
       exit 1
     }
   done <<< "$EXTRA_PATHS"
@@ -426,14 +462,14 @@ Once Sonarr is healthy, you can remove the old `sonarr.broken.*` directory (or m
 | `uninstall`         | Preserves                            | Preserves                                                     | Preserves                  | Stop running, remove Compose and Bazarr+ OCI containers/networks, keep everything on disk |
 | `uninstall --purge` | **Deletes** `state.json` & `admin.txt` | **Deletes** `~/arrstack/config/` (plus Compose/Caddy/env files and Bazarr+ OCI cache volumes) | Preserves                  | Wipe stack configs and service databases while keeping media |
 
-Both `--fresh` and `uninstall --purge` stop containers first, clean up Bazarr+ managed OCI resources, and recursively purge installer-owned files in `~/arrstack` (including `state.json`, `admin.txt`, and all service databases under `~/arrstack/config/`). If OCI cleanup was incomplete, `config/bazarr/provider_hub/oci_owner_id` is preserved in place as a partial purge so remaining OCI resources can still be removed. Warning: recursive purge traverses bind-mounted configuration directories inside `~/arrstack/config/`, so unmount any external bind mounts under `config/` before running `--fresh` or `uninstall --purge`. Your media under `storage_root` (default `~/arrstack/data/`) and `extra_paths` is preserved, and the installer refuses to install or purge if any configured media path falls inside a purge target such as `~/arrstack/config/` or `~/arrstack/caddy/`.
+Both `--fresh` and `uninstall --purge` stop containers first, clean up Bazarr+ managed OCI resources, and recursively purge installer-owned files in `~/arrstack` (including `state.json`, `admin.txt`, and all service databases under `~/arrstack/config/`). If OCI cleanup was incomplete, `config/bazarr/provider_hub/oci_owner_id` is preserved in place as a partial purge so remaining OCI resources can still be removed, and `--fresh` aborts rather than launching the wizard over a partial purge. Recursive purge checks `/proc/self/mountinfo` and Linux per-FD mount IDs and refuses to traverse mount boundaries (including same-filesystem bind mounts) at or beneath `~/arrstack/config/` or `~/arrstack/caddy/`; unmount any external mounts before purging. Your media under `storage_root` (default `~/arrstack/data/`) and `extra_paths` is preserved, and the installer refuses to install or purge if any configured media path falls inside a purge target such as `~/arrstack/config/` or `~/arrstack/caddy/`.
 
 ## Testing your backup
 
 A backup you have never restored is a hope, not a backup. Quarterly drill:
 
-1. Spin up a disposable Linux VM.
-2. Copy the latest config tarball to it.
+1. Spin up a disposable Linux VM with Docker, Compose v2, `jq`, and `rsync`.
+2. Copy the latest config tarball to it, and either attach your media backup or seed a disposable test file at `/mnt/external/media/movies/test.mkv` (matching the New host block's `/mnt/external/media/` source).
 3. Install only the binary (`curl -fsSL https://lavx.github.io/arrstack/install.sh | bash -s -- --version`), then run the guarded "New host, lift and shift" restore block above.
 4. Open Sonarr, check your series are visible.
 5. Destroy the VM.

@@ -22,18 +22,43 @@ Your media library is irreplaceable to you. Your configs took an hour of tuning 
 # Media: rsync to a separate disk, nightly
 rsync -aAX --delete ~/arrstack/data/media/ /mnt/backup/media/
 
-# Restore on a NEW box (for the same host, see "Same host, rebuild from backup" below)
+# Restore on a NEW box (same user/UID; if UID or username differs, see "New host, lift and shift" below;
+# for the same host, see "Same host, rebuild from backup" below)
 (
   set -euo pipefail
   ARCHIVE="arrstack-configs-YYYY-MM-DD.tar.gz"
+  command -v arrstack >/dev/null 2>&1 || curl -fsSL https://lavx.github.io/arrstack/install.sh | bash -s -- --version
   sudo tar -tzf "$ARCHIVE" arrstack/state.json arrstack/admin.txt arrstack/config >/dev/null
-  command -v arrstack >/dev/null 2>&1 || curl -fsSL https://lavx.github.io/arrstack/install.sh | bash
+  sudo tar -xOzf "$ARCHIVE" arrstack/state.json | jq -e '
+    .schema_version == 1 and (.installer_version | type == "string") and
+    (.install_dir | type == "string" and length > 0) and
+    (.storage_root | type == "string" and length > 0) and
+    (.admin.username | type == "string" and length > 0) and
+    (.services_enabled | type == "array") and
+    (.gpu.vendor | IN("intel","amd","nvidia","none")) and
+    (.remote_access.mode | IN("none","duckdns","cloudflare")) and
+    (.local_dns.enabled | type == "boolean") and (.local_dns.tld | type == "string") and
+    (.vpn.enabled | type == "boolean") and (.timezone | type == "string") and
+    (.puid | type == "number") and (.pgid | type == "number") and
+    (.api_keys | type == "object")
+  ' >/dev/null
+  ADMIN_TXT=$(sudo tar -xOzf "$ARCHIVE" arrstack/admin.txt)
+  printf '%s\n' "$ADMIN_TXT" | grep -Eq '^username:[[:space:]]*[^[:space:]]'
+  printf '%s\n' "$ADMIN_TXT" | grep -Eq '^password:[[:space:]]*[^[:space:]]'
   mkdir -p "$HOME/arrstack"
   sudo tar -xzf "$ARCHIVE" -C "$HOME"
-  mkdir -p "$HOME/arrstack/data/media"
-  rsync -aAX /mnt/backup/media/ "$HOME/arrstack/data/media/"
   STORAGE_ROOT=$(jq -er '.storage_root | select(type == "string" and length > 0)' < ~/arrstack/state.json)
-  test -d "$STORAGE_ROOT" && [[ -n "$(ls -A -- "$STORAGE_ROOT")" ]]
+  mkdir -p "$STORAGE_ROOT/media"
+  rsync -aAX /mnt/backup/media/ "$STORAGE_ROOT/media/"
+  test -d "$STORAGE_ROOT"
+  test -d "$STORAGE_ROOT/media"
+  MEDIA_CONTENTS=$(ls -A -- "$STORAGE_ROOT/media")
+  [[ -n "$MEDIA_CONTENTS" ]] || { echo "Refusing restore: $STORAGE_ROOT/media is empty" >&2; exit 1; }
+  EXTRA_PATHS=$(jq -r '.extra_paths[]?' < ~/arrstack/state.json)
+  while IFS= read -r extra; do
+    [[ -z "$extra" ]] && continue
+    test -d "$extra"
+  done <<< "$EXTRA_PATHS"
   arrstack install --resume --yes    # recreate compose/containers over restored state + config + media
 )
 ```
@@ -170,25 +195,57 @@ SQLite can be copied hot most of the time, but for a guaranteed-consistent confi
 
 ### Same host, rebuild from backup
 
-Preserve `~/arrstack/data` (the default `storage_root`) in place while replacing the broken config/state so services never start against an empty library. Note: if the current `~/arrstack/state.json` is already corrupted or unreadable so `arrstack uninstall` cannot run, stop containers first with the guarded Compose ownership check in [Corrupted state.json](../troubleshooting/reinstall-recovery.md#corrupted-statejson).
+Preserve `~/arrstack/data` (the default `storage_root`) in place while replacing the broken config/state so services never start against an empty library. Note: if the current `~/arrstack/state.json` is missing, unreadable, or corrupted so `arrstack uninstall` cannot run, first stop containers safely with steps 1 and 2 of [Corrupted state.json](../troubleshooting/reinstall-recovery.md#corrupted-statejson), then run the block below with `MANUAL_SHUTDOWN=1` (it still runs the full archive preflight and independently verifies zero containers remain for `~/arrstack` before moving files aside).
 
 ```bash
 (
   set -euo pipefail
   ARCHIVE="/mnt/backup/arrstack-configs/arrstack-configs-2026-04-16.tar.gz"
 
-  # 1. Reinstall the binary if missing
-  command -v arrstack >/dev/null 2>&1 || curl -fsSL https://lavx.github.io/arrstack/install.sh | bash
+  # 1. Reinstall the binary if missing (pass --version so install.sh does not launch the wizard)
+  command -v arrstack >/dev/null 2>&1 || curl -fsSL https://lavx.github.io/arrstack/install.sh | bash -s -- --version
 
-  # 2. Verify the backup archive is readable and contains valid state.json, admin.txt, and config/ BEFORE stopping anything
+  # 2. Verify the backup archive is readable and contains valid state.json (all mandatory StateSchema fields),
+  #    admin.txt credentials, and config/ BEFORE stopping anything
   sudo tar -tzf "$ARCHIVE" arrstack/state.json arrstack/admin.txt arrstack/config >/dev/null
-  sudo tar -xOzf "$ARCHIVE" arrstack/state.json | jq -er '.storage_root | select(type == "string" and length > 0)' >/dev/null
+  sudo tar -xOzf "$ARCHIVE" arrstack/state.json | jq -e '
+    .schema_version == 1 and (.installer_version | type == "string") and
+    (.install_dir | type == "string" and length > 0) and
+    (.storage_root | type == "string" and length > 0) and
+    (.admin.username | type == "string" and length > 0) and
+    (.services_enabled | type == "array") and
+    (.gpu.vendor | IN("intel","amd","nvidia","none")) and
+    (.remote_access.mode | IN("none","duckdns","cloudflare")) and
+    (.local_dns.enabled | type == "boolean") and (.local_dns.tld | type == "string") and
+    (.vpn.enabled | type == "boolean") and (.timezone | type == "string") and
+    (.puid | type == "number") and (.pgid | type == "number") and
+    (.api_keys | type == "object")
+  ' >/dev/null
   ADMIN_TXT=$(sudo tar -xOzf "$ARCHIVE" arrstack/admin.txt)
   printf '%s\n' "$ADMIN_TXT" | grep -Eq '^username:[[:space:]]*[^[:space:]]'
   printf '%s\n' "$ADMIN_TXT" | grep -Eq '^password:[[:space:]]*[^[:space:]]'
 
-  # 3. Guarded stop: verifies Compose project ownership, stops containers, confirms zero remain, and cleans Bazarr+ OCI workers
-  arrstack uninstall
+  # 3. Guarded stop:
+  #    - Normal path: `arrstack uninstall` verifies Compose project ownership, stops containers,
+  #      confirms zero remain, and cleans Bazarr+ OCI workers.
+  #    - Missing/corrupted state.json path: run with MANUAL_SHUTDOWN=1 after completing steps 1-2
+  #      of reinstall-recovery.md#corrupted-statejson (still verifies zero containers remain).
+  if [[ "${MANUAL_SHUTDOWN:-0}" = "1" ]]; then
+    INSTALL_DIR=$(realpath "$HOME/arrstack")
+    WDIR_PS=$(docker ps -a --no-trunc --filter "label=com.docker.compose.project.working_dir" \
+      --format '{"id":{{json .ID}},"dir":{{json (.Label "com.docker.compose.project.working_dir")}}}')
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      cid=$(printf '%s' "$line" | jq -er '.id | select(type == "string" and length > 0)')
+      wdir=$(printf '%s' "$line" | jq -er '.dir | select(type == "string" and length > 0)')
+      if [[ -e "$wdir" && "$(realpath "$wdir")" = "$INSTALL_DIR" ]] || [[ "$wdir" = "$INSTALL_DIR" ]]; then
+        echo "Refusing restore: container $cid still references $INSTALL_DIR" >&2
+        exit 1
+      fi
+    done <<< "$WDIR_PS"
+  else
+    arrstack uninstall
+  fi
 
   # 4. Move ONLY installer-owned config/state aside (leaving ~/arrstack/data untouched in place)
   BROKEN_DIR="$HOME/arrstack.broken.$(date +%s)"
@@ -203,13 +260,14 @@ Preserve `~/arrstack/data` (the default `storage_root`) in place while replacing
   mkdir -p "$HOME/arrstack"
   sudo tar -xzf "$ARCHIVE" -C "$HOME"
 
-  # 6. Verify configured storage_root and extra_paths exist (and storage_root is non-empty) BEFORE starting containers
+  # 6. Verify configured storage_root, storage_root/media (non-empty), and extra_paths exist BEFORE starting containers
   #    (also check `mountpoint -q /path/to/mount` if your media lives on a separate drive)
   STORAGE_ROOT=$(jq -er '.storage_root | select(type == "string" and length > 0)' < ~/arrstack/state.json)
   test -d "$STORAGE_ROOT"
-  STORAGE_CONTENTS=$(ls -A -- "$STORAGE_ROOT")
-  [[ -n "$STORAGE_CONTENTS" ]] || {
-    echo "Refusing to start services: $STORAGE_ROOT is empty (unmounted drive?)" >&2
+  test -d "$STORAGE_ROOT/media"
+  MEDIA_CONTENTS=$(ls -A -- "$STORAGE_ROOT/media")
+  [[ -n "$MEDIA_CONTENTS" ]] || {
+    echo "Refusing to start services: $STORAGE_ROOT/media is empty (unmounted drive?)" >&2
     exit 1
   }
   EXTRA_PATHS=$(jq -r '.extra_paths[]?' < ~/arrstack/state.json)
@@ -228,49 +286,81 @@ Preserve `~/arrstack/data` (the default `storage_root`) in place while replacing
 
 ### New host, lift and shift
 
-Prereqs on the new host: Docker, Compose v2, same PUID/PGID as the old host (or chown and update `state.json` on restore). Because config archives are root-owned mode `0600`, copy the archive to the new host using `sudo` (for example `sudo rsync` or `sudo scp`), or run `sudo chown "$(id -u):$(id -g)" arrstack-configs-backup.tar.gz` before copying as your user.
+Prereqs on the new host: Docker, Compose v2, and your config + media backups. Because config archives are root-owned mode `0600`, copy the archive to the new host using `sudo` (for example `sudo rsync` or `sudo scp`), or run `sudo chown "$(id -u):$(id -g)" arrstack-configs-backup.tar.gz` before copying as your user.
 
 ```bash
-# 1. Install binary if missing
-command -v arrstack >/dev/null 2>&1 || curl -fsSL https://lavx.github.io/arrstack/install.sh | bash
-
-# 2. Verify archive (including admin.txt), extract configs, restore media, and verify storage paths BEFORE starting containers
 (
   set -euo pipefail
   ARCHIVE="arrstack-configs-backup.tar.gz"
+  TMP_STATE=""
+  trap 'if [[ -n "${TMP_STATE:-}" ]]; then rm -f "$TMP_STATE"; fi' EXIT
+
+  # 1. Install binary if missing (pass --version so install.sh does not launch the wizard)
+  command -v arrstack >/dev/null 2>&1 || curl -fsSL https://lavx.github.io/arrstack/install.sh | bash -s -- --version
+
+  # 2. Verify archive (mandatory StateSchema fields, admin.txt credentials, and config/) BEFORE extracting
   sudo tar -tzf "$ARCHIVE" arrstack/state.json arrstack/admin.txt arrstack/config >/dev/null
+  sudo tar -xOzf "$ARCHIVE" arrstack/state.json | jq -e '
+    .schema_version == 1 and (.installer_version | type == "string") and
+    (.install_dir | type == "string" and length > 0) and
+    (.storage_root | type == "string" and length > 0) and
+    (.admin.username | type == "string" and length > 0) and
+    (.services_enabled | type == "array") and
+    (.gpu.vendor | IN("intel","amd","nvidia","none")) and
+    (.remote_access.mode | IN("none","duckdns","cloudflare")) and
+    (.local_dns.enabled | type == "boolean") and (.local_dns.tld | type == "string") and
+    (.vpn.enabled | type == "boolean") and (.timezone | type == "string") and
+    (.puid | type == "number") and (.pgid | type == "number") and
+    (.api_keys | type == "object")
+  ' >/dev/null
+  ADMIN_TXT=$(sudo tar -xOzf "$ARCHIVE" arrstack/admin.txt)
+  printf '%s\n' "$ADMIN_TXT" | grep -Eq '^username:[[:space:]]*[^[:space:]]'
+  printf '%s\n' "$ADMIN_TXT" | grep -Eq '^password:[[:space:]]*[^[:space:]]'
+
+  # 3. Extract configs (mkdir first so ~/arrstack stays user-owned; sudo reads root-owned 0600 archives)
   mkdir -p "$HOME/arrstack"
   sudo tar -xzf "$ARCHIVE" -C "$HOME"
 
-  # 3. Create destination and restore media (adjust target if storage_root is a custom path)
-  mkdir -p "$HOME/arrstack/data/media"
-  rsync -aAXH /mnt/external/media/ "$HOME/arrstack/data/media/"
+  # 4. Align ownership and state.json puid/pgid/install_dir (and default ~/arrstack/data storage_root
+  #    if the username changed on the new host) BEFORE reading state.json as your user
+  NEW_UID=$(id -u)
+  NEW_GID=$(id -g)
+  sudo chown -R "${NEW_UID}:${NEW_GID}" "$HOME/arrstack"
+  TMP_STATE=$(mktemp "$HOME/arrstack/.state.tmp.XXXXXX")
+  chmod 600 "$TMP_STATE"
+  jq --argjson u "$NEW_UID" --argjson g "$NEW_GID" --arg dir "$HOME/arrstack" '
+    .puid = $u
+    | .pgid = $g
+    | (if .storage_root == (.install_dir + "/data") then .storage_root = ($dir + "/data") else . end)
+    | .install_dir = $dir
+  ' "$HOME/arrstack/state.json" > "$TMP_STATE"
+  jq -e --argjson u "$NEW_UID" --argjson g "$NEW_GID" '.puid == $u and .pgid == $g and (.storage_root | length > 0)' "$TMP_STATE" >/dev/null
+  mv -f "$TMP_STATE" "$HOME/arrstack/state.json"
+  TMP_STATE=""
 
-  # 4. Verify configured storage_root and extra_paths exist (and storage_root is non-empty)
+  # 5. Create destination and restore media BEFORE starting containers
+  STORAGE_ROOT=$(jq -er '.storage_root | select(type == "string" and length > 0)' < "$HOME/arrstack/state.json")
+  mkdir -p "$STORAGE_ROOT/media"
+  rsync -aAXH /mnt/external/media/ "$STORAGE_ROOT/media/"
+
+  # 6. Verify configured storage_root, storage_root/media (non-empty), and extra_paths exist
   #    before starting containers (also check `mountpoint -q` for external mounts)
-  STORAGE_ROOT=$(jq -er '.storage_root | select(type == "string" and length > 0)' < ~/arrstack/state.json)
-  test -d "$STORAGE_ROOT" && [[ -n "$(ls -A -- "$STORAGE_ROOT")" ]]
-  EXTRA_PATHS=$(jq -r '.extra_paths[]?' < ~/arrstack/state.json)
+  test -d "$STORAGE_ROOT"
+  test -d "$STORAGE_ROOT/media"
+  MEDIA_CONTENTS=$(ls -A -- "$STORAGE_ROOT/media")
+  [[ -n "$MEDIA_CONTENTS" ]] || {
+    echo "Refusing to start services: $STORAGE_ROOT/media is empty (unmounted or not restored?)" >&2
+    exit 1
+  }
+  EXTRA_PATHS=$(jq -r '.extra_paths[]?' < "$HOME/arrstack/state.json")
   while IFS= read -r extra; do
     [[ -z "$extra" ]] && continue
     test -d "$extra"
   done <<< "$EXTRA_PATHS"
+
+  # 7. Resume wizard to review settings, regenerate Compose, and start containers
+  arrstack install --resume
 )
-```
-
-If PUID/PGID differ on the new host, chown `~/arrstack` AND update `puid`/`pgid` in `~/arrstack/state.json` (or update them in the interactive wizard below) so containers run as the new UID/GID:
-
-```bash
-sudo chown -R "$(id -u):$(id -g)" ~/arrstack
-TMP_STATE=$(mktemp ~/arrstack/.state.tmp.XXXXXX)
-jq --argjson u "$(id -u)" --argjson g "$(id -g)" '.puid = $u | .pgid = $g' ~/arrstack/state.json > "$TMP_STATE"
-chmod 600 "$TMP_STATE" && mv -f "$TMP_STATE" ~/arrstack/state.json
-```
-
-Then resume the wizard to regenerate Compose and start containers:
-
-```bash
-arrstack install --resume
 ```
 
 ### Single-service recovery

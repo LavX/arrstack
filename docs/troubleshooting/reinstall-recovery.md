@@ -89,9 +89,9 @@ arrstack install --fresh        # optional: rebuild from a clean config tree
 
 If Bazarr+ OCI cleanup was incomplete, `config/bazarr/provider_hub/oci_owner_id` is preserved in place as a partial purge so orphan cleanup can still be run later. The uninstall command prints the preserved `storage_root` path before it exits.
 
-### Full wipe (install dir + media)
+### Full wipe (install dir + primary media root)
 
-The installer never deletes your media directory for you. If you truly want every byte gone:
+The installer never deletes your media directory for you. If you want to wipe the install directory and your primary `storage_root` (note: any additional `extra_paths[]` drives and Caddy's unnamed `/data` Docker volume are not removed automatically and can be inspected/deleted separately):
 
 ```bash
 (
@@ -104,40 +104,47 @@ The installer never deletes your media directory for you. If you truly want ever
   [[ "$STORAGE_ROOT" = /* ]] || { echo "Refusing relative storage_root: $STORAGE_ROOT" >&2; exit 1; }
   REAL_STORAGE=$(realpath "$STORAGE_ROOT")
   case "$REAL_STORAGE" in
-    /|/home|/root|/mnt|/srv|/var|/opt|/usr|/etc)
+    /|/home|/root|/mnt|/media|/run/media|/srv|/var|/var/lib|/opt|/usr|/etc|/boot|/tmp)
       echo "Refusing dangerous storage_root: $REAL_STORAGE" >&2
       exit 1
       ;;
   esac
+  if [[ "$REAL_STORAGE" =~ ^/home/[^/]+$ ]]; then
+    echo "Refusing top-level home directory as storage_root: $REAL_STORAGE" >&2
+    exit 1
+  fi
   if [[ "$REAL_HOME" = "$REAL_STORAGE" || "$REAL_HOME" = "$REAL_STORAGE"/* || "$INSTALL_DIR" = "$REAL_STORAGE" || "$INSTALL_DIR" = "$REAL_STORAGE"/* ]]; then
     echo "Refusing storage_root that equals or contains HOME or INSTALL_DIR: $REAL_STORAGE" >&2
     exit 1
   fi
 
-  # 2. Require explicit interactive confirmation of the exact resolved media path
-  read -r -p "Type DELETE to permanently wipe $REAL_STORAGE and purge $INSTALL_DIR: " CONFIRM
+  # 2. Require an interactive terminal and explicit confirmation of the exact resolved media path
+  [[ -t 0 ]] || { echo "Refusing non-interactive deletion." >&2; exit 1; }
+  read -r -p "Type DELETE to permanently wipe $REAL_STORAGE and purge $INSTALL_DIR: " CONFIRM </dev/tty
   [[ "$CONFIRM" = "DELETE" ]] || { echo "Aborted." >&2; exit 1; }
 
   # 3. Stop containers, remove Bazarr+ OCI resources, and purge installer files and config/
   #    (because set -e is active, a failed uninstall aborts before any media deletion)
   arrstack uninstall --purge
 
-  # 4. Delete the verified media root (this includes ~/arrstack/data if you used the default)
-  rm -rf -- "${REAL_STORAGE:?}"
+  # 4. Abort before wiping media if Bazarr+ OCI cleanup was incomplete (oci_owner_id preserved)
+  if [[ -e "$INSTALL_DIR/config/bazarr/provider_hub/oci_owner_id" ]]; then
+    echo "Bazarr+ OCI cleanup was incomplete; resolve remaining OCI resources before wiping media." >&2
+    exit 1
+  fi
 
-  # 5. Remove the now-empty install directory if nothing custom remains inside it
+  # 5. Delete the verified primary media root (--one-file-system avoids crossing into nested mounts)
+  rm -rf --one-file-system -- "${REAL_STORAGE:?}"
+
+  # 6. Remove the now-empty install directory if nothing custom remains inside it
   rmdir "$INSTALL_DIR" 2>/dev/null || true
 
-  # 6. Remove any remaining arrstack-scoped named volumes
-  ALL_VOLS=$(docker volume ls -q)
-  ARR_VOLS=$(printf '%s\n' "$ALL_VOLS" | grep '^arrstack_' || true)
-  if [[ -n "$ARR_VOLS" ]]; then
-    printf '%s\n' "$ARR_VOLS" | xargs -r docker volume rm
-  fi
+  # 7. List remaining Docker volumes for manual inspection (never bulk-delete by name prefix)
+  docker volume ls
 )
 ```
 
-There is no undo.
+Inspect the listed Docker volumes and remove only those you know belong exclusively to this stack (for example `docker volume rm <volume-name>`). There is no undo.
 
 ---
 
@@ -379,18 +386,9 @@ See [08. Backup and restore](../guide/08-backup-restore.md) for full details. Sh
      TMP=""
    )
    ```
-2. Copy `arrstack-configs.tar.gz` and your `storage_root` (media) to the new machine. Because the archive is root-owned mode `0600`, copy it with `sudo` (for example `sudo rsync` or `sudo scp`), or run `sudo chown "$(id -u):$(id -g)" arrstack-configs.tar.gz` before copying as your user.
-3. Extract configs and restore media BEFORE starting containers (`mkdir -p` first so `~/arrstack` stays user-owned):
-   ```bash
-   (
-     set -euo pipefail
-     sudo tar -tzf arrstack-configs.tar.gz arrstack/state.json arrstack/admin.txt arrstack/config >/dev/null
-     mkdir -p "$HOME/arrstack" "$HOME/arrstack/data/media"
-     sudo tar -xzf arrstack-configs.tar.gz -C "$HOME"
-   )
-   ```
-4. Copy your media into the configured `storage_root` (default `~/arrstack/data/media/`) and verify it is non-empty. If PUID/PGID differ, run `sudo chown -R "$(id -u):$(id -g)" ~/arrstack` and update `puid`/`pgid` in `~/arrstack/state.json`, then run `arrstack install --resume`.
-5. `arrstack doctor` should report green.
+2. Copy `arrstack-configs.tar.gz` and your media (`<storage_root>/media/`, default `~/arrstack/data/media/`) to the new machine. Because the archive is root-owned mode `0600`, copy it with `sudo` (for example `sudo rsync` or `sudo scp`), or run `sudo chown "$(id -u):$(id -g)" arrstack-configs.tar.gz` before copying as your user.
+3. On the new machine, run the guarded restore block in [New host, lift and shift](../guide/08-backup-restore.md#new-host-lift-and-shift) (which installs `arrstack` via `bash -s -- --version` without launching the wizard, validates `state.json` and `admin.txt` before extracting, aligns ownership and `puid`/`pgid`, restores media into `<storage_root>/media/`, verifies `storage_root` and `extra_paths`, and then runs `arrstack install --resume`).
+4. `arrstack doctor` should report green.
 
 ---
 

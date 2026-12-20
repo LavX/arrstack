@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { shellQuote } from "./shell.js";
 
 const FSYNC_UNSUPPORTED_CODES = new Set(["EINVAL", "ENOTSUP", "EROFS"]);
 
@@ -342,7 +343,14 @@ export function atomicWriteFileExclusive(
     }
     try { fchmodSync(fd, mode); } catch { /* ignore */ }
     if (opts.uid !== undefined && opts.gid !== undefined) {
-      try { fchownSync(fd, opts.uid, opts.gid); } catch { /* non-root */ }
+      try {
+        fchownSync(fd, opts.uid, opts.gid);
+      } catch (chownErr: any) {
+        const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+        if (isRoot || (chownErr?.code !== "EPERM" && chownErr?.code !== "EACCES")) {
+          throw chownErr;
+        }
+      }
     }
     try {
       syncFd(fd);
@@ -507,7 +515,7 @@ export function chmodRegularFileNoFollow(
 export function openRegularFileWriteNoFollow(
   rootDir: string,
   filePath: string,
-  opts: { truncate: boolean; mode?: number },
+  opts: { truncate: boolean; mode?: number; uid?: number; gid?: number },
 ): number {
   const segments = splitRelativeSegments(rootDir, filePath);
   const absRoot = resolve(rootDir);
@@ -543,19 +551,41 @@ export function openRegularFileWriteNoFollow(
           `refusing to open non-regular or symlinked file ${fullPath} (${code})`,
         );
       }
+      if (code === "EACCES" || code === "EPERM") {
+        throw new Error(
+          `Cannot open ${fullPath} for writing (${code}). If a previous run used sudo, fix ownership with: sudo chown $(id -u):$(id -g) ${shellQuote(fullPath)}`,
+        );
+      }
       throw err;
     }
     const st = fstatSync(fd);
     if (!st.isFile()) {
       throw new UnsafePathError(`expected regular file at ${fullPath}`);
     }
+    if (st.nlink !== 1) {
+      throw new UnsafePathError(
+        `refusing hard-linked file at ${fullPath} (nlink=${st.nlink})`,
+      );
+    }
     if (opts.truncate) {
       ftruncateSync(fd, 0);
     }
+    const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
     try {
       fchmodSync(fd, mode);
-    } catch {
-      /* ignore if non-owner */
+    } catch (chmodErr: any) {
+      if (isRoot || (chmodErr?.code !== "EPERM" && chmodErr?.code !== "EACCES")) {
+        throw chmodErr;
+      }
+    }
+    if (opts.uid !== undefined && opts.gid !== undefined) {
+      try {
+        fchownSync(fd, opts.uid, opts.gid);
+      } catch (chownErr: any) {
+        if (isRoot || (chownErr?.code !== "EPERM" && chownErr?.code !== "EACCES")) {
+          throw chownErr;
+        }
+      }
     }
     const resultFd = fd;
     fd = null;

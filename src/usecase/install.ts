@@ -409,7 +409,11 @@ export async function runInstall(
   ]) {
     assertSafeSubpathNoSymlinks(installDir, join(installDir, rootFile), { allowMissing: true });
   }
-  const log = createLogger(logPath, { rootDir: installDir });
+  const log = createLogger(logPath, {
+    rootDir: installDir,
+    uid: state.puid,
+    gid: state.pgid,
+  });
 
   // Guarded on-disk fallback: if a caller constructed a fresh State without
   // historical migration/completion fields, recover them from existing
@@ -650,14 +654,17 @@ export async function runInstall(
     if (prevCaddyfile !== content) {
       if (prevCaddyfile !== null) {
         caddyRecreatePending = true;
-        if (diskState !== null) {
-          writeState(installDir, {
-            ...diskState,
-            install_started_at: installStartedAt,
-            install_in_progress: true,
-            caddy_recreate_pending: true,
-          });
-        }
+        const baseForPending = diskState ?? {
+          ...effectiveState,
+          api_keys: apiKeys,
+          secrets,
+        };
+        writeState(installDir, {
+          ...baseForPending,
+          install_started_at: installStartedAt,
+          install_in_progress: true,
+          caddy_recreate_pending: true,
+        });
       }
       atomicWriteFileExclusive(caddyfilePath, content, {
         mode: 0o644,
@@ -894,6 +901,7 @@ export async function runInstall(
       bazarr_providers_provisioned: _prevProv,
       bazarr_providers_pending_jobs: _prevJobs,
       install_in_progress: _prevInProg,
+      caddy_recreate_pending: _prevCaddyPending,
       ...baseState
     } = effectiveState;
     const hasPendingJobs = Object.keys(bazarrProvidersPendingJobs).length > 0;
@@ -1021,14 +1029,16 @@ export async function runInstall(
     // an existing Caddyfile (or inherited a pending recreate from an interrupted
     // run), force-recreate caddy so it mounts the replacement inode. Fail the
     // deploy if recreation fails so caddy_recreate_pending stays persisted for retry.
-    if (caddyRecreatePending && state.services_enabled.includes("caddy")) {
-      const caddyRecreate = await d.execFn(
-        ["docker", "compose", "-f", composeFile, "up", "-d", "--force-recreate", "--no-deps", "caddy"],
-        { timeoutMs: 60_000 },
-      );
-      if (!caddyRecreate.ok) {
-        persistSnapshotState();
-        throw new Error(`failed to recreate caddy after Caddyfile update: ${caddyRecreate.stderr}`);
+    if (caddyRecreatePending) {
+      if (state.services_enabled.includes("caddy")) {
+        const caddyRecreate = await d.execFn(
+          ["docker", "compose", "-f", composeFile, "up", "-d", "--force-recreate", "--no-deps", "caddy"],
+          { timeoutMs: 60_000 },
+        );
+        if (!caddyRecreate.ok) {
+          persistSnapshotState();
+          throw new Error(`failed to recreate caddy after Caddyfile update: ${caddyRecreate.stderr}`);
+        }
       }
       caddyRecreatePending = false;
       persistSnapshotState();

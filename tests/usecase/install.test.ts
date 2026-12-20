@@ -2010,23 +2010,34 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         secrets: {},
       };
       let recreateAttempts = 0;
+      let pendingRightAfterCaddyRender: boolean | undefined;
       await expect(
-        runInstall(baseState, "AdminPass123!", () => {}, {
-          getHostIpFn: async () => "127.0.0.1",
-          waitForHealthFn: async () => {},
-          execFn: async (cmd) => {
-            const argv = Array.isArray(cmd) ? cmd : [cmd];
-            if (argv.includes("config") && argv.includes("--format")) {
-              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        runInstall(
+          baseState,
+          "AdminPass123!",
+          (update) => {
+            if (update.step === "Render Caddyfile" && update.status === "done") {
+              pendingRightAfterCaddyRender = readState(dir)?.caddy_recreate_pending;
             }
-            if (argv.includes("--force-recreate") && argv.includes("caddy")) {
-              recreateAttempts += 1;
-              return { ok: false, code: 1, stdout: "", stderr: "transient docker error" };
-            }
-            return { ok: true, code: 0, stdout: "", stderr: "" };
           },
-        }),
+          {
+            getHostIpFn: async () => "127.0.0.1",
+            waitForHealthFn: async () => {},
+            execFn: async (cmd) => {
+              const argv = Array.isArray(cmd) ? cmd : [cmd];
+              if (argv.includes("config") && argv.includes("--format")) {
+                return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+              }
+              if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+                recreateAttempts += 1;
+                return { ok: false, code: 1, stdout: "", stderr: "transient docker error" };
+              }
+              return { ok: true, code: 0, stdout: "", stderr: "" };
+            },
+          },
+        ),
       ).rejects.toThrow(/failed to recreate caddy/);
+      expect(pendingRightAfterCaddyRender).toBe(true);
       expect(recreateAttempts).toBe(1);
       expect(statSync(join(dir, "docker-compose.yml")).mode & 0o777).toBe(0o600);
       expect(readState(dir)?.caddy_recreate_pending).toBe(true);

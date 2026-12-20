@@ -239,21 +239,33 @@ Always verify the backup mount, every separate source mount, and per-library fil
 
 `-H` preserves hardlinks. Drop it if your backup target is a different filesystem type that does not support them (for example, SMB). If you intentionally retire a library folder, remove its directory from `/mnt/backup/media/` manually before the next nightly run. If `rsync` exits `25` after an intentional large cleanup or season upgrade (>50 deletions), preview the pending deletions with `rsync -aAXHn --delete "$SRC/" "$DST/"` and then run once with a higher `--max-delete` cap.
 
-### Off-site: rclone to an S3-compatible bucket
+### Off-site: rclone to an encrypted S3-compatible bucket
+
+Config archives contain credentials (`admin.txt`, service API keys, DNS tokens, and VPN private keys), so always send off-site backups through an `rclone` `crypt` remote rather than a plaintext bucket:
 
 ```bash
-# One-time: configure a remote named "b2"
+# One-time: configure an underlying S3/B2 remote named "b2", then add a "crypt"
+# remote named "b2crypt" wrapping "b2:arrstack-backups" (enable bucket object
+# versioning on the provider side for extra protection against accidental deletion).
 rclone config
 
 # Daily: verify mounts and source files BEFORE uploading off-site.
 # Config archives use `rclone copy` (archival; never deletes older off-site backups even if local retention changes).
-# Media sync checks source files and caps deletions with --max-delete 50 (add `mountpoint -q` if media lives on a separate mount).
+# Media sync checks MEDIA_MOUNT (when non-empty), checks source files, and caps deletions with --max-delete 50.
 (
   set -euo pipefail
   trap 'echo "Off-site backup aborted at line $LINENO" >&2' ERR
   mountpoint -q /mnt/backup
   CFG_DIR=/mnt/backup/arrstack-configs
   MEDIA_DIR="$HOME/arrstack/data/media"
+  # Set to your media mountpoint (e.g. /mnt/media). Set to "" only if MEDIA_DIR lives on the root filesystem.
+  MEDIA_MOUNT=/mnt/media
+  if [[ -n "$MEDIA_MOUNT" ]]; then
+    mountpoint -q "$MEDIA_MOUNT" || {
+      echo "Refusing off-site media sync: $MEDIA_MOUNT is not mounted (set MEDIA_MOUNT to your media mountpoint, or '' only if media lives on the root filesystem)" >&2
+      exit 1
+    }
+  fi
 
   CFG_FILE=$(sudo find "$CFG_DIR" -maxdepth 1 -name 'arrstack-configs-*.tar.gz' -type f -print -quit)
   [[ -n "$CFG_FILE" ]] || { echo "Refusing off-site upload: no config archives found in $CFG_DIR" >&2; exit 1; }
@@ -262,12 +274,10 @@ rclone config
 
   # Config archives are root-owned mode 0600, so run config upload via sudo (or as root in a system timer;
   # if running as root, configure once with `sudo rclone config` and omit `--config`).
-  sudo rclone --config "$HOME/.config/rclone/rclone.conf" copy "$CFG_DIR" b2:arrstack-backups/configs --transfers 4
-  rclone sync "$MEDIA_DIR" b2:arrstack-backups/media --transfers 4 --bwlimit 10M --max-delete 50
+  sudo rclone --config "$HOME/.config/rclone/rclone.conf" copy "$CFG_DIR" b2crypt:configs --transfers 4
+  rclone sync "$MEDIA_DIR" b2crypt:media --transfers 4 --bwlimit 10M --max-delete 50
 )
 ```
-
-For sensitive data use `rclone config` with a `crypt` remote wrapping the bucket (and enable bucket object versioning for extra protection against accidental deletion).
 
 ### Stopping containers for a consistent snapshot
 

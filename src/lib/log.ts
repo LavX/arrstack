@@ -8,13 +8,18 @@ export interface Logger {
   warn(step: string, msg: string): void;
 }
 
-export function createLogger(filePath: string, opts: { rootDir?: string } = {}): Logger {
+export function createLogger(
+  filePath: string,
+  opts: { rootDir?: string; uid?: number; gid?: number } = {},
+): Logger {
   // Open via pinned parent FD with O_NOFOLLOW | O_NONBLOCK and verify regular
-  // file status BEFORE truncating so symlinks and FIFOs are never touched.
+  // file status BEFORE truncating so symlinks, hard links, and FIFOs are never touched.
   const rootDir = opts.rootDir ?? dirname(filePath);
   const fd = openRegularFileWriteNoFollow(rootDir, filePath, {
     truncate: true,
     mode: 0o600,
+    uid: opts.uid,
+    gid: opts.gid,
   });
 
   function write(level: string, step: string, msg: string): void {

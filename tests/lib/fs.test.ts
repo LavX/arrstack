@@ -3,15 +3,20 @@ import { spawnSync as childSpawnSync } from "node:child_process";
 import { createServer } from "node:net";
 import {
   chmodSync,
+  closeSync,
+  constants as fsConstants,
   existsSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   readdirSync,
   rmSync,
   statSync,
   symlinkSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -20,6 +25,7 @@ import {
   chmodRegularFileNoFollow,
   chownDirNoFollow,
   ensureDirNoFollow,
+  openRegularFileWriteNoFollow,
   readRegularFileBufferNoFollow,
   readRegularFileNoFollow,
   UnsafePathError,
@@ -247,6 +253,85 @@ describe("chmodRegularFileNoFollow, readRegularFileNoFollow, and chownDirNoFollo
       ).toThrow(UnsafePathError);
     } finally {
       await new Promise<void>((res) => server.close(() => res()));
+    }
+  });
+
+  test("openRegularFileWriteNoFollow supports regular append/truncate and rejects symlinks, hard links, directories, and FIFOs", () => {
+    const dir = makeDir("arrstack-open-write-");
+    const external = makeDir("arrstack-open-write-ext-");
+
+    // 1. Regular file create, append, and truncate
+    const logPath = join(dir, "app.log");
+    const fd1 = openRegularFileWriteNoFollow(dir, logPath, { truncate: false, mode: 0o600 });
+    writeSync(fd1, "line1\n");
+    closeSync(fd1);
+    const fd2 = openRegularFileWriteNoFollow(dir, logPath, { truncate: false, mode: 0o600 });
+    writeSync(fd2, "line2\n");
+    closeSync(fd2);
+    expect(readFileSync(logPath, "utf-8")).toBe("line1\nline2\n");
+    expect(statSync(logPath).mode & 0o777).toBe(0o600);
+
+    const fd3 = openRegularFileWriteNoFollow(dir, logPath, { truncate: true, mode: 0o644 });
+    writeSync(fd3, "fresh\n");
+    closeSync(fd3);
+    expect(readFileSync(logPath, "utf-8")).toBe("fresh\n");
+    expect(statSync(logPath).mode & 0o777).toBe(0o644);
+
+    // 2. Hard-linked regular file is refused BEFORE truncation or chmod
+    const origTarget = join(external, "target.txt");
+    writeFileSync(origTarget, "ORIGINAL-DATA", { mode: 0o644 });
+    chmodSync(origTarget, 0o644);
+    const hardLinkPath = join(dir, "hardlinked.log");
+    linkSync(origTarget, hardLinkPath);
+    expect(() =>
+      openRegularFileWriteNoFollow(dir, hardLinkPath, { truncate: true, mode: 0o600 }),
+    ).toThrow(UnsafePathError);
+    expect(readFileSync(origTarget, "utf-8")).toBe("ORIGINAL-DATA");
+    expect(statSync(origTarget).mode & 0o777).toBe(0o644);
+
+    // 3. Symlink and directory are refused as UnsafePathError
+    const symPath = join(dir, "sym.log");
+    symlinkSync(origTarget, symPath);
+    expect(() =>
+      openRegularFileWriteNoFollow(dir, symPath, { truncate: true, mode: 0o600 }),
+    ).toThrow(UnsafePathError);
+    expect(readFileSync(origTarget, "utf-8")).toBe("ORIGINAL-DATA");
+
+    const subDir = join(dir, "dir.log");
+    mkdirSync(subDir);
+    expect(() =>
+      openRegularFileWriteNoFollow(dir, subDir, { truncate: false, mode: 0o600 }),
+    ).toThrow(UnsafePathError);
+
+    // 4. FIFO without reader and FIFO with open reader both fail non-blocking with UnsafePathError
+    const fifoPath = join(dir, "pipe.log");
+    const mk = childSpawnSync("mkfifo", [fifoPath]);
+    if (mk.status === 0) {
+      expect(() =>
+        openRegularFileWriteNoFollow(dir, fifoPath, { truncate: true, mode: 0o600 }),
+      ).toThrow(UnsafePathError);
+      const readerFd = openSync(fifoPath, fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0));
+      try {
+        expect(() =>
+          openRegularFileWriteNoFollow(dir, fifoPath, { truncate: true, mode: 0o600 }),
+        ).toThrow(UnsafePathError);
+      } finally {
+        closeSync(readerFd);
+      }
+    }
+
+    // 5. Read-only regular file produces an actionable ownership hint when non-root
+    if (typeof process.getuid === "function" && process.getuid() !== 0) {
+      const roPath = join(dir, "readonly.log");
+      writeFileSync(roPath, "keep\n");
+      chmodSync(roPath, 0o400);
+      try {
+        expect(() =>
+          openRegularFileWriteNoFollow(dir, roPath, { truncate: false, mode: 0o644 }),
+        ).toThrow(/sudo chown/);
+      } finally {
+        chmodSync(roPath, 0o644);
+      }
     }
   });
 });

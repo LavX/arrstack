@@ -1181,3 +1181,129 @@ test("runUpdate rejects Compose-interpolated media paths ($) with ZERO Docker ca
   expect(caddyForceRecreates).toBe(2);
   expect(readState(caddyUpdateDir)?.caddy_recreate_pending).toBeUndefined();
 });
+
+test("runUpdate persists caddy_recreate_pending before replacing Caddyfile and preserves legacy translator removal across rollback and caddy recreate failure", async () => {
+  // Case A: caddy_recreate_pending is persisted BEFORE build/pull/up so an
+  // interrupted update still force-recreates caddy on the next run.
+  const crashDir = makeInstallDir(true, false);
+  writeState(crashDir, {
+    ...VALID_STATE,
+    install_dir: crashDir,
+    services_enabled: ["caddy", "sonarr"],
+  });
+  writeFileSync(join(crashDir, "Caddyfile"), "# stale caddyfile\n");
+  let pendingBeforeBuild: boolean | undefined;
+  const { deps: crashDeps } = makeDeps({
+    runStreaming: async (argv) => {
+      if (argv.includes("build")) {
+        pendingBeforeBuild = readState(crashDir)?.caddy_recreate_pending;
+      }
+      return { ok: true, code: 0 };
+    },
+  });
+  await silently(() => runUpdate(crashDir, crashDeps));
+  expect(pendingBeforeBuild).toBe(true);
+  expect(readState(crashDir)?.caddy_recreate_pending).toBeUndefined();
+
+  // Case B: Partial `up` failure after removing an owned legacy translator container
+  // with a changed Caddyfile preserves BOTH bazarr_legacy_translator_confirm_pending
+  // (with removed_at) AND caddy_recreate_pending across Caddyfile rollback.
+  const rollbackDir = makeInstallDir(true, false);
+  writeState(rollbackDir, {
+    ...VALID_STATE,
+    install_dir: rollbackDir,
+    services_enabled: ["caddy", "bazarr", "ai-subtitle-translator"],
+    api_keys: { bazarr: "BZKEY" },
+  });
+  writeFileSync(join(rollbackDir, "Caddyfile"), "# pre-update caddyfile\n");
+  let upAttempted = false;
+  const { deps: rollbackDeps } = makeDeps({
+    runStreaming: async (argv) => {
+      if (argv.includes("up")) {
+        upAttempted = true;
+        return { ok: false, code: 1 };
+      }
+      return { ok: true, code: 0 };
+    },
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      if (argv.includes("ps") && argv.some((a) => a.includes("ai-subtitle-translator"))) {
+        if (!upAttempted) {
+          return {
+            ok: true,
+            code: 0,
+            stdout: `legacy123456\tarrstack\tai-subtitle-translator\t${rollbackDir}\n`,
+            stderr: "",
+          };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      }
+      if (argv.includes("inspect") && argv.includes("legacy123456")) {
+        return { ok: false, code: 1, stdout: "", stderr: "No such object: legacy123456" };
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await expect(silently(() => runUpdate(rollbackDir, rollbackDeps))).rejects.toThrow(
+    /docker compose up failed/,
+  );
+  expect(readFileSync(join(rollbackDir, "Caddyfile"), "utf-8")).toBe("# pre-update caddyfile\n");
+  const afterRollback = readState(rollbackDir);
+  expect(afterRollback?.caddy_recreate_pending).toBe(true);
+  expect(afterRollback?.bazarr_legacy_translator_confirm_pending).toBe(true);
+  expect(typeof afterRollback?.bazarr_legacy_translator_removed_at).toBe("string");
+
+  // Case C: `up` succeeds removing an owned legacy translator container, then
+  // `caddy` --force-recreate fails; BOTH legacy translator confirmation state
+  // AND caddy_recreate_pending are persisted together.
+  const recreateFailDir = makeInstallDir(true, false);
+  writeState(recreateFailDir, {
+    ...VALID_STATE,
+    install_dir: recreateFailDir,
+    services_enabled: ["caddy", "bazarr", "ai-subtitle-translator"],
+    api_keys: { bazarr: "BZKEY" },
+  });
+  writeFileSync(join(recreateFailDir, "Caddyfile"), "# pre-update caddyfile\n");
+  let upDone = false;
+  const { deps: recreateFailDeps } = makeDeps({
+    runStreaming: async (argv) => {
+      if (argv.includes("up")) upDone = true;
+      return { ok: true, code: 0 };
+    },
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      if (argv.includes("ps") && argv.some((a) => a.includes("ai-subtitle-translator"))) {
+        if (!upDone) {
+          return {
+            ok: true,
+            code: 0,
+            stdout: `legacy999999\tarrstack\tai-subtitle-translator\t${recreateFailDir}\n`,
+            stderr: "",
+          };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      }
+      if (argv.includes("inspect") && argv.includes("legacy999999")) {
+        return { ok: false, code: 1, stdout: "", stderr: "No such object: legacy999999" };
+      }
+      if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+        return { ok: false, code: 1, stdout: "", stderr: "caddy recreate error" };
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await expect(silently(() => runUpdate(recreateFailDir, recreateFailDeps))).rejects.toThrow(
+    /failed to recreate caddy/,
+  );
+  const afterRecreateFail = readState(recreateFailDir);
+  expect(afterRecreateFail?.caddy_recreate_pending).toBe(true);
+  expect(afterRecreateFail?.bazarr_legacy_translator_confirm_pending).toBe(true);
+  expect(typeof afterRecreateFail?.bazarr_legacy_translator_removed_at).toBe("string");
+  expect(afterRecreateFail?.services_enabled).not.toContain("ai-subtitle-translator");
+});

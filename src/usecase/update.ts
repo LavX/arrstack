@@ -232,6 +232,19 @@ async function regenerateInstallerConfig(
     log("[update]   adding deunhealth sidecar (auto-restarts qBittorrent after a reboot)");
     stateChanged = true;
   }
+  // Keep bazarr-docker-proxy aligned with state.bazarr_managed_containers so
+  // re-running the wizard or editing state.json adds/removes the socket proxy.
+  const wantBazarrProxy = Boolean(state.bazarr_managed_containers) && enabledIds.includes("bazarr");
+  if (wantBazarrProxy && !enabledIds.includes("bazarr-docker-proxy")) {
+    enabledIds.push("bazarr-docker-proxy");
+    log("[update]   adding bazarr-docker-proxy (Bazarr+ Docker OCI managed plugins)");
+    stateChanged = true;
+  } else if (!wantBazarrProxy && enabledIds.includes("bazarr-docker-proxy")) {
+    const idx = enabledIds.indexOf("bazarr-docker-proxy");
+    enabledIds.splice(idx, 1);
+    log("[update]   removing bazarr-docker-proxy (Bazarr+ Docker OCI disabled)");
+    stateChanged = true;
+  }
   if (stateChanged) {
     // Persist so state.json matches the deployed compose. doctor derives its
     // service checklist from services_enabled, and this stops every later

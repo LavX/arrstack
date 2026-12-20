@@ -389,7 +389,29 @@ describe("buildStateFromWizard", () => {
     );
     expect(state.services_enabled).not.toContain("opensubtitles-scraper");
     expect(state.services_enabled).not.toContain("ai-subtitle-translator");
+    expect(state.services_enabled).not.toContain("bazarr-docker-proxy");
+    expect(state.bazarr_managed_containers).toBe(false);
     expect(state.services_enabled).toContain("flaresolverr");
+  });
+
+  test("opting in to Bazarr+ Docker OCI auto-adds bazarr-docker-proxy when bazarr is checked", () => {
+    const withBazarr = buildStateFromWizard(
+      makeWizardState({
+        bazarrManagedContainers: true,
+        services: [{ id: "bazarr", name: "Bazarr+", checked: true }],
+      }),
+    );
+    expect(withBazarr.bazarr_managed_containers).toBe(true);
+    expect(withBazarr.services_enabled).toContain("bazarr-docker-proxy");
+
+    const withoutBazarr = buildStateFromWizard(
+      makeWizardState({
+        bazarrManagedContainers: true,
+        services: [{ id: "sonarr", name: "Sonarr", checked: true }],
+      }),
+    );
+    expect(withoutBazarr.bazarr_managed_containers).toBe(false);
+    expect(withoutBazarr.services_enabled).not.toContain("bazarr-docker-proxy");
   });
 
   test("installer_version is a non-empty string", () => {

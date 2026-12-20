@@ -56,6 +56,12 @@ export const StateSchema = z.object({
   // ISO 639-1 codes (e.g. "en", "hu"). Bazarr seeds a default language profile
   // from this list. English-only is the safest out-of-the-box default.
   subtitle_languages: z.array(z.string().length(2)).default(["en"]),
+  // Opt-in Docker OCI managed container runtime for Bazarr+ 2.8+ Plugin Hub
+  // (AI Harness, Whisper GPU CUDA/Vulkan, managed FlareSolverr). Deploys a
+  // scoped socket proxy on an internal-only Docker network reachable only by
+  // Bazarr+. Off by default because Docker API write access is host
+  // root-equivalent.
+  bazarr_managed_containers: z.boolean().optional(),
   api_keys: z.record(z.string(), z.string()),
   // Long-lived generated secrets that are NOT service API keys but must still
   // survive reconfigure/resume. Rotating the Flask secret would invalidate all

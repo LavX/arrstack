@@ -87,6 +87,9 @@ interface ServiceContext {
   // Compose container labels (e.g. the deunhealth auto-restart marker on qbit).
   labels: string[];
   vpnNetwork: boolean;
+  networks: string[];
+  readOnly?: boolean;
+  tmpfs: string[];
 }
 
 // All services bind to 0.0.0.0 in every mode. On the LAN, users can always
@@ -128,6 +131,7 @@ interface ComposeContext {
   puid: number;
   pgid: number;
   timezone: string;
+  hasBazarrDockerProxy: boolean;
   services: ServiceContext[];
 }
 
@@ -301,6 +305,7 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
   // unchecked) makes `docker compose` reject the whole project with
   // "depends on undefined service". Drop edges to services not being rendered.
   const enabledIds = new Set(services.map((svc) => svc.id));
+  const hasBazarrDockerProxy = enabledIds.has("bazarr-docker-proxy");
 
   const serviceContexts: ServiceContext[] = services.map((svc) => {
     const vpnNetwork = isVpnRouted(svc, opts.vpn);
@@ -320,6 +325,13 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
       // (a user-saved endpoints.flaresolverr_v1_url setting still takes precedence).
       extraEnv.push({ key: "FLARESOLVERR_URL", value: "http://flaresolverr:8191/v1" });
     }
+    if (svc.id === "bazarr" && hasBazarrDockerProxy) {
+      // Opt-in Bazarr+ 2.8+ Docker OCI managed service runtime (AI Harness,
+      // Whisper GPU CUDA/Vulkan, managed FlareSolverr) via an isolated internal
+      // socket proxy network.
+      extraEnv.push({ key: "BAZARR_MANAGED_CONTAINERS", value: "true" });
+      extraEnv.push({ key: "DOCKER_HOST", value: "tcp://bazarr-docker-proxy:2375" });
+    }
 
     // gluetun publishes its own declared ports plus every VPN-routed service's
     // ports. VPN-routed services themselves publish nothing (they share
@@ -335,6 +347,9 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
     const dependsOn: DependsOnEntry[] = svc.dependsOn
       .filter((service) => enabledIds.has(service))
       .map((service) => ({ service }));
+    if (svc.id === "bazarr" && hasBazarrDockerProxy) {
+      dependsOn.push({ service: "bazarr-docker-proxy" });
+    }
     if (vpnNetwork) {
       dependsOn.push({ service: "gluetun", condition: "service_healthy" });
     }
@@ -361,10 +376,11 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
     const caddyImage = resolveCaddyImage(svc, opts.remoteMode);
 
     const dataMounts = buildDataMounts(svc, opts.storageRoot, opts.extraPaths);
-    if (svc.id === "deunhealth") {
-      // deunhealth watches Docker's health status and restarts labeled
-      // containers, so it needs the daemon socket. Read-only is enough: the
-      // restart API call still works over a ro-mounted socket.
+    if (svc.id === "deunhealth" || svc.id === "bazarr-docker-proxy") {
+      // deunhealth watches Docker health and restarts labeled containers;
+      // bazarr-docker-proxy exposes a scoped Docker Engine API to Bazarr+ on
+      // an internal-only network. A read-only socket bind still permits API
+      // calls over the Unix socket while preventing socket file replacement.
       dataMounts.push({
         src: "/var/run/docker.sock",
         dst: "/var/run/docker.sock",
@@ -382,6 +398,15 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
         mode: "ro",
       });
     }
+
+    const networks =
+      svc.id === "bazarr-docker-proxy"
+        ? ["bazarr_docker_api"]
+        : svc.id === "bazarr" && hasBazarrDockerProxy
+          ? ["arrstack", "bazarr_docker_api"]
+          : ["arrstack"];
+    const readOnly = svc.id === "bazarr-docker-proxy" ? true : undefined;
+    const tmpfs = svc.id === "bazarr-docker-proxy" ? ["/run"] : [];
 
     return {
       id: svc.id,
@@ -402,6 +427,9 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
       healthcheck,
       labels,
       vpnNetwork,
+      networks,
+      readOnly,
+      tmpfs,
     };
   });
 
@@ -411,6 +439,7 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
     puid: opts.puid,
     pgid: opts.pgid,
     timezone: opts.timezone,
+    hasBazarrDockerProxy,
     services: serviceContexts,
   };
 }

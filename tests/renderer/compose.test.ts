@@ -79,6 +79,53 @@ describe("renderCompose", () => {
     expect(withoutFlare).not.toContain("FLARESOLVERR_URL=");
   });
 
+  test("bazarr Docker OCI proxy is omitted by default (no internal network or DOCKER_HOST)", () => {
+    const output = renderCompose(getServices(["bazarr", "sonarr"]), baseOpts);
+    expect(output).not.toContain("bazarr_docker_api");
+    expect(output).not.toContain("BAZARR_MANAGED_CONTAINERS");
+    expect(output).not.toContain("DOCKER_HOST");
+  });
+
+  test("bazarr Docker OCI proxy isolates socket-proxy on internal bazarr_docker_api network", () => {
+    const services = getServices(["sonarr", "bazarr", "bazarr-docker-proxy"]);
+    const ctx = buildComposeContext(services, baseOpts);
+    expect(ctx.hasBazarrDockerProxy).toBe(true);
+
+    const proxy = ctx.services.find((s) => s.id === "bazarr-docker-proxy")!;
+    expect(proxy.networks).toEqual(["bazarr_docker_api"]);
+    expect(proxy.readOnly).toBe(true);
+    expect(proxy.tmpfs).toEqual(["/run"]);
+    expect(proxy.dataMounts).toContainEqual({
+      src: "/var/run/docker.sock",
+      dst: "/var/run/docker.sock",
+      mode: "ro",
+    });
+
+    const bazarr = ctx.services.find((s) => s.id === "bazarr")!;
+    expect(bazarr.networks).toEqual(["arrstack", "bazarr_docker_api"]);
+    expect(bazarr.dependsOn.map((d) => d.service)).toContain("bazarr-docker-proxy");
+    expect(bazarr.extraEnv).toContainEqual({ key: "BAZARR_MANAGED_CONTAINERS", value: "true" });
+    expect(bazarr.extraEnv).toContainEqual({
+      key: "DOCKER_HOST",
+      value: "tcp://bazarr-docker-proxy:2375",
+    });
+
+    const sonarr = ctx.services.find((s) => s.id === "sonarr")!;
+    expect(sonarr.networks).toEqual(["arrstack"]);
+
+    const output = renderCompose(services, baseOpts);
+    expect(output).toContain("bazarr_docker_api:\n    internal: true");
+    expect(output).toContain("image: lscr.io/linuxserver/socket-proxy:latest");
+    expect(output).toContain("read_only: true");
+    expect(output).toContain("VOLUMES=1");
+    expect(output).toContain("CONTAINERS=1");
+    expect(output).toContain("IMAGES=1");
+    expect(output).toContain("NETWORKS=1");
+    expect(output).toContain("POST=1");
+    expect(output).toContain("BAZARR_MANAGED_CONTAINERS=true");
+    expect(output).toContain("DOCKER_HOST=tcp://bazarr-docker-proxy:2375");
+  });
+
   test("arrstack network is defined", () => {
     const services = getServices(["sonarr"]);
     const output = renderCompose(services, baseOpts);

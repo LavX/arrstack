@@ -158,6 +158,9 @@ A: The editor uses `crypto.randomUUID()` which requires a secure context. Access
 **Q: AI translation does nothing (or where did the `ai-subtitle-translator` container go)?**
 A: Bazarr+ 2.8+ runs AI subtitle translation directly in-process via the built-in **Translation** page (`/translation`), so the standalone `ai-subtitle-translator` sidecar container is no longer needed. Open Bazarr+ **Translation** and add an OpenRouter, Gemini, OpenAI-compatible, or AI Harness connection.
 
+**Q: Plugin Hub says Docker OCI / managed containers are unavailable (AI Harness, Whisper GPU).**
+A: Docker OCI managed containers are opt-in because Docker API write access is host root-equivalent. Re-run `arrstack install`, toggle **Bazarr+ Docker OCI plugins** on under **SYSTEM**, and apply changes. That deploys an isolated `bazarr-docker-proxy` container on an internal-only `bazarr_docker_api` network and sets `BAZARR_MANAGED_CONTAINERS=true` and `DOCKER_HOST=tcp://bazarr-docker-proxy:2375` on Bazarr+.
+
 **Q: Socket.IO live updates fail behind HTTPS Caddy.**
 A: Bazarr+ 2.8.2+ requires reverse-proxy IPs in `general.trusted_proxy` so `X-Forwarded-Proto` is honored. Fresh installs configure `127.0.0.1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16` automatically; on older installs, add your Docker bridge CIDR under **Settings, General, Trusted Proxy** and restart Bazarr+.
 

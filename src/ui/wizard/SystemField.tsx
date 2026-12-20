@@ -1,19 +1,22 @@
 /** @jsxImportSource react */
 import React from "react";
-import { Box } from "ink";
+import { Box, Text } from "ink";
 import { SectionBox } from "../shared/SectionBox.js";
 import { TextInput } from "../shared/TextInput.js";
+import { colors } from "../shared/theme.js";
 
 interface SystemFieldProps {
   timezone: string;
   puid: number;
   pgid: number;
   subtitleLanguages: string; // comma-separated ISO 639-1 codes, e.g. "en, hu"
+  bazarrManagedContainers?: boolean;
   onTimezoneChange: (val: string) => void;
   onPuidChange: (val: string) => void;
   onSubtitleLanguagesChange: (val: string) => void;
+  onBazarrManagedContainersChange?: (val: boolean) => void;
   isFocused: boolean;
-  focusedField: number; // 0=tz, 1=uid/gid, 2=subs langs
+  focusedField: number; // 0=tz, 1=uid/gid, 2=subs langs, 3=bazarr Docker OCI
 }
 
 export function SystemField({
@@ -21,6 +24,7 @@ export function SystemField({
   puid,
   pgid,
   subtitleLanguages,
+  bazarrManagedContainers = false,
   onTimezoneChange,
   onPuidChange,
   onSubtitleLanguagesChange,
@@ -28,6 +32,7 @@ export function SystemField({
   focusedField,
 }: SystemFieldProps) {
   const puidPgid = `${puid}/${pgid}`;
+  const mark = bazarrManagedContainers ? "x" : " ";
 
   return (
     <SectionBox title="SYSTEM" isFocused={isFocused}>
@@ -56,6 +61,20 @@ export function SystemField({
           isFocused={focusedField === 2}
         />
       </Box>
+      <Box>
+        <Text color={focusedField === 3 ? colors.accent : undefined}>
+          [{mark}] Bazarr+ Docker OCI plugins
+        </Text>
+        <Text color={colors.muted}>
+          {"  "}(AI Harness, Whisper GPU via socket proxy; space toggles)
+        </Text>
+      </Box>
+      <Text color={colors.muted}>
+        {"  "}
+        {bazarrManagedContainers
+          ? "enabled: isolated docker socket proxy (host root-equivalent API)"
+          : "off by default: keeps Bazarr+ isolated from the Docker daemon"}
+      </Text>
     </SectionBox>
   );
 }

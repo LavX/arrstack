@@ -32,7 +32,7 @@ const SEC_LOCALDNS = 5;   // 1 field when disabled; 3 when enabled:
                           //   0 = hostnames toggle
                           //   1 = install dnsmasq sub-toggle
                           //   2 = tld
-const SEC_SYSTEM = 6;     // 3 fields: timezone, puid/pgid, subtitle langs
+const SEC_SYSTEM = 6;     // 4 fields: timezone, puid/pgid, subtitle langs, Bazarr+ Docker OCI
 const SEC_VPN = 7;        // 1 field when none; 5 when gluetun; 8 when gluetun+custom
                           //   0 = mode radio (none | gluetun)
                           //   1 = provider radio (mullvad | protonvpn | custom)
@@ -62,7 +62,7 @@ function sectionFieldCount(
       // mode radio + domain + token (only if duckdns/cloudflare)
       return remoteMode !== "none" ? 3 : 1;
     case SEC_LOCALDNS: return localDnsEnabled ? 3 : 1;
-    case SEC_SYSTEM:   return 3;
+    case SEC_SYSTEM:   return 4;
     case SEC_VPN:
       if (vpnMode !== "gluetun") return 1;
       return vpnProvider === "custom" ? 8 : 5;
@@ -255,6 +255,11 @@ export function Form({ initial, isReconfigure, onSubmit, onCancel }: FormProps) 
         ws.setLocalDnsInstallDnsmasq(!ws.localDnsInstallDnsmasq);
         return;
       }
+      // Bazarr+ Docker OCI managed containers toggle
+      if (activeSectionIndex === SEC_SYSTEM && activeFieldIndex === 3) {
+        ws.setBazarrManagedContainers(!ws.bazarrManagedContainers);
+        return;
+      }
       // GPU radio: cycle to next
       if (activeSectionIndex === SEC_GPU) {
         const gpuOptions = ["none", ...ws.detectedGpus.map(g => g.vendor)].filter(
@@ -391,6 +396,7 @@ export function Form({ initial, isReconfigure, onSubmit, onCancel }: FormProps) 
         puid={ws.puid}
         pgid={ws.pgid}
         subtitleLanguages={ws.subtitleLanguages}
+        bazarrManagedContainers={ws.bazarrManagedContainers}
         onTimezoneChange={ws.setTimezone}
         onPuidChange={(v) => {
           const [p, g] = v.split("/").map(Number);
@@ -398,6 +404,7 @@ export function Form({ initial, isReconfigure, onSubmit, onCancel }: FormProps) 
           if (!isNaN(g)) ws.setPgid(g);
         }}
         onSubtitleLanguagesChange={ws.setSubtitleLanguages}
+        onBazarrManagedContainersChange={ws.setBazarrManagedContainers}
         isFocused={activeSectionIndex === SEC_SYSTEM}
         focusedField={systemFocusedField}
       />

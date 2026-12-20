@@ -62,6 +62,9 @@ export interface WizardState {
   vpnEndpointPort: string; // kept as string in UI; parsed on submit
   vpnServerPublicKey: string;
   subtitleLanguages: string; // user-entered, comma-separated "en, hu"
+  // Opt-in Docker OCI runtime for Bazarr+ 2.8+ Plugin Hub managed containers
+  // via an internal-only socket proxy.
+  bazarrManagedContainers?: boolean;
 
   // Meta
   hostname: string;
@@ -105,8 +108,14 @@ export function buildStateFromWizard(
 
   // Bazarr+ bundle: when bazarr is checked, auto-add FlareSolverr for Cloudflare-gated providers.
   // AI subtitle translation runs in-process inside Bazarr+ 2.8+, so no translator sidecar is needed.
+  // When Docker OCI managed containers are opted in, also add the isolated socket proxy.
+  const bazarrManagedContainers =
+    Boolean(ws.bazarrManagedContainers) && enabledIds.includes("bazarr");
   if (enabledIds.includes("bazarr")) {
     if (!enabledIds.includes("flaresolverr")) enabledIds.push("flaresolverr");
+    if (bazarrManagedContainers && !enabledIds.includes("bazarr-docker-proxy")) {
+      enabledIds.push("bazarr-docker-proxy");
+    }
   }
 
   const extraPaths = ws.extraPaths
@@ -194,6 +203,7 @@ export function buildStateFromWizard(
       .split(",")
       .map((s) => s.trim().toLowerCase())
       .filter((s) => /^[a-z]{2}$/.test(s)),
+    bazarr_managed_containers: bazarrManagedContainers,
     api_keys: apiKeys,
     // Carry persisted long-lived secrets forward so reconfigure/resume doesn't
     // rotate the Bazarr/translator AES key or the Flask secret. install.ts
@@ -224,10 +234,10 @@ function readExistingAdminPassword(installDir: string): string | null {
 
 // Services managed automatically by the installer, hidden from the user grid
 // Infrastructure: caddy, ddns containers, dnsmasq
-// Bazarr+ deps: flaresolverr (bundled with Bazarr+)
+// Bazarr+ deps: flaresolverr, bazarr-docker-proxy (auto-managed with Bazarr+)
 const AUTO_MANAGED_SERVICES = new Set([
   "caddy", "cloudflare-ddns", "duckdns-updater", "dnsmasq", "deunhealth",
-  "flaresolverr",
+  "flaresolverr", "bazarr-docker-proxy",
 ]);
 
 function buildInitialServices(existingEnabled?: string[]): WizardServiceItem[] {
@@ -364,6 +374,9 @@ export function useWizardState(existingState?: Partial<State> | null) {
   );
   const [subtitleLanguages, setSubtitleLanguages] = useState<string>(
     existingState?.subtitle_languages?.join(", ") ?? "en",
+  );
+  const [bazarrManagedContainers, setBazarrManagedContainers] = useState<boolean>(
+    existingState?.bazarr_managed_containers ?? false,
   );
 
   const [hostname] = useState(() => {
@@ -511,6 +524,7 @@ export function useWizardState(existingState?: Partial<State> | null) {
       vpnEndpointPort,
       vpnServerPublicKey,
       subtitleLanguages,
+      bazarrManagedContainers,
       hostname,
       loading,
       caddyHttpPort,
@@ -592,6 +606,8 @@ export function useWizardState(existingState?: Partial<State> | null) {
     setVpnServerPublicKey,
     subtitleLanguages,
     setSubtitleLanguages,
+    bazarrManagedContainers,
+    setBazarrManagedContainers,
 
     // Meta
     hostname,

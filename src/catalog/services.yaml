@@ -125,6 +125,29 @@ services:
     default: true
     requiresAdminAuth: false
 
+  - id: bazarr-docker-proxy
+    name: Bazarr+ Docker Proxy
+    description: Scoped Docker API socket proxy for Bazarr+ managed OCI plugins (AI Harness, Whisper GPU, FlareSolverr)
+    category: subtitle
+    image: lscr.io/linuxserver/socket-proxy
+    tag: "latest"
+    ports: []
+    configPath: /config
+    mounts: {}
+    envVars:
+      CONTAINERS: "1"
+      IMAGES: "1"
+      NETWORKS: "1"
+      VOLUMES: "1"
+      INFO: "1"
+      POST: "1"
+    dependsOn: []
+    health:
+      type: tcp
+      port: 2375
+    default: false
+    requiresAdminAuth: false
+
   - id: jellyfin
     name: Jellyfin
     description: Free and open-source media server

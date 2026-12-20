@@ -1,6 +1,10 @@
 networks:
   arrstack:
     driver: bridge
+{{#if hasBazarrDockerProxy}}
+  bazarr_docker_api:
+    internal: true
+{{/if}}
 
 services:
 {{#each services}}
@@ -13,6 +17,15 @@ services:
       dockerfile: {{build.dockerfile}}
 {{/if}}
     restart: unless-stopped
+{{#if readOnly}}
+    read_only: true
+{{/if}}
+{{#if tmpfs}}
+    tmpfs:
+{{#each tmpfs}}
+      - {{this}}
+{{/each}}
+{{/if}}
     logging:
       driver: json-file
       options:
@@ -36,7 +49,9 @@ services:
     network_mode: "service:gluetun"
 {{else}}
     networks:
-      - arrstack
+{{#each networks}}
+      - {{this}}
+{{/each}}
 {{/if}}
 {{#if ports}}
     ports:

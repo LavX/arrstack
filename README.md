@@ -110,6 +110,7 @@ Twelve services, grouped by role. Each runs in its own container under the share
 | Trailers | Trailarr | Trailer fetcher, API key read from `/config/.env`, Sonarr and Radarr connections seeded by the installer |
 | Optional | gluetun | WireGuard VPN namespace for qBittorrent |
 | Optional | dnsmasq | LAN-wide DNS for `*.<your TLD>` hostnames (wizard default `arrstack.local`) |
+| Optional | bazarr-docker-proxy | Isolated Docker socket proxy for Bazarr+ managed OCI plugins (AI Harness, Whisper GPU), opt-in via wizard |
 
 ## How auto-wiring works
 

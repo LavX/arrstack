@@ -61,6 +61,12 @@ Bazarr+ 2.8+ runs AI subtitle translation directly in-process via its built-in *
 3. Add an **OpenRouter** (or Gemini / OpenAI-compatible) connection, paste your API key, pick a model (such as `google/gemini-2.5-flash-lite`), test the connection, and save.
 4. Optional: browse **Plugins** (`http://localhost:6767/plugins`) to install Bazarr+ 2.8.3+ extensions such as **AI Subtitle Repair** or **Subtitle Workflows**.
 
+### Managed Docker OCI plugins (AI Harness, Whisper GPU)
+
+Bazarr+ 2.8+ can also launch managed Docker OCI containers from **Plugin Hub** (such as **AI Harness** for Claude Code / Codex CLI / OpenCode, **Whisper GPU (NVIDIA CUDA)**, **Whisper GPU (AMD / Intel Vulkan)**, or managed FlareSolverr). Because Docker Engine API write access is host root-equivalent, this is off by default in the wizard.
+
+To enable it, toggle **Bazarr+ Docker OCI plugins** under **SYSTEM** in `arrstack install` (or re-run the wizard to apply it to an existing stack). arrstack deploys `lscr.io/linuxserver/socket-proxy` (`bazarr-docker-proxy`) on an isolated internal-only network (`bazarr_docker_api`) reachable only by Bazarr+, with `BAZARR_MANAGED_CONTAINERS=true` and `DOCKER_HOST=tcp://bazarr-docker-proxy:2375`.
+
 Trigger a manual translation on one item first. Open a movie in Bazarr+, Actions, Translate to test cost and quality. Then enable automatic translation if you want it.
 
 ## Private indexers in Prowlarr

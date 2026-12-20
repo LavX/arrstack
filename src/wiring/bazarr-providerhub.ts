@@ -405,6 +405,31 @@ export async function configureBazarrProviderHub(
             }
             notifyProgress();
           }
+        } else if (prior.job_id !== null && prior.awaiting_session) {
+          // Newly accepted 202 job whose initial polls never returned a valid
+          // session (e.g. transient 5xx or malformed job responses): probe once
+          // and keep pending if lookups are still unavailable, rather than
+          // prematurely marking the absent provider provisioned.
+          const lookup = await fetchSystemJob(base, headers, prior.job_id);
+          if (lookup.status === "unavailable") {
+            log(
+              `Provider Hub: ${target.id} job ${prior.job_id} lookup unavailable (${lookup.reason}); preserving pending state`,
+            );
+            continue;
+          }
+          // Without a previously captured session, we cannot prove the job
+          // belongs to the same Bazarr+ process session across restarts, so
+          // take the conservative non-reinstall branch.
+          delete pendingJobs[target.id];
+          if (!existing) {
+            provisioned.add(target.id);
+            notifyProgress();
+            log(
+              `Provider Hub: ${target.id} prior job ${prior.job_id} had no captured session and provider is absent; not reinstalling`,
+            );
+            continue;
+          }
+          notifyProgress();
         } else {
           // Legacy numeric or unkeyed pending job (no session to match against).
           delete pendingJobs[target.id];
@@ -495,7 +520,8 @@ export async function configureBazarrProviderHub(
       const jobId = await extractJobId(res);
       // Persist accepted job BEFORE polling so a timeout or crash never loses
       // evidence that Bazarr+ accepted this installation asynchronously.
-      pendingJobs[target.id] = { job_id: jobId ?? null };
+      pendingJobs[target.id] =
+        jobId !== undefined ? { job_id: jobId, awaiting_session: true } : { job_id: null };
       notifyProgress();
       try {
         await waitForInstalled(
@@ -508,7 +534,7 @@ export async function configureBazarrProviderHub(
           wasPreviouslyFailed,
           (session) => {
             if (pendingJobs[target.id] && pendingJobs[target.id].session !== session) {
-              pendingJobs[target.id] = { ...pendingJobs[target.id], session };
+              pendingJobs[target.id] = { job_id: pendingJobs[target.id].job_id, session };
               notifyProgress();
             }
           },
@@ -561,7 +587,11 @@ function buildInstallPayload(entry: CatalogEntry | undefined): Record<string, un
 async function extractJobId(res: Response): Promise<number | undefined> {
   try {
     const body = (await res.json()) as { job_id?: unknown };
-    return typeof body?.job_id === "number" ? body.job_id : undefined;
+    return typeof body?.job_id === "number" &&
+      Number.isSafeInteger(body.job_id) &&
+      body.job_id > 0
+      ? body.job_id
+      : undefined;
   } catch {
     return undefined;
   }

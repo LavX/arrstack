@@ -11,12 +11,9 @@ import { runResume } from "./usecase/resume.js";
 import { showPassword } from "./usecase/show-password.js";
 import { runUninstall } from "./usecase/uninstall.js";
 import { tailLogs } from "./usecase/logs.js";
-import { purgeInstallDir } from "./usecase/cleanup.js";
-import { cleanupBazarrManagedOci } from "./wiring/bazarr-oci.js";
+import { resetInstallDirForFresh } from "./usecase/cleanup.js";
 import { runHosts, revertHosts } from "./usecase/hosts.js";
-import { exec } from "./lib/exec.js";
 import { shellQuote } from "./lib/shell.js";
-import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 // A previous `sudo` install can leave admin.txt root-owned; a later non-sudo
@@ -52,39 +49,7 @@ program
   .action(async (opts) => {
     const installDir = resolve(opts.installDir ?? `${process.env.HOME}/arrstack`);
     if (opts.fresh) {
-      const composeFile = join(installDir, "docker-compose.yml");
-      if (existsSync(composeFile)) {
-        console.log("Stopping and removing existing containers...");
-        const down = await exec(
-          ["docker", "compose", "-f", composeFile, "down", "--remove-orphans"],
-          { timeoutMs: 120_000 }
-        );
-        if (!down.ok) {
-          console.warn(`docker compose down returned an error: ${down.stderr}`);
-        }
-      }
-      const ociCleanup = await cleanupBazarrManagedOci(installDir, {
-        log: (msg) => console.log(msg),
-      });
-      if (ociCleanup.incomplete) {
-        const filter = ociCleanup.ownerId
-          ? `--filter label=bazarr-plus.managed=true --filter label=bazarr-plus.owner=${ociCleanup.ownerId}`
-          : "--filter label=bazarr-plus.managed=true";
-        console.warn(
-          `Warning: Bazarr+ managed OCI cleanup was incomplete. Inspect leftover resources with: docker ps -a ${filter}`,
-        );
-      }
-      const removed = await purgeInstallDir(installDir, {
-        preserveOciOwnerId: ociCleanup.incomplete,
-      });
-      for (const path of removed) {
-        console.log(`Removed: ${path}`);
-      }
-      if (ociCleanup.incomplete) {
-        console.warn(
-          `Preserved ${join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id")} so remaining OCI resources can be cleaned up.`,
-        );
-      }
+      await resetInstallDirForFresh(installDir);
     }
     // --fresh purges the dir (removing admin.txt) just above, so only guard a
     // resume/reconfigure over an existing install.

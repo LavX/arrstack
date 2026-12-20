@@ -1,8 +1,8 @@
 import { test, expect } from "bun:test";
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync, readFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, mkdirSync, existsSync, readFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { purgeInstallDir } from "../../src/usecase/cleanup.js";
+import { purgeInstallDir, resetInstallDirForFresh } from "../../src/usecase/cleanup.js";
 import { runUninstall } from "../../src/usecase/uninstall.js";
 import { writeState } from "../../src/state/store.js";
 
@@ -148,4 +148,86 @@ test("runUninstall cleans Bazarr+ managed OCI resources before purging config/ a
   });
   expect(existsSync(join(failDir, "config", "bazarr", "other.txt"))).toBe(false);
   expect(readFileSync(join(failHub, "oci_owner_id"), "utf-8").trim()).toBe(ownerId);
+});
+
+test("resetInstallDirForFresh (--fresh) removes managed OCI containers & cache volumes before purge, and preserves an unreadable oci_owner_id IN PLACE", async () => {
+  const ownerId = "aabbccdd11223344";
+  const ctrId = "1111111111111111111111111111111111111111111111111111111111111111";
+  const volName = "bazarr-plus-aabbccdd-whisper-cache";
+
+  // Case 1: Clean --fresh removes managed container & cache volume, then purges config/.
+  const freshDir = mkdtempSync(join(tmpdir(), "arrstack-fresh-ok-"));
+  const freshHub = join(freshDir, "config", "bazarr", "provider_hub");
+  mkdirSync(freshHub, { recursive: true });
+  writeFileSync(join(freshHub, "oci_owner_id"), `${ownerId}\n`);
+  writeFileSync(join(freshDir, "docker-compose.yml"), "services:\n  bazarr:\n    image: x\n");
+  writeFileSync(join(freshDir, "state.json"), "{}");
+
+  const removedVols: string[] = [];
+  const okRes = await resetInstallDirForFresh(freshDir, {
+    log: () => {},
+    warn: () => {},
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv[1] === "ps") return { ok: true, code: 0, stdout: `${ctrId}\n`, stderr: "" };
+      if (argv[1] === "inspect" && argv.includes("{{json .}}")) {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({
+            Id: ctrId,
+            Config: { Labels: { "bazarr-plus.managed": "true", "bazarr-plus.owner": ownerId } },
+          }),
+          stderr: "",
+        };
+      }
+      if (argv[1] === "volume" && argv[2] === "ls") return { ok: true, code: 0, stdout: `${volName}\n`, stderr: "" };
+      if (argv[1] === "volume" && argv[2] === "inspect") {
+        return {
+          ok: true,
+          code: 0,
+          stdout: JSON.stringify({
+            Name: volName,
+            Labels: { "bazarr-plus.managed": "true", "bazarr-plus.owner": ownerId },
+          }),
+          stderr: "",
+        };
+      }
+      if (argv[1] === "volume" && argv[2] === "rm") {
+        removedVols.push(argv[3]);
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  expect(okRes.ociCleanup.removedContainers).toEqual([ctrId]);
+  expect(removedVols).toEqual([volName]);
+  expect(okRes.ownerIdPreserved).toBe(false);
+  expect(existsSync(join(freshDir, "config"))).toBe(false);
+
+  // Case 2: Unreadable (mode 000) oci_owner_id inside a writable directory MUST survive purge IN PLACE!
+  if (typeof process.getuid === "function" && process.getuid() === 0) return;
+  const unreadableDir = mkdtempSync(join(tmpdir(), "arrstack-fresh-unreadable-"));
+  const unreadableHub = join(unreadableDir, "config", "bazarr", "provider_hub");
+  mkdirSync(unreadableHub, { recursive: true });
+  const ownerPath = join(unreadableHub, "oci_owner_id");
+  writeFileSync(ownerPath, `${ownerId}\n`);
+  writeFileSync(join(unreadableDir, "config", "bazarr", "sibling.txt"), "delete me");
+  chmodSync(ownerPath, 0o000);
+
+  const warns: string[] = [];
+  try {
+    const res = await resetInstallDirForFresh(unreadableDir, {
+      log: () => {},
+      warn: (m) => warns.push(m),
+      execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+    });
+    expect(res.ociCleanup.incomplete).toBe(true);
+    expect(res.ownerIdPreserved).toBe(true);
+    expect(existsSync(ownerPath)).toBe(true);
+    expect(existsSync(join(unreadableDir, "config", "bazarr", "sibling.txt"))).toBe(false);
+    expect(warns.some((w) => w.includes("Preserved") && w.includes(ownerPath))).toBe(true);
+  } finally {
+    try { chmodSync(ownerPath, 0o600); } catch { /* ignore */ }
+  }
 });

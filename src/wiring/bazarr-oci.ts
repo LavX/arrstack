@@ -5,10 +5,12 @@ import { exec, type ExecResult } from "../lib/exec.js";
 // Matches Bazarr+ 2.8.3 bazarr/provider_hub/runtime/oci.py OWNER_ID_RE & _CONTAINER_ID_RE.
 const OWNER_ID_RE = /^[0-9a-f]{16}$/;
 const CONTAINER_ID_RE = /^[0-9a-f]{12,64}$/;
+const FULL_HEX_ID_RE = /^[0-9a-f]{64}$/;
 const MANAGED_LABEL = "bazarr-plus.managed";
 const OWNER_LABEL = "bazarr-plus.owner";
 const CREATOR_LABEL = "bazarr-plus.creator";
-const NOT_FOUND_RE = /no such (object|container|network)/i;
+const NOT_FOUND_RE = /(no such (object|container|network|volume)|(?:container|network|volume)\s+\S+\s+not found)/i;
+const NO_SUCH_SERVICE_RE = /no such service:\s*bazarr\b/i;
 
 export type ExecFn = (
   cmd: string | string[],
@@ -25,17 +27,19 @@ export interface OciCleanupResult {
   ownerId: string | null;
   removedContainers: string[];
   removedNetworks: string[];
+  removedVolumes: string[];
   skippedForeignContainers: string[];
   skippedForeignNetworks: string[];
+  skippedForeignVolumes: string[];
   incomplete: boolean;
   errors: string[];
 }
 
 export function inspectBazarrOciOwnerId(installDir: string): OwnerIdReadResult {
   const path = join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id");
-  let raw: string;
+  let rawBytes: Buffer;
   try {
-    raw = readFileSync(path, "utf-8").trim();
+    rawBytes = readFileSync(path);
   } catch (err: any) {
     if (err && err.code === "ENOENT") {
       return { status: "absent" };
@@ -45,6 +49,17 @@ export function inspectBazarrOciOwnerId(installDir: string): OwnerIdReadResult {
       error: `could not read ${path}: ${err?.message ?? String(err)}`,
     };
   }
+  // Match Bazarr+ 2.8.3 oci.py:273-278 ASCII decoding: reject any non-ASCII byte
+  // (including UTF-8 BOM or Unicode whitespace) rather than silently stripping it.
+  for (const byte of rawBytes) {
+    if (byte >= 0x80) {
+      return {
+        status: "malformed",
+        error: `non-ASCII byte in ${path} (expected 16 lowercase hex ASCII chars)`,
+      };
+    }
+  }
+  const raw = rawBytes.toString("ascii").trim();
   if (!OWNER_ID_RE.test(raw)) {
     return {
       status: "malformed",
@@ -59,6 +74,11 @@ export function readBazarrOciOwnerId(installDir: string): string | null {
   return res.status === "ok" ? res.ownerId : null;
 }
 
+type SelfIdResolution =
+  | { status: "found"; id: string }
+  | { status: "absent" }
+  | { status: "failed"; error: string };
+
 type CreatorVerdict =
   | { status: "ours" }
   | { status: "foreign"; creator: string }
@@ -67,47 +87,68 @@ type CreatorVerdict =
 async function resolveSelfBazarrContainerId(
   installDir: string,
   run: ExecFn,
-  errors: string[],
-  log: (msg: string) => void,
-): Promise<string | null> {
+): Promise<SelfIdResolution> {
   const composeFile = join(installDir, "docker-compose.yml");
   if (!existsSync(composeFile)) {
-    return null;
+    return { status: "absent" };
   }
   const ps = await run(
     ["docker", "compose", "-f", composeFile, "ps", "-a", "--no-trunc", "-q", "bazarr"],
     { timeoutMs: 15_000 },
   );
   if (!ps.ok) {
-    const msg = `could not resolve this install's bazarr container ID: ${ps.stderr.trim() || `exit ${ps.code}`}`;
-    errors.push(msg);
-    log(`Warning: ${msg}`);
-    return null;
+    // When the user removed Bazarr+ from the compose stack, `compose ps bazarr`
+    // exits non-zero with "no such service: bazarr". Treat that as confirmed absence.
+    if (NO_SUCH_SERVICE_RE.test(ps.stderr)) {
+      return { status: "absent" };
+    }
+    return {
+      status: "failed",
+      error: `could not resolve this install's bazarr container ID: ${ps.stderr.trim() || `exit ${ps.code}`}`,
+    };
   }
   const ids = ps.stdout
     .split(/\s+/)
     .map((s) => s.trim())
     .filter(Boolean);
-  if (ids.length === 0) return null;
+  if (ids.length === 0) return { status: "absent" };
   const candidate = ids[0];
   if (!CONTAINER_ID_RE.test(candidate)) {
-    const msg = `unexpected bazarr container ID format from docker compose ps: ${candidate}`;
-    errors.push(msg);
-    log(`Warning: ${msg}`);
-    return null;
+    return {
+      status: "failed",
+      error: `unexpected bazarr container ID format from docker compose ps: ${candidate}`,
+    };
   }
-  if (candidate.length === 64) {
-    return candidate;
+  if (FULL_HEX_ID_RE.test(candidate)) {
+    return { status: "found", id: candidate };
   }
+  // Compose returned a truncated ID: expand to full 64-char ID; fail closed if expansion fails.
   const fullInsp = await run(
     ["docker", "inspect", "--type", "container", "--format", "{{.Id}}", candidate],
     { timeoutMs: 15_000 },
   );
-  const fullId = fullInsp.ok ? fullInsp.stdout.trim() : "";
-  if (fullId.length === 64 && CONTAINER_ID_RE.test(fullId)) {
-    return fullId;
+  if (!fullInsp.ok) {
+    if (NOT_FOUND_RE.test(fullInsp.stderr)) {
+      return { status: "absent" };
+    }
+    return {
+      status: "failed",
+      error: `could not expand short bazarr container ID ${candidate}: ${fullInsp.stderr.trim() || `exit ${fullInsp.code}`}`,
+    };
   }
-  return candidate;
+  const fullId = fullInsp.stdout.trim();
+  if (!FULL_HEX_ID_RE.test(fullId)) {
+    return {
+      status: "failed",
+      error: `docker inspect returned non-full bazarr container ID for ${candidate}`,
+    };
+  }
+  return { status: "found", id: fullId };
+}
+
+function isSelfContainer(fullId: string, selfId: string | null): boolean {
+  if (!selfId) return false;
+  return fullId === selfId || (selfId.length < 64 && fullId.startsWith(selfId));
 }
 
 /**
@@ -123,7 +164,7 @@ async function checkCreatorOwnership(
 ): Promise<CreatorVerdict> {
   const rawCreator = labels?.[CREATOR_LABEL];
   const creator = typeof rawCreator === "string" ? rawCreator.trim() : "";
-  if (!creator || (selfId && creator === selfId)) {
+  if (!creator || (selfId && FULL_HEX_ID_RE.test(selfId) && creator === selfId)) {
     return { status: "ours" };
   }
   const inspect = await run(
@@ -153,55 +194,101 @@ function hasOurLabels(
   );
 }
 
+/**
+ * Mirrors Bazarr+ 2.8.3 `_detach_self` (bazarr/provider_hub/runtime/oci.py:2164-2183):
+ * disconnect ONLY this install's verified Bazarr+ container if attached to a
+ * managed front network before `docker network rm`. Unrelated endpoints stay attached.
+ */
+async function detachSelfFromNetwork(
+  run: ExecFn,
+  fullNetId: string,
+  attached: Record<string, unknown> | undefined,
+  selfId: string | null,
+): Promise<string | null> {
+  if (!selfId || !attached || typeof attached !== "object") return null;
+  const selfAttached = Object.keys(attached).some(
+    (key) => key === selfId || key.startsWith(selfId) || selfId.startsWith(key),
+  );
+  if (!selfAttached) return null;
+  const disc = await run(
+    ["docker", "network", "disconnect", "-f", fullNetId, selfId],
+    { timeoutMs: 15_000 },
+  );
+  if (disc.ok || NOT_FOUND_RE.test(disc.stderr)) return null;
+  return `could not disconnect bazarr container ${selfId.slice(0, 12)} from managed OCI network ${fullNetId}: ${disc.stderr.trim() || `exit ${disc.code}`}`;
+}
+
+export interface OciCleanupOptions {
+  execFn?: ExecFn;
+  log?: (msg: string) => void;
+  selfContainerId?: string | null;
+  /**
+   * Remove Bazarr+ managed cache volumes (`bazarr-plus-<owner8>-<plugin>-cache`).
+   * Set ONLY on destructive purge (`uninstall --purge` and `install --fresh`),
+   * never when merely disabling OCI on reconfigure/update (Bazarr+ preserves cache
+   * volumes across restarts and disable/re-enable).
+   */
+  removeVolumes?: boolean;
+}
+
 // When a user disables Bazarr+ Docker OCI managed containers, uninstalls, or
 // starts a --fresh install, Bazarr+ can no longer idle-stop or clean up managed
 // containers (such as Whisper GPU containers holding VRAM) or their private
 // networks. Scope cleanup strictly to THIS Bazarr+ install: require
 // bazarr-plus.managed=true, bazarr-plus.owner=<ownerId>, re-inspect every
-// candidate before removal, act on verified full IDs, never remove Bazarr+'s
-// own container, and protect objects created by another still-existing Bazarr+
-// container (shared/copied oci_owner_id).
+// candidate before removal, act on verified 64-char full IDs, never remove
+// Bazarr+'s own container, and protect objects created by another still-existing
+// Bazarr+ container (shared/copied oci_owner_id).
 export async function cleanupBazarrManagedOci(
   installDir: string,
-  opts: { execFn?: ExecFn; log?: (msg: string) => void; selfContainerId?: string | null } = {},
+  opts: OciCleanupOptions = {},
 ): Promise<OciCleanupResult> {
   const run = opts.execFn ?? exec;
   const log = opts.log ?? (() => {});
+  const emptyResult = (
+    ownerId: string | null,
+    incomplete: boolean,
+    errors: string[],
+  ): OciCleanupResult => ({
+    ownerId,
+    removedContainers: [],
+    removedNetworks: [],
+    removedVolumes: [],
+    skippedForeignContainers: [],
+    skippedForeignNetworks: [],
+    skippedForeignVolumes: [],
+    incomplete,
+    errors,
+  });
+
   const inspected = inspectBazarrOciOwnerId(installDir);
   if (inspected.status === "absent") {
-    return {
-      ownerId: null,
-      removedContainers: [],
-      removedNetworks: [],
-      skippedForeignContainers: [],
-      skippedForeignNetworks: [],
-      incomplete: false,
-      errors: [],
-    };
+    return emptyResult(null, false, []);
   }
   if (inspected.status !== "ok") {
     log(
       `Warning: OCI cleanup skipped (${inspected.error}); inspect managed containers manually with 'docker ps -a --filter label=bazarr-plus.managed=true'`,
     );
-    return {
-      ownerId: null,
-      removedContainers: [],
-      removedNetworks: [],
-      skippedForeignContainers: [],
-      skippedForeignNetworks: [],
-      incomplete: true,
-      errors: [inspected.error],
-    };
+    return emptyResult(null, true, [inspected.error]);
   }
 
   const ownerId = inspected.ownerId;
   const managedFilter = `label=${MANAGED_LABEL}=true`;
   const ownerFilter = `label=${OWNER_LABEL}=${ownerId}`;
   const errors: string[] = [];
-  const selfId =
-    opts.selfContainerId !== undefined
-      ? opts.selfContainerId
-      : await resolveSelfBazarrContainerId(installDir, run, errors, log);
+
+  let selfId: string | null;
+  if (opts.selfContainerId !== undefined) {
+    selfId = opts.selfContainerId;
+  } else {
+    const resolved = await resolveSelfBazarrContainerId(installDir, run);
+    if (resolved.status === "failed") {
+      // Fail closed: never run destructive cleanup when self-ID resolution fails.
+      log(`Warning: OCI cleanup aborted (${resolved.error})`);
+      return emptyResult(ownerId, true, [resolved.error]);
+    }
+    selfId = resolved.status === "found" ? resolved.id : null;
+  }
 
   const removedContainers: string[] = [];
   const skippedForeignContainers: string[] = [];
@@ -244,13 +331,13 @@ export async function cleanupBazarrManagedOci(
         info?.Config?.Labels && typeof info.Config.Labels === "object"
           ? info.Config.Labels
           : undefined;
-      if (!CONTAINER_ID_RE.test(fullId)) {
-        const msg = `invalid container ID returned when inspecting ${id}`;
+      if (!FULL_HEX_ID_RE.test(fullId)) {
+        const msg = `docker inspect did not return a full 64-char container ID for ${id}`;
         errors.push(msg);
         log(`Warning: ${msg}`);
         continue;
       }
-      if (selfId && fullId === selfId) {
+      if (isSelfContainer(fullId, selfId)) {
         continue;
       }
       if (!hasOurLabels(labels, ownerId)) {
@@ -310,7 +397,11 @@ export async function cleanupBazarrManagedOci(
         log(`Warning: ${msg}`);
         continue;
       }
-      let info: { Id?: unknown; Labels?: Record<string, unknown> };
+      let info: {
+        Id?: unknown;
+        Labels?: Record<string, unknown>;
+        Containers?: Record<string, unknown>;
+      };
       try {
         info = JSON.parse(insp.stdout.trim());
       } catch {
@@ -322,8 +413,8 @@ export async function cleanupBazarrManagedOci(
       const fullNetId = typeof info?.Id === "string" ? info.Id.trim() : "";
       const labels =
         info?.Labels && typeof info.Labels === "object" ? info.Labels : undefined;
-      if (!CONTAINER_ID_RE.test(fullNetId)) {
-        const msg = `invalid network ID returned when inspecting ${netId}`;
+      if (!FULL_HEX_ID_RE.test(fullNetId)) {
+        const msg = `docker network inspect did not return a full 64-char network ID for ${netId}`;
         errors.push(msg);
         log(`Warning: ${msg}`);
         continue;
@@ -344,6 +435,11 @@ export async function cleanupBazarrManagedOci(
         log(`Warning: ${creatorCheck.error}`);
         continue;
       }
+      const detachErr = await detachSelfFromNetwork(run, fullNetId, info.Containers, selfId);
+      if (detachErr) {
+        errors.push(detachErr);
+        log(`Warning: ${detachErr}`);
+      }
       const netRm = await run(["docker", "network", "rm", fullNetId], { timeoutMs: 30_000 });
       if (netRm.ok) {
         removedNetworks.push(fullNetId);
@@ -358,12 +454,91 @@ export async function cleanupBazarrManagedOci(
     }
   }
 
+  const removedVolumes: string[] = [];
+  const skippedForeignVolumes: string[] = [];
+  if (opts.removeVolumes) {
+    const volLs = await run(
+      ["docker", "volume", "ls", "-q", "--filter", managedFilter, "--filter", ownerFilter],
+      { timeoutMs: 15_000 },
+    );
+    if (!volLs.ok) {
+      const msg = `could not list managed OCI cache volumes: ${volLs.stderr.trim() || `exit ${volLs.code}`}`;
+      errors.push(msg);
+      log(`Warning: ${msg}`);
+    } else {
+      const volNames = volLs.stdout
+        .split(/\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      for (const volName of volNames) {
+        const insp = await run(
+          ["docker", "volume", "inspect", "--format", "{{json .}}", volName],
+          { timeoutMs: 15_000 },
+        );
+        if (!insp.ok) {
+          if (NOT_FOUND_RE.test(insp.stderr)) continue;
+          const msg = `could not inspect managed OCI volume ${volName}: ${insp.stderr.trim() || `exit ${insp.code}`}`;
+          errors.push(msg);
+          log(`Warning: ${msg}`);
+          continue;
+        }
+        let info: { Name?: unknown; Labels?: Record<string, unknown> };
+        try {
+          info = JSON.parse(insp.stdout.trim());
+        } catch {
+          const msg = `could not parse docker volume inspect output for volume ${volName}`;
+          errors.push(msg);
+          log(`Warning: ${msg}`);
+          continue;
+        }
+        const verifiedName = typeof info?.Name === "string" ? info.Name.trim() : "";
+        const labels =
+          info?.Labels && typeof info.Labels === "object" ? info.Labels : undefined;
+        if (!verifiedName || verifiedName !== volName) {
+          const msg = `docker volume inspect name mismatch for ${volName}`;
+          errors.push(msg);
+          log(`Warning: ${msg}`);
+          continue;
+        }
+        if (!hasOurLabels(labels, ownerId)) {
+          continue;
+        }
+        const creatorCheck = await checkCreatorOwnership(run, labels, selfId);
+        if (creatorCheck.status === "foreign") {
+          skippedForeignVolumes.push(verifiedName);
+          log(
+            `Skipped managed OCI volume ${verifiedName} owned by another active Bazarr+ container (${creatorCheck.creator.slice(0, 12)})`,
+          );
+          continue;
+        }
+        if (creatorCheck.status === "error") {
+          errors.push(creatorCheck.error);
+          log(`Warning: ${creatorCheck.error}`);
+          continue;
+        }
+        const volRm = await run(["docker", "volume", "rm", verifiedName], { timeoutMs: 30_000 });
+        if (volRm.ok) {
+          removedVolumes.push(verifiedName);
+        } else {
+          const msg = `could not remove managed OCI volume ${verifiedName}: ${volRm.stderr.trim() || `exit ${volRm.code}`}`;
+          errors.push(msg);
+          log(`Warning: ${msg}`);
+        }
+      }
+      if (removedVolumes.length > 0) {
+        log(`Removed ${removedVolumes.length} Bazarr+ managed OCI cache volume(s)`);
+      }
+    }
+  }
+
   return {
     ownerId,
     removedContainers,
     removedNetworks,
+    removedVolumes,
     skippedForeignContainers,
     skippedForeignNetworks,
+    skippedForeignVolumes,
     incomplete: errors.length > 0,
     errors,
   };

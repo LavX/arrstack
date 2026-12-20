@@ -355,15 +355,15 @@ export async function runInstall(
   for (const [k, v] of Object.entries(effectiveState.bazarr_providers_pending_jobs ?? {})) {
     bazarrProvidersPendingJobs[k] = { ...v };
   }
-  // Only treat a merged config.yaml as a pre-history Bazarr+ installation when
-  // either state.json records a prior completion OR Bazarr+ has actually booted
-  // and created db/bazarr.db (so a crashed first install that wrote config.yaml
-  // in Step 7 before dying still installs default subtitle providers).
-  const hasExistingBazarrDb = () =>
-    existsSync(join(installDir, "config", "bazarr", "db", "bazarr.db"));
+  // Capture pre-start Bazarr database existence ONCE before Docker starts so
+  // Bazarr+ creating db/bazarr.db on first boot cannot flip Step 12b2b from
+  // "install" to "update" during recovery from a crashed Step 7 first install.
+  const hadExistingBazarrDb = existsSync(
+    join(installDir, "config", "bazarr", "db", "bazarr.db"),
+  );
   const isLegacyPreHistoryBazarr = () =>
     bazarrConfigMerged &&
-    (Boolean(effectiveState.install_completed_at) || hasExistingBazarrDb());
+    (Boolean(effectiveState.install_completed_at) || hadExistingBazarrDb);
 
   const services = getServicesByIds(state.services_enabled);
 

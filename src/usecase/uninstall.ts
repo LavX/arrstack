@@ -1,8 +1,9 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { readStateOrExplain } from "../state/store.js";
 import { exec } from "../lib/exec.js";
 import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
-import { purgeInstallDir } from "./cleanup.js";
+import { ociOwnerIdPath, purgeInstallDir } from "./cleanup.js";
 
 export interface UninstallDeps {
   execFn?: ExecFn;
@@ -30,18 +31,20 @@ export async function runUninstall(
     console.warn(`docker compose down returned an error: ${down.stderr}`);
   }
 
-  // Clean up Bazarr+ managed OCI workers/networks AFTER stopping Bazarr+ and
-  // BEFORE purging config/ (which holds provider_hub/oci_owner_id).
+  // Clean up Bazarr+ managed OCI workers/networks (and cache volumes when purging)
+  // AFTER stopping Bazarr+ and BEFORE purging config/ (which holds oci_owner_id).
   const ociCleanup = await cleanupBazarrManagedOci(installDir, {
     execFn: run,
+    removeVolumes: purge,
     log: (msg) => console.log(msg),
   });
   if (ociCleanup.incomplete) {
     const filter = ociCleanup.ownerId
       ? `--filter label=bazarr-plus.managed=true --filter label=bazarr-plus.owner=${ociCleanup.ownerId}`
       : "--filter label=bazarr-plus.managed=true";
+    const volHint = purge ? ` (and docker volume ls ${filter})` : "";
     console.warn(
-      `Warning: Bazarr+ managed OCI cleanup was incomplete. Inspect leftover resources with: docker ps -a ${filter}`,
+      `Warning: Bazarr+ managed OCI cleanup was incomplete. Inspect leftover resources with: docker ps -a ${filter}${volHint}`,
     );
   }
 
@@ -52,9 +55,10 @@ export async function runUninstall(
     for (const path of removed) {
       console.log(`Removed: ${path}`);
     }
-    if (ociCleanup.incomplete) {
+    const ownerPath = ociOwnerIdPath(installDir);
+    if (ociCleanup.incomplete && existsSync(ownerPath)) {
       console.warn(
-        `Preserved ${join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id")} so remaining OCI resources can be cleaned up.`,
+        `Preserved ${ownerPath} so remaining OCI resources can be cleaned up.`,
       );
     }
     console.log(`Preserved: ${state.storage_root} (media data not deleted)`);

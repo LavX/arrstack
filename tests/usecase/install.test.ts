@@ -1091,7 +1091,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       ),
     ).rejects.toThrow(/qBittorrent login failed/);
 
-    expect(pendingJobsObservedMidPoll).toEqual({ opensubtitles: { job_id: 33 } });
+    expect(pendingJobsObservedMidPoll).toEqual({ opensubtitles: { job_id: 33, awaiting_session: true } });
     // Step 15 never ran, yet immediate post-Hub persistence saved the newly installed ID!
     const saved = readState(installDir)!;
     expect(installedIds).toEqual(["opensubtitles"]);
@@ -1251,7 +1251,8 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     expect(saved.bazarr_providers_provisioned).toContain("addic7ed");
 
     // Case 2: Crashed first install left config.yaml on disk WITHOUT db/bazarr.db and WITHOUT state.json.
-    // Re-running runInstall MUST still install default providers instead of treating it as pre-history!
+    // Even when Bazarr+ creates db/bazarr.db during Compose startup BEFORE Step 12b2b, runInstall MUST
+    // keep the pre-start classification ("install" mode): installing defaults AND enabling disabled rows!
     const crashDir = mkdtempSync(join(tmpdir(), "arrstack-crash-"));
     dirs.push(crashDir);
     const crashBzCfg = join(crashDir, "config", "bazarr", "config");
@@ -1259,6 +1260,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     writeFileSync(join(crashBzCfg, "config.yaml"), "auth:\n  apikey: prewritten-key\n  type: form\n", { mode: 0o600 });
 
     const crashInstalled: string[] = [];
+    const crashPatched: string[] = [];
     globalThis.fetch = (async (url: any, init: any = {}) => {
       const u = String(url);
       if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
@@ -1279,10 +1281,18 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       if (u.endsWith("/provider-hub/providers")) {
         return new Response(
           JSON.stringify({
-            data: crashInstalled.map((id) => ({ provider_id: id, state: "active", enabled: true })),
+            data: [
+              // Pre-seeded disabled provider: only "install" mode enables it via PATCH!
+              { provider_id: "opensubtitles", state: "active", enabled: false },
+              ...crashInstalled.map((id) => ({ provider_id: id, state: "active", enabled: true })),
+            ],
           }),
           { status: 200 },
         );
+      }
+      if (u.endsWith("/provider-hub/providers/opensubtitles") && init.method === "PATCH") {
+        crashPatched.push("opensubtitles");
+        return new Response("{}", { status: 200 });
       }
       if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
         const parsed = JSON.parse(String(init.body));
@@ -1312,11 +1322,22 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         legacyConfirmTimeoutMs: 20,
         legacyConfirmIntervalMs: 5,
         bazarrPingWaitMs: 20,
-        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        execFn: async (cmd) => {
+          const argv = Array.isArray(cmd) ? cmd : [cmd];
+          // Simulate Bazarr+ booting during `docker compose up` and creating db/bazarr.db!
+          if (argv.includes("up")) {
+            const dbDir = join(crashDir, "config", "bazarr", "db");
+            mkdirSync(dbDir, { recursive: true });
+            writeFileSync(join(dbDir, "bazarr.db"), "sqlite-created-at-first-boot");
+          }
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        },
       },
     );
 
     expect(crashInstalled).toEqual(["addic7ed"]);
-    expect(readState(crashDir)?.bazarr_providers_provisioned).toEqual(["addic7ed"]);
+    expect(crashPatched).toEqual(["opensubtitles"]);
+    expect(readState(crashDir)?.bazarr_providers_provisioned).toContain("addic7ed");
+    expect(readState(crashDir)?.bazarr_providers_provisioned).toContain("opensubtitles");
   });
 });

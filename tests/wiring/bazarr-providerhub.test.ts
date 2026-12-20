@@ -1066,6 +1066,80 @@ describe("configureBazarrProviderHub", () => {
     expect(restartPolls).toBeGreaterThanOrEqual(2);
     expect(restartRes.pendingJobs).toEqual({ opensubtitles: { job_id: 55, session: "sess-A" } });
     expect(restartLogs.some((m) => m.includes("unrelated job"))).toBe(false);
+
+    // Part E: Malformed non-integer job_id (55.5) in HTTP 202 response must be downgraded to null (valid schema),
+    // and an accepted job (55) whose initial polls all return malformed job 56 must stay awaiting_session across runs!
+    let partEPosts = 0;
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({ data: IDS.slice(1).map((provider_id) => ({ provider_id, state: "active", enabled: true })) }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+        partEPosts += 1;
+        return new Response(JSON.stringify({ job_id: 55.5 }), { status: 202 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+    const floatJobRes = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "install",
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(partEPosts).toBe(1);
+    expect(floatJobRes.pendingJobs).toEqual({ opensubtitles: { job_id: null } });
+
+    let malformedInitPosts = 0;
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({ data: IDS.slice(1).map((provider_id) => ({ provider_id, state: "active", enabled: true })) }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+        malformedInitPosts += 1;
+        return new Response(JSON.stringify({ job_id: 55 }), { status: 202 });
+      }
+      if (u.endsWith("/api/system/jobs?id=55")) {
+        // Contradictory response: returns unrelated job_id 56 on every lookup.
+        return new Response(JSON.stringify({ data: [{ job_id: 56 }] }), { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+    const firstMalformed = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "install",
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(malformedInitPosts).toBe(1);
+    expect(firstMalformed.pendingJobs).toEqual({ opensubtitles: { job_id: 55, awaiting_session: true } });
+
+    // Next update while lookups STILL return malformed job_id 56: MUST preserve pending entry & NOT mark provisioned!
+    const secondMalformed = await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      previouslyProvisioned: firstMalformed.provisioned,
+      pendingJobs: firstMalformed.pendingJobs,
+      base: "http://bz.test",
+      pollTimeoutMs: 25,
+      pollIntervalMs: 5,
+    });
+    expect(malformedInitPosts).toBe(1);
+    expect(secondMalformed.provisioned).not.toContain("opensubtitles");
+    expect(secondMalformed.pendingJobs).toEqual({ opensubtitles: { job_id: 55, awaiting_session: true } });
   });
 
   test("falls back to { manifest } payload for older catalogs lacking source/version", async () => {

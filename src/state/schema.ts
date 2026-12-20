@@ -10,6 +10,7 @@ export const PendingHubJobSchema = z.preprocess(
   z.object({
     job_id: z.number().int().nullable(),
     session: z.string().trim().min(1).optional(),
+    awaiting_session: z.boolean().optional(),
   }),
 );
 export type PendingHubJob = z.infer<typeof PendingHubJobSchema>;

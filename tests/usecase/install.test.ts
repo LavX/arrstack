@@ -171,9 +171,9 @@ describe("writeBazarrConfigFile (atomic 0600 + reconfigure merge)", () => {
         cfgPath,
         {
           bazarrApiKey: "a".repeat(32),
-          flaskSecret: "b".repeat(32),
-          adminUser: "admin",
-          adminPasswordHash: "pbkdf2:dead:beef",
+          flaskSecretKey: "b".repeat(32),
+          username: "admin",
+          passwordHash: "pbkdf2:dead:beef",
           radarrApiKey: "r",
           sonarrApiKey: "s",
         },
@@ -182,7 +182,11 @@ describe("writeBazarrConfigFile (atomic 0600 + reconfigure merge)", () => {
       );
       expect(outcome).toBe("created");
       expect(readFileSync(externalTarget, "utf-8")).toBe("keep-me");
-      expect(readFileSync(cfgPath, "utf-8")).toContain("a".repeat(32));
+      const rendered = readFileSync(cfgPath, "utf-8");
+      expect(rendered).toContain(`apikey: ${"a".repeat(32)}`);
+      expect(rendered).toContain(`flask_secret_key: ${"b".repeat(32)}`);
+      expect(rendered).toContain("username: admin");
+      expect(rendered).toContain("password: pbkdf2:dead:beef");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -6,13 +6,13 @@ import {
   fsyncSync,
   writeFileSync,
   readFileSync,
-  chmodSync,
   rmSync,
 } from "node:fs";
 import { join } from "node:path";
 import { readStateOrExplain, writeState, readAdminCredentials } from "../state/store.js";
 import { reconcileServices } from "../state/reconcile.js";
 import { exec } from "../lib/exec.js";
+import { chmodRegularFileNoFollow } from "../lib/fs.js";
 import { shellQuote } from "../lib/shell.js";
 import { getServicesByIds } from "../catalog/index.js";
 import type { Service } from "../catalog/schema.js";
@@ -149,10 +149,9 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       reconciled = await regenerateInstallerConfig(installDir, state, logAndEcho);
       phaseTimes["render-config"] = d.now() - renderStart;
 
-      // Tighten Bazarr config.yaml permissions if an older install left it world-readable.
-      if (existsSync(bazarrConfigPath)) {
-        try { chmodSync(bazarrConfigPath, 0o600); } catch { /* ignore */ }
-      }
+      // Tighten Bazarr config.yaml permissions if an older install left it world-readable,
+      // refusing to follow any symlink in its path or final filename.
+      chmodRegularFileNoFollow(installDir, bazarrConfigPath, 0o600);
 
       const buildStart = d.now();
       logAndEcho("[update] docker compose build");

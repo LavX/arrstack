@@ -163,8 +163,12 @@ export async function purgeInstallDirDetailed(
         preserved.push(target);
       }
     }
-  } catch {
-    // installDir may not exist yet on an empty/fresh path.
+  } catch (err: any) {
+    // Only ignore ENOENT (nonexistent installDir); surface EACCES/IO failures as partial.
+    if (!err || err.code !== "ENOENT") {
+      partial = true;
+      preserved.push(installDir);
+    }
   }
 
   return { removed, preserved, partial };
@@ -188,34 +192,58 @@ async function assertNoWorkingDirContainers(
   run: ExecFn,
   context: string,
 ): Promise<void> {
-  // Query both lexical resolved path and realpath (e.g. /home -> /var/home on
-  // Fedora Atomic) so containers started under either spelling are always caught.
-  const candidates = new Set<string>([resolve(installDir)]);
+  // List all Compose-managed containers with their working_dir label and
+  // canonicalize BOTH the requested installDir AND each container's label path
+  // so path aliases (e.g. /home <-> /var/home on Fedora Atomic) match in BOTH
+  // directions with a single Docker call.
+  const targetPaths = new Set<string>([resolve(installDir)]);
   try {
-    candidates.add(realpathSync(installDir));
+    targetPaths.add(realpathSync(installDir));
   } catch {
     // Directory may not exist; lexical spelling alone is fine.
   }
-  for (const workingDir of candidates) {
-    const ps = await run(
-      [
-        "docker",
-        "ps",
-        "-a",
-        "-q",
-        "--filter",
-        `label=com.docker.compose.project.working_dir=${workingDir}`,
-      ],
-      { timeoutMs: 15_000 },
-    );
-    if (ps.ok && ps.stdout.trim() === "") {
-      continue;
-    }
-    const psDetail = ps.ok
-      ? `project containers still exist (${ps.stdout.trim().split(/\s+/).length})`
-      : `could not verify containers stopped (${ps.stderr.trim() || `exit ${ps.code}`})`;
+
+  const ps = await run(
+    [
+      "docker",
+      "ps",
+      "-a",
+      "--filter",
+      "label=com.docker.compose.project.working_dir",
+      "--format",
+      '{{.ID}}\t{{.Label "com.docker.compose.project.working_dir"}}',
+    ],
+    { timeoutMs: 15_000 },
+  );
+  if (!ps.ok) {
     throw new Error(
-      `Cannot proceed with destructive teardown: ${context}; ${psDetail}. ` +
+      `Cannot proceed with destructive teardown: ${context}; could not verify containers stopped (${ps.stderr.trim() || `exit ${ps.code}`}). ` +
+        `Stop the stack cleanly first so running services and config/ are not corrupted.`,
+    );
+  }
+  const matchingIds: string[] = [];
+  for (const line of ps.stdout.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const tabIdx = trimmed.indexOf("\t");
+    if (tabIdx <= 0) continue;
+    const id = trimmed.slice(0, tabIdx).trim();
+    const labelDir = trimmed.slice(tabIdx + 1).trim();
+    if (!id || !labelDir) continue;
+    const labelResolved = resolve(labelDir);
+    let labelReal: string | null = null;
+    try {
+      labelReal = realpathSync(labelDir);
+    } catch {
+      labelReal = null;
+    }
+    if (targetPaths.has(labelResolved) || (labelReal !== null && targetPaths.has(labelReal))) {
+      matchingIds.push(id);
+    }
+  }
+  if (matchingIds.length > 0) {
+    throw new Error(
+      `Cannot proceed with destructive teardown: ${context}; project containers still exist (${matchingIds.length}). ` +
         `Stop the stack cleanly first so running services and config/ are not corrupted.`,
     );
   }

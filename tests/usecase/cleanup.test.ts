@@ -442,8 +442,8 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
   const orphanAfterDownExec = async (cmd: string | string[]) => {
     const argv = Array.isArray(cmd) ? cmd : [cmd];
     if (argv.includes("down")) return { ok: true, code: 0, stdout: "", stderr: "" };
-    if (argv[1] === "ps" && argv.some((a) => a.includes("com.docker.compose.project.working_dir="))) {
-      return { ok: true, code: 0, stdout: "surviving-orphan-ctr\n", stderr: "" };
+    if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project.working_dir")) {
+      return { ok: true, code: 0, stdout: `surviving-orphan-ctr\t${runningDir}\n`, stderr: "" };
     }
     ociCalls.push(argv);
     return { ok: true, code: 0, stdout: "", stderr: "" };
@@ -488,8 +488,8 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
   const noComposeRunning = makeStack(false);
   const labelRunningExec = async (cmd: string | string[]) => {
     const argv = Array.isArray(cmd) ? cmd : [cmd];
-    if (argv[1] === "ps" && argv.some((a) => a.includes("com.docker.compose.project.working_dir="))) {
-      return { ok: true, code: 0, stdout: "orphan-ctr-1\n", stderr: "" };
+    if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project.working_dir")) {
+      return { ok: true, code: 0, stdout: `orphan-ctr-1\t${noComposeRunning}\n`, stderr: "" };
     }
     return { ok: true, code: 0, stdout: "", stderr: "" };
   };
@@ -507,32 +507,43 @@ test("teardown guards handle failed down (running vs ps-fail vs empty), successf
   });
   expect(existsSync(join(noComposeClean, "config"))).toBe(false);
 
-  // 6. Symlinked parent directory (e.g. /home -> /var/home): working-dir label check queries BOTH
-  //    lexical path and realpath so a container registered under realpath is still caught!
+  // 6. Symlinked parent directory (e.g. /home <-> /var/home): working-dir label check canonicalizes
+  //    BOTH directions (invoked via symlink when container has realpath, AND invoked via realpath
+  //    when container was originally started under the symlink alias)!
   const aliasRoot = makeTempDir("arrstack-alias-");
   const realDir = join(aliasRoot, "real-stack");
   const linkDir = join(aliasRoot, "link-stack");
   mkdirSync(realDir, { recursive: true });
   writeFileSync(join(realDir, "state.json"), "{}");
   symlinkSync(realDir, linkDir);
-  const seenFilters: string[] = [];
+
+  // Direction A: invoked via linkDir while container label holds realDir.
   await expect(
     resetInstallDirForFresh(linkDir, {
       log: () => {},
       warn: () => {},
       execFn: async (cmd) => {
         const argv = Array.isArray(cmd) ? cmd : [cmd];
-        const f = argv.find((a) => a.startsWith("label=com.docker.compose.project.working_dir="));
-        if (f) {
-          seenFilters.push(f);
-          if (f.endsWith(`=${realDir}`)) {
-            return { ok: true, code: 0, stdout: "real-path-ctr\n", stderr: "" };
-          }
+        if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project.working_dir")) {
+          return { ok: true, code: 0, stdout: `real-path-ctr\t${realDir}\n`, stderr: "" };
         }
         return { ok: true, code: 0, stdout: "", stderr: "" };
       },
     }),
   ).rejects.toThrow(/project containers still exist/);
-  expect(seenFilters).toContain(`label=com.docker.compose.project.working_dir=${linkDir}`);
-  expect(seenFilters).toContain(`label=com.docker.compose.project.working_dir=${realDir}`);
+
+  // Direction B (reverse alias): invoked via realDir while container label holds linkDir!
+  await expect(
+    resetInstallDirForFresh(realDir, {
+      log: () => {},
+      warn: () => {},
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv[1] === "ps" && argv.includes("label=com.docker.compose.project.working_dir")) {
+          return { ok: true, code: 0, stdout: `link-path-ctr\t${linkDir}\n`, stderr: "" };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    }),
+  ).rejects.toThrow(/project containers still exist/);
 });

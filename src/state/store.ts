@@ -1,17 +1,8 @@
-import {
-  readFileSync,
-  renameSync,
-  existsSync,
-  unlinkSync,
-  openSync,
-  writeSync,
-  closeSync,
-  constants as fsConstants,
-} from "node:fs";
-import { randomBytes } from "node:crypto";
+import { readFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { StateSchema, type State } from "./schema.js";
 import { shellQuote } from "../lib/shell.js";
+import { atomicWriteFileExclusive } from "../lib/fs.js";
 
 const STATE_FILE = "state.json";
 
@@ -111,31 +102,5 @@ export function readAdminCredentials(installDir: string): AdminCredentials | nul
 
 export function writeState(installDir: string, state: State): void {
   const statePath = join(installDir, STATE_FILE);
-  const tmpPath = join(
-    installDir,
-    `.${STATE_FILE}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`,
-  );
-  const serialized = JSON.stringify(state, null, 2);
-  let fd: number | null = null;
-  let created = false;
-  try {
-    fd = openSync(
-      tmpPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL,
-      0o600,
-    );
-    created = true;
-    writeSync(fd, serialized, undefined, "utf-8");
-    closeSync(fd);
-    fd = null;
-    renameSync(tmpPath, statePath);
-  } catch (err) {
-    if (fd !== null) {
-      try { closeSync(fd); } catch { /* ignore */ }
-    }
-    if (created) {
-      try { unlinkSync(tmpPath); } catch { /* ignore cleanup failure */ }
-    }
-    throw err;
-  }
+  atomicWriteFileExclusive(statePath, JSON.stringify(state, null, 2), { mode: 0o600 });
 }

@@ -340,6 +340,16 @@ test("install --fresh aborts on non-Caddy partial purge and --non-interactive re
     expect(nonIntInstall.exitCode).toBe(1);
     expect(nonIntInstall.stderr.toString()).toContain("--non-interactive install requires --resume");
 
+    // --non-interactive install --resume routes directly into runResume (never Ink)
+    const emptyDir = join(dir, "empty-resume");
+    mkdirSync(emptyDir, { recursive: true });
+    const nonIntResume = spawnSync(
+      ["bun", "run", cliPath, "--non-interactive", "install", "--resume", "--install-dir", emptyDir],
+      { cwd: repoRoot, env: envWithStub },
+    );
+    expect(nonIntResume.exitCode).toBe(1);
+    expect(nonIntResume.stderr.toString()).toContain("No state.json found");
+
     // Permission-based partial purge check requires an unprivileged user (root bypasses chmod 0500).
     if (typeof process.getuid === "function" && process.getuid() !== 0) {
       chmodSync(lockedSubdir, 0o500);

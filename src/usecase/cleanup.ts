@@ -15,6 +15,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { exec } from "../lib/exec.js";
+import { shellQuote } from "../lib/shell.js";
 import { readRegularFileNoFollow } from "../lib/fs.js";
 import {
   cleanupBazarrManagedOci,
@@ -1310,11 +1311,14 @@ export function classifyFreshPartialPurge(
       ? result.preserved.join(", ")
       : "one or more previous install files";
   const hasMount = result.preservedReasons.some((e) => e.reason === "mount_boundary");
+  const quotedInstallDir = shellQuote(absInstallDir);
+  const quotedConfigDir = shellQuote(join(absInstallDir, "config"));
+  const installCmd = `arrstack install --install-dir ${quotedInstallDir}`;
   const hint = result.ownerIdPreserved
-    ? `Bazarr+ OCI cleanup was incomplete (oci_owner_id preserved). Clean up remaining OCI resources, remove '${join(absInstallDir, "config")}', then run 'arrstack install'.`
+    ? `Bazarr+ OCI cleanup was incomplete (oci_owner_id preserved). Clean up remaining OCI resources, remove ${quotedConfigDir}, then run: ${installCmd}`
     : hasMount
-      ? `A mount boundary prevented a clean purge. Unmount external mounts under '${absInstallDir}', remove leftover config directories, then run 'arrstack install'.`
-      : `Leftover files prevented a clean purge. Remove them manually (for example: sudo rm -rf --one-file-system -- '${join(absInstallDir, "config")}') before running 'arrstack install'.`;
+      ? `A mount boundary prevented a clean purge. Unmount external mounts under ${quotedInstallDir}, remove leftover config directories, then run: ${installCmd}`
+      : `Leftover files prevented a clean purge. Remove them manually (for example: sudo rm -rf --one-file-system -- ${quotedConfigDir}) before running: ${installCmd}`;
   return {
     action: "abort",
     message: `Fresh install aborted after partial purge (${details}). ${hint}`,

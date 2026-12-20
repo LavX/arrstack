@@ -3,6 +3,7 @@ import {
   readFileSync,
   mkdirSync,
   existsSync,
+  lstatSync,
 } from "node:fs";
 import { join } from "node:path";
 import {
@@ -305,6 +306,46 @@ async function probeStoredBazarrApiKey(
   }
 }
 
+/**
+ * Pre-create and chown `config/caddy/caddy` to PUID/PGID so Caddy's root-written
+ * `autosave.json` sits inside a user-owned directory on new installs. When an
+ * existing install already has a root-owned mode 0700 `config/caddy/caddy`
+ * directory, `ensureDirNoFollow` throws EACCES/EPERM; verify via `lstatSync`
+ * that it is a real directory (not a symlink) and continue with a warning.
+ * Symlinks and other `UnsafePathError` conditions still abort.
+ */
+export function prepareCaddyAutosaveDir(
+  installDir: string,
+  caddyConfigDir: string,
+  puid: number,
+  pgid: number,
+  log?: Pick<Logger, "warn">,
+): void {
+  const caddyAutosaveDir = join(caddyConfigDir, "caddy");
+  try {
+    ensureDirNoFollow(installDir, caddyAutosaveDir);
+    chownDirNoFollow(installDir, caddyAutosaveDir, puid, pgid);
+  } catch (err: any) {
+    if (err?.code !== "EACCES" && err?.code !== "EPERM") {
+      throw err;
+    }
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(caddyAutosaveDir);
+    } catch {
+      throw err;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw err;
+    }
+    log?.warn(
+      "Pre-write service configs",
+      `Leaving existing root-owned ${caddyAutosaveDir} as is (Caddy still writes autosave.json as root). ` +
+        `Optional: sudo chown ${puid}:${pgid} ${shellQuote(caddyAutosaveDir)}`,
+    );
+  }
+}
+
 export async function runInstall(
   rawState: State,
   adminPassword: string,
@@ -585,12 +626,7 @@ export async function runInstall(
       ensureDirNoFollow(installDir, configDir);
       chownDirNoFollow(installDir, configDir, state.puid, state.pgid);
       if (svc.id === "caddy") {
-        // Caddy runs as root and writes autosave.json under /config/caddy/
-        // (host config/caddy/caddy/). Pre-creating and chowning it to PUID/PGID
-        // lets non-root users unlink autosave.json cleanly on --fresh/--purge.
-        const caddyAutosaveDir = join(configDir, "caddy");
-        ensureDirNoFollow(installDir, caddyAutosaveDir);
-        chownDirNoFollow(installDir, caddyAutosaveDir, state.puid, state.pgid);
+        prepareCaddyAutosaveDir(installDir, configDir, state.puid, state.pgid, log);
       }
     }
 

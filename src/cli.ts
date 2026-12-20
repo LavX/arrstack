@@ -116,7 +116,7 @@ program
         if (disposition.action === "warn_caddy_only") {
           console.warn(
             `\nWarning: Root-owned Caddy autosave files remained under ${disposition.caddyDir} (Caddy rewrites autosave.json on startup). ` +
-              `To remove them manually first: sudo rm -rf --one-file-system -- ${shellQuote(disposition.caddyDir)}\n`,
+              `Optional cleanup: sudo rm -rf --one-file-system -- ${shellQuote(disposition.caddyDir)}\n`,
           );
         } else if (disposition.action === "abort") {
           console.error(`\nError: ${disposition.message}\n`);

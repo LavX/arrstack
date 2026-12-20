@@ -29,8 +29,10 @@ Your media library is irreplaceable to you. Your configs took an hour of tuning 
   mountpoint -q /mnt/backup
   SRC_FILE=$(find "$SRC" \( -type d ! -readable -prune \) -o -type f -print -quit)
   [[ -n "$SRC_FILE" ]] || { echo "Refusing rsync --delete: no files found under $SRC" >&2; exit 1; }
-  for sub in tv movies music; do
-    if [[ -d "$DST/$sub" ]] && [[ -n "$(find "$DST/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)" ]]; then
+  for dst_sub in "$DST"/*/; do
+    [[ -d "$dst_sub" ]] || continue
+    sub=$(basename "$dst_sub")
+    if [[ -n "$(find "$dst_sub" \( -type d ! -readable -prune \) -o -type f -print -quit)" ]]; then
       [[ -d "$SRC/$sub" ]] || { echo "Refusing rsync --delete: $SRC/$sub is missing (unmounted?)" >&2; exit 1; }
       SUB_FILE=$(find "$SRC/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)
       [[ -n "$SUB_FILE" ]] || { echo "Refusing rsync --delete: $SRC/$sub has no files (unmounted?)" >&2; exit 1; }
@@ -49,7 +51,7 @@ Your media library is irreplaceable to you. Your configs took an hour of tuning 
   [[ "$HELP" == *validate-state* ]] || curl -fsSL https://lavx.github.io/arrstack/install.sh | bash -s -- --version
   HELP=$(arrstack --help 2>/dev/null || true)
   [[ "$HELP" == *validate-state* ]] || { echo "arrstack on PATH is too old (missing validate-state); upgrade it first." >&2; exit 1; }
-  for existing in docker-compose.yml state.json admin.txt config .env Caddyfile; do
+  for existing in docker-compose.yml state.json admin.txt config .env Caddyfile FIRST-RUN.md; do
     if [[ -e "$HOME/arrstack/$existing" || -L "$HOME/arrstack/$existing" ]]; then
       echo "Refusing restore: $HOME/arrstack/$existing already exists; use 'Same host, rebuild from backup'." >&2
       exit 1
@@ -136,7 +138,7 @@ DEST=/mnt/backup/arrstack-configs
 ARCHIVE="$DEST/arrstack-configs-$(date +%F).tar.gz"
 
 test -f "$SRC_HOME/arrstack/state.json"
-mountpoint -q /mnt/backup
+mountpoint -q /mnt/backup || { echo "Refusing backup: /mnt/backup is not mounted" >&2; exit 1; }
 mkdir -p "$DEST"
 chmod 700 "$DEST"
 
@@ -189,9 +191,12 @@ Always verify the backup mount, every separate source mount, and per-library fil
     exit 1
   }
 
-  # Verify every backed-up library subdir still has files in SRC before allowing deletions
-  for sub in tv movies music; do
-    if [[ -d "$DST/$sub" ]] && [[ -n "$(find "$DST/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)" ]]; then
+  # Verify every backed-up library directory in DST still exists and has files in SRC
+  # before allowing deletions (covers tv, movies, music, and any custom libraries)
+  for dst_sub in "$DST"/*/; do
+    [[ -d "$dst_sub" ]] || continue
+    sub=$(basename "$dst_sub")
+    if [[ -n "$(find "$dst_sub" \( -type d ! -readable -prune \) -o -type f -print -quit)" ]]; then
       [[ -d "$SRC/$sub" ]] || {
         echo "Refusing rsync --delete: $SRC/$sub is missing (unmounted library mount?)" >&2
         exit 1
@@ -210,7 +215,7 @@ Always verify the backup mount, every separate source mount, and per-library fil
 )
 ```
 
-`-H` preserves hardlinks. Drop it if your backup target is a different filesystem type that does not support them (for example, SMB). If `rsync` exits `25` after an intentional large cleanup or season upgrade (>50 deletions), preview the pending deletions with `rsync -aAXHn --delete "$SRC/" "$DST/"` and then run once with a higher `--max-delete` cap.
+`-H` preserves hardlinks. Drop it if your backup target is a different filesystem type that does not support them (for example, SMB). If you intentionally retire a library folder, remove its directory from `/mnt/backup/media/` manually before the next nightly run. If `rsync` exits `25` after an intentional large cleanup or season upgrade (>50 deletions), preview the pending deletions with `rsync -aAXHn --delete "$SRC/" "$DST/"` and then run once with a higher `--max-delete` cap.
 
 ### Off-site: rclone to an S3-compatible bucket
 
@@ -360,7 +365,7 @@ Prereqs on the new host: Docker, Compose v2, `jq`, `rsync`, and your config + me
   [[ "$HELP" == *validate-state* ]] || { echo "arrstack on PATH is too old (missing validate-state); upgrade it first." >&2; exit 1; }
 
   # 2. Refuse to overwrite any existing installer files or symlinks (prevents mixing restored DBs with live -wal/-shm files)
-  for existing in docker-compose.yml state.json admin.txt config .env Caddyfile; do
+  for existing in docker-compose.yml state.json admin.txt config .env Caddyfile FIRST-RUN.md; do
     if [[ -e "$HOME/arrstack/$existing" || -L "$HOME/arrstack/$existing" ]]; then
       echo "Refusing restore: $HOME/arrstack/$existing already exists; use 'Same host, rebuild from backup'." >&2
       exit 1
@@ -390,9 +395,9 @@ Prereqs on the new host: Docker, Compose v2, `jq`, `rsync`, and your config + me
     echo "Refusing recursive chown: mount(s) found under $REAL_CONFIG" >&2
     exit 1
   fi
-  sudo chown "${NEW_UID}:${NEW_GID}" "$NEW_DIR" "$NEW_DIR/state.json" "$NEW_DIR/admin.txt"
-  if [[ -f "$NEW_DIR/FIRST-RUN.md" ]]; then
-    sudo chown "${NEW_UID}:${NEW_GID}" "$NEW_DIR/FIRST-RUN.md"
+  sudo chown --no-dereference "${NEW_UID}:${NEW_GID}" "$NEW_DIR" "$NEW_DIR/state.json" "$NEW_DIR/admin.txt"
+  if [[ -f "$NEW_DIR/FIRST-RUN.md" && ! -L "$NEW_DIR/FIRST-RUN.md" ]]; then
+    sudo chown --no-dereference "${NEW_UID}:${NEW_GID}" "$NEW_DIR/FIRST-RUN.md"
   fi
   sudo chown -R --no-dereference "${NEW_UID}:${NEW_GID}" "$NEW_DIR/config"
   EXPECTED_STORAGE=$(jq -er --arg dir "$NEW_DIR" '

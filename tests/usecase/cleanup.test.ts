@@ -27,6 +27,7 @@ import {
   validateInstallDirPath,
 } from "../../src/usecase/cleanup.js";
 import { runUninstall } from "../../src/usecase/uninstall.js";
+import { prepareCaddyAutosaveDir } from "../../src/usecase/install.js";
 import { writeState } from "../../src/state/store.js";
 
 const tempDirs: string[] = [];
@@ -1533,15 +1534,63 @@ test("findMediaPurgeConflict and validators reject '..' traversal segments befor
   );
   expect(caddyMount.action).toBe("abort");
 
-  // Non-Caddy leftover or preserved oci_owner_id MUST abort
+  // Non-Caddy leftover or preserved oci_owner_id MUST abort, with shell-quoted custom --install-dir
+  const customDir = join(root, "bob's stack");
   const dbLeftover = classifyFreshPartialPurge(
     {
       partial: true,
-      preserved: [join(stackDir, "config", "sonarr", "sonarr.db")],
-      preservedReasons: [{ path: join(stackDir, "config", "sonarr", "sonarr.db"), reason: "permission" }],
+      preserved: [join(customDir, "config", "sonarr", "sonarr.db")],
+      preservedReasons: [{ path: join(customDir, "config", "sonarr", "sonarr.db"), reason: "permission" }],
       ownerIdPreserved: false,
     },
-    stackDir,
+    customDir,
   );
   expect(dbLeftover.action).toBe("abort");
+  if (dbLeftover.action === "abort") {
+    expect(dbLeftover.message).toContain("--install-dir");
+    expect(dbLeftover.message).toContain(`bob'\\''s stack/config'`);
+    expect(dbLeftover.message).toContain(`before running: arrstack install --install-dir '`);
+  }
+});
+
+test("end-to-end non-traversable config/caddy/caddy (0000) classifies as warn_caddy_only on purge and is tolerated by prepareCaddyAutosaveDir while symlinks still abort", async () => {
+  const root = makeTempDir("arrstack-caddy-0000-");
+  const stackDir = join(root, "arrstack");
+  const caddyCfg = join(stackDir, "config", "caddy");
+  const caddyAuto = join(caddyCfg, "caddy");
+  mkdirSync(caddyAuto, { recursive: true });
+  writeFileSync(join(caddyAuto, "autosave.json"), "{}");
+  writeFileSync(join(stackDir, "config", "sonarr.txt"), "removable");
+
+  // Symlink at config/caddy/caddy MUST still abort prepareCaddyAutosaveDir
+  const symStack = join(root, "sym-stack");
+  const symCaddyCfg = join(symStack, "config", "caddy");
+  const outsideTarget = join(root, "outside-target");
+  mkdirSync(symCaddyCfg, { recursive: true });
+  mkdirSync(outsideTarget, { recursive: true });
+  symlinkSync(outsideTarget, join(symCaddyCfg, "caddy"));
+  expect(() => prepareCaddyAutosaveDir(symStack, symCaddyCfg, 1000, 1000)).toThrow();
+
+  if (typeof process.getuid === "function" && process.getuid() !== 0) {
+    chmodSync(caddyAuto, 0o000);
+    restoreModes.push({ path: caddyAuto, mode: 0o700 });
+
+    // 1. Real purge hits EACCES on non-traversable config/caddy/caddy, deletes sibling files,
+    //    and classifies as warn_caddy_only.
+    const purgeRes = await purgeInstallDirDetailed(stackDir);
+    expect(purgeRes.partial).toBe(true);
+    expect(existsSync(join(stackDir, "config", "sonarr.txt"))).toBe(false);
+    const disp = classifyFreshPartialPurge({ ...purgeRes, ownerIdPreserved: false }, stackDir);
+    expect(disp.action).toBe("warn_caddy_only");
+
+    // 2. Step 7 prepareCaddyAutosaveDir tolerates the existing 0000 real directory with a warning
+    //    instead of aborting reconfigure/resume/fresh with EACCES.
+    const warnings: string[] = [];
+    expect(() =>
+      prepareCaddyAutosaveDir(stackDir, caddyCfg, 1000, 1000, {
+        warn: (_step, msg) => warnings.push(msg),
+      }),
+    ).not.toThrow();
+    expect(warnings.some((w) => w.includes("Leaving existing root-owned"))).toBe(true);
+  }
 });

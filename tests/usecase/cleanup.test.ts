@@ -1595,15 +1595,25 @@ test("end-to-end non-traversable config/caddy/caddy (0000) classifies as warn_ca
     expect(warnings.some((w) => w.includes("mode 0000") && w.includes("chmod 700"))).toBe(true);
 
     // 3. Strict chownDirNoFollow propagates EPERM on non-root chown to uid 0, and
-    //    prepareCaddyAutosaveDir catches that EPERM and warns instead of silently swallowing.
+    //    prepareCaddyAutosaveDir catches that EPERM and emits the chown warning (NOT chmod 700).
     chmodSync(caddyAuto, 0o700);
-    expect(() => chownDirNoFollow(stackDir, caddyAuto, 0, 0, { strict: true })).toThrow();
+    let strictErr: any;
+    try {
+      chownDirNoFollow(stackDir, caddyAuto, 0, 0, { strict: true });
+    } catch (err) {
+      strictErr = err;
+    }
+    expect(strictErr?.code).toBe("EPERM");
     const chownWarnings: string[] = [];
     expect(() =>
       prepareCaddyAutosaveDir(stackDir, caddyCfg, 0, 0, {
         warn: (_step, msg) => chownWarnings.push(msg),
       }),
     ).not.toThrow();
-    expect(chownWarnings.length).toBeGreaterThan(0);
+    expect(
+      chownWarnings.some(
+        (w) => w.includes("Could not chown") && w.includes("sudo chown 0:0") && !w.includes("chmod 700"),
+      ),
+    ).toBe(true);
   }
 });

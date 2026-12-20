@@ -10,7 +10,8 @@ import {
   type InstallDeps,
   type StepUpdate,
 } from "../../src/usecase/install.js";
-import { readState, writeState } from "../../src/state/store.js";
+import { adminTxtGuardMessage, readAdminCredentials, readState, writeState } from "../../src/state/store.js";
+import { UnsafePathError } from "../../src/lib/fs.js";
 import { buildStateFromWizard, type WizardState } from "../../src/ui/wizard/useWizardState.js";
 import { isInstallIncomplete } from "../../src/usecase/doctor.js";
 import { runUpdate } from "../../src/usecase/update.js";
@@ -1922,5 +1923,68 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       ),
     ).rejects.toThrow(/different or unknown working directory/);
     expect(upCalled).toBe(false);
+  });
+
+  test("runInstall, adminTxtGuardMessage, and readAdminCredentials refuse symlinks for admin.txt, FIRST-RUN.md, and .env before touching external targets or Docker", async () => {
+    const outer = mkdtempSync(join(tmpdir(), "arrstack-symlink-outer-"));
+    const dirsToClean: string[] = [outer];
+    const externalTarget = join(outer, "external-secret.txt");
+    writeFileSync(externalTarget, "ORIGINAL-EXTERNAL-CONTENT");
+
+    try {
+      for (const symlinkName of ["admin.txt", "FIRST-RUN.md", ".env"]) {
+        const dir = mkdtempSync(join(tmpdir(), "arrstack-symlink-inst-"));
+        const storageDir = mkdtempSync(join(tmpdir(), "arrstack-symlink-data-"));
+        dirsToClean.push(dir, storageDir);
+        symlinkSync(externalTarget, join(dir, symlinkName));
+
+        if (symlinkName === "admin.txt") {
+          expect(adminTxtGuardMessage(dir)).toContain("Refusing unsafe path");
+          expect(() => readAdminCredentials(dir)).toThrow(UnsafePathError);
+        }
+
+        let dockerCalls = 0;
+        await expect(
+          runInstall(
+            {
+              schema_version: 1,
+              installer_version: "1.2.3",
+              install_dir: dir,
+              storage_root: storageDir,
+              extra_paths: [],
+              admin: { username: "admin" },
+              services_enabled: ["sonarr"],
+              gpu: { vendor: "none" },
+              remote_access: { mode: "none" },
+              local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
+              vpn: { enabled: false },
+              timezone: "UTC",
+              puid: 1000,
+              pgid: 1000,
+              subtitle_languages: ["en"],
+              api_keys: {},
+              secrets: {},
+            },
+            "AdminPass123!",
+            () => {},
+            {
+              getHostIpFn: async () => "127.0.0.1",
+              waitForHealthFn: async () => {},
+              execFn: async () => {
+                dockerCalls += 1;
+                return { ok: true, code: 0, stdout: "", stderr: "" };
+              },
+            },
+          ),
+        ).rejects.toThrow(UnsafePathError);
+
+        expect(dockerCalls).toBe(0);
+        expect(readFileSync(externalTarget, "utf-8")).toBe("ORIGINAL-EXTERNAL-CONTENT");
+      }
+    } finally {
+      for (const d of dirsToClean) {
+        rmSync(d, { recursive: true, force: true });
+      }
+    }
   });
 });

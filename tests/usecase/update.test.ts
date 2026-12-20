@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runUpdate, type UpdateDeps } from "../../src/usecase/update.js";
 import { writeState, readState, readStateOrExplain } from "../../src/state/store.js";
+import { UnsafePathError } from "../../src/lib/fs.js";
 import type { State } from "../../src/state/schema.js";
 
 const VALID_STATE: State = {
@@ -1110,4 +1111,42 @@ test("runUpdate rejects Compose-interpolated media paths ($) with ZERO Docker ca
     /different or unknown working directory/,
   );
   expect(colCalls.some((c) => c.argv.includes("up"))).toBe(false);
+
+  // Case 3: Symlinked Caddyfile is rejected with UnsafePathError before overwriting external target,
+  // and updating an existing real Caddyfile recreates caddy so its single-file bind mount gets the new inode.
+  const externalFile = join(makeInstallDir(false, false), "outside.txt");
+  writeFileSync(externalFile, "DO-NOT-TOUCH");
+  const symDir = makeInstallDir(true, false);
+  writeState(symDir, {
+    ...VALID_STATE,
+    install_dir: symDir,
+    services_enabled: ["caddy", "sonarr"],
+  });
+  symlinkSync(externalFile, join(symDir, "Caddyfile"));
+  const { deps: symDeps } = makeDeps();
+  await expect(silently(() => runUpdate(symDir, symDeps))).rejects.toThrow(UnsafePathError);
+  expect(readFileSync(externalFile, "utf-8")).toBe("DO-NOT-TOUCH");
+
+  const caddyUpdateDir = makeInstallDir(true, false);
+  writeState(caddyUpdateDir, {
+    ...VALID_STATE,
+    install_dir: caddyUpdateDir,
+    services_enabled: ["caddy", "sonarr"],
+  });
+  writeFileSync(join(caddyUpdateDir, "Caddyfile"), "# old caddyfile\n");
+  let caddyForceRecreated = false;
+  const { deps: caddyDeps } = makeDeps({
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+        caddyForceRecreated = true;
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await silently(() => runUpdate(caddyUpdateDir, caddyDeps));
+  expect(caddyForceRecreated).toBe(true);
 });

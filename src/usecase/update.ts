@@ -4,8 +4,6 @@ import {
   writeSync,
   closeSync,
   fsyncSync,
-  writeFileSync,
-  readFileSync,
   rmSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -13,6 +11,7 @@ import { readStateOrExplain, writeState, readAdminCredentials } from "../state/s
 import { reconcileServices } from "../state/reconcile.js";
 import { exec } from "../lib/exec.js";
 import {
+  atomicWriteFileExclusive,
   chmodRegularFileNoFollow,
   readRegularFileNoFollow,
   UnsafePathError,
@@ -164,10 +163,10 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     // the old config. State-derived files are deterministic, so rewriting is
     // safe; the .env (which holds secrets like admin password / encryption
     // key) is intentionally left alone.
-    const prevComposeExisted = existsSync(composeFile);
-    const prevCaddyExisted = existsSync(caddyfilePath);
-    const prevCompose = prevComposeExisted ? readFileSync(composeFile, "utf-8") : null;
-    const prevCaddy = prevCaddyExisted ? readFileSync(caddyfilePath, "utf-8") : null;
+    const prevCompose = readRegularFileNoFollow(installDir, composeFile);
+    const prevCaddy = readRegularFileNoFollow(installDir, caddyfilePath);
+    const prevComposeExisted = prevCompose !== null;
+    const prevCaddyExisted = prevCaddy !== null;
     // Capture pre-deploy container ownership proof for ai-subtitle-translator
     // before `up -d --remove-orphans` removes it.
     const preLegacy = await captureOwnedLegacyTranslatorContainers(installDir, d.execFn);
@@ -251,15 +250,38 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
         throw new Error(`docker compose up failed (exit ${up.code})`);
       }
       deployed = true;
+      // Caddyfile is a single-file Docker bind mount. If an existing Caddyfile
+      // was replaced atomically with a new inode, recreate caddy so any still-
+      // running container mounts the replacement inode.
+      const postCaddy = readRegularFileNoFollow(installDir, caddyfilePath);
+      if (
+        prevCaddyExisted &&
+        postCaddy !== prevCaddy &&
+        reconciled.state.services_enabled.includes("caddy")
+      ) {
+        const caddyRecreate = await d.execFn(
+          ["docker", "compose", "-f", composeFile, "up", "-d", "--force-recreate", "--no-deps", "caddy"],
+          { timeoutMs: 60_000 },
+        );
+        if (!caddyRecreate.ok) {
+          logAndEcho(`[update]   warning: could not recreate caddy after Caddyfile update: ${caddyRecreate.stderr}`);
+        }
+      }
     } catch (err) {
       if (!deployed) {
         if (prevComposeExisted && prevCompose !== null) {
-          writeFileSync(composeFile, prevCompose);
+          atomicWriteFileExclusive(composeFile, prevCompose, {
+            mode: 0o644,
+            rootDir: installDir,
+          });
         } else {
           try { rmSync(composeFile, { force: true }); } catch { /* ignore */ }
         }
         if (prevCaddyExisted && prevCaddy !== null) {
-          writeFileSync(caddyfilePath, prevCaddy);
+          atomicWriteFileExclusive(caddyfilePath, prevCaddy, {
+            mode: 0o644,
+            rootDir: installDir,
+          });
         } else {
           try { rmSync(caddyfilePath, { force: true }); } catch { /* ignore */ }
         }
@@ -543,7 +565,7 @@ async function regenerateInstallerConfig(
   try {
     effectiveVpn = await resolveVpnWireguardKey(state.vpn);
   } catch (err) {
-    const existing = existingWireguardKey(composePath);
+    const existing = existingWireguardKey(installDir, composePath);
     if (!existing) throw err;
     effectiveVpn = { ...state.vpn, private_key: existing };
     log(
@@ -576,21 +598,32 @@ async function regenerateInstallerConfig(
     vpn: { enabled: state.vpn.enabled },
   });
 
-  writeFileSync(composePath, composeContent);
+  atomicWriteFileExclusive(composePath, composeContent, {
+    mode: 0o644,
+    rootDir: installDir,
+  });
   log(`[update]   wrote ${composePath}`);
-  writeFileSync(caddyfilePath, caddyContent);
-  log(`[update]   wrote ${caddyfilePath}`);
+  const prevCaddyContent = readRegularFileNoFollow(installDir, caddyfilePath);
+  if (prevCaddyContent !== caddyContent) {
+    atomicWriteFileExclusive(caddyfilePath, caddyContent, {
+      mode: 0o644,
+      rootDir: installDir,
+    });
+    log(`[update]   wrote ${caddyfilePath}`);
+  }
   return reconciled;
 }
 
 // Recover the WireGuard private key already written into the current compose
 // file, so an update can keep working when a NordVPN token can no longer be
 // refreshed (e.g. an expired temporary token). Returns undefined if absent.
-function existingWireguardKey(composePath: string): string | undefined {
+function existingWireguardKey(installDir: string, composePath: string): string | undefined {
   try {
-    const m = readFileSync(composePath, "utf-8").match(/WIREGUARD_PRIVATE_KEY=(\S+)/);
+    const raw = readRegularFileNoFollow(installDir, composePath);
+    const m = raw?.match(/WIREGUARD_PRIVATE_KEY=(\S+)/);
     return m?.[1];
-  } catch {
+  } catch (err) {
+    if (err instanceof UnsafePathError) throw err;
     return undefined;
   }
 }

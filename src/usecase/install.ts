@@ -1,5 +1,4 @@
 import {
-  writeFileSync,
   readFileSync,
   mkdirSync,
   existsSync,
@@ -7,6 +6,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import {
+  assertSafeSubpathNoSymlinks,
   atomicWriteFileExclusive,
   chownDirNoFollow,
   ensureDirNoFollow,
@@ -42,7 +42,7 @@ import { renderJellyfinEncoding } from "../renderer/jellyfin-encoding.js";
 import { renderFirstRun } from "../renderer/first-run.js";
 import { renderDnsmasqConf } from "../renderer/dnsmasq.js";
 import { getServicesByIds } from "../catalog/index.js";
-import { readState, writeState } from "../state/store.js";
+import { readState, writeAdminCredentials, writeState } from "../state/store.js";
 import { addProwlarrIndexers } from "../wiring/prowlarr-indexers.js";
 import { registerProwlarrApps } from "../wiring/prowlarr-apps.js";
 import {
@@ -322,8 +322,10 @@ export function prepareCaddyAutosaveDir(
   log?: Pick<Logger, "warn">,
 ): void {
   const caddyAutosaveDir = join(caddyConfigDir, "caddy");
+  let phase: "ensure" | "chown" = "ensure";
   try {
     ensureDirNoFollow(installDir, caddyAutosaveDir);
+    phase = "chown";
     chownDirNoFollow(installDir, caddyAutosaveDir, puid, pgid, { strict: true });
   } catch (err: any) {
     if (err?.code !== "EACCES" && err?.code !== "EPERM") {
@@ -339,12 +341,22 @@ export function prepareCaddyAutosaveDir(
       throw err;
     }
     const modeOctal = `0${(st.mode & 0o777).toString(8).padStart(3, "0")}`;
-    const msg =
-      st.uid === 0
-        ? `Leaving existing root-owned ${caddyAutosaveDir} as is (Caddy still writes autosave.json as root). ` +
-          `Optional: sudo chown ${puid}:${pgid} ${shellQuote(caddyAutosaveDir)}`
-        : `Leaving existing inaccessible directory ${caddyAutosaveDir} (uid ${st.uid}, mode ${modeOctal}) as is (Caddy still writes autosave.json as root). ` +
-          `Optional: chmod 700 ${shellQuote(caddyAutosaveDir)}`;
+    const currentUid = typeof process.getuid === "function" ? process.getuid() : null;
+    let msg: string;
+    if (phase === "chown") {
+      msg =
+        `Could not chown ${caddyAutosaveDir} to ${puid}:${pgid} (owner uid ${st.uid}, mode ${modeOctal}). ` +
+        `Optional: sudo chown ${puid}:${pgid} ${shellQuote(caddyAutosaveDir)}`;
+    } else if (currentUid !== null && st.uid === currentUid) {
+      msg =
+        `Leaving existing inaccessible directory ${caddyAutosaveDir} (uid ${st.uid}, mode ${modeOctal}) as is (Caddy still writes autosave.json as root). ` +
+        `Optional: chmod 700 ${shellQuote(caddyAutosaveDir)}`;
+    } else {
+      const ownerLabel = st.uid === 0 ? "root-owned" : `uid-${st.uid}-owned`;
+      msg =
+        `Leaving existing ${ownerLabel} ${caddyAutosaveDir} (mode ${modeOctal}) as is (Caddy still writes autosave.json as root). ` +
+        `Optional: sudo chown ${puid}:${pgid} ${shellQuote(caddyAutosaveDir)}`;
+    }
     log?.warn("Pre-write service configs", msg);
   }
 }
@@ -523,7 +535,18 @@ export async function runInstall(
     bazarrHash = bazarrPbkdf2Hash(adminPassword);
   });
 
-  // Step 4: Write .env (mode 600)
+  // Step 4: Preflight installer-owned root files against symlinks before mutating
+  // disk or Docker, then write .env (atomic no-follow, mode 600).
+  for (const rootFile of [
+    "state.json",
+    "admin.txt",
+    ".env",
+    "docker-compose.yml",
+    "Caddyfile",
+    "FIRST-RUN.md",
+  ]) {
+    assertSafeSubpathNoSymlinks(installDir, join(installDir, rootFile), { allowMissing: true });
+  }
   // Mark existing installs as in-progress before rewriting any files on disk
   // so a failure in Step 4b/Step 8 (after .env/compose changed) is still
   // surfaced by `arrstack doctor`.
@@ -559,7 +582,10 @@ export async function runInstall(
       encryptionKey: legacyEncryptionKey,
       ...(legacyOpenrouterApiKey ? { openrouterApiKey: legacyOpenrouterApiKey } : {}),
     });
-    writeFileSync(join(installDir, ".env"), content, { mode: 0o600 });
+    atomicWriteFileExclusive(join(installDir, ".env"), content, {
+      mode: 0o600,
+      rootDir: installDir,
+    });
   });
 
   // Step 4b: NordVPN token -> WireGuard key. The wizard lets users paste their
@@ -579,7 +605,7 @@ export async function runInstall(
     });
   }
 
-  // Step 5: Render docker-compose.yml
+  // Step 5: Render docker-compose.yml (atomic no-follow, mode 644)
   await runStep("Render docker-compose.yml", onStep, log, async () => {
     const content = renderCompose(services, {
       installDir,
@@ -593,18 +619,32 @@ export async function runInstall(
       vpn: effectiveVpn,
       remoteMode: state.remote_access.mode,
     });
-    writeFileSync(join(installDir, "docker-compose.yml"), content);
+    atomicWriteFileExclusive(join(installDir, "docker-compose.yml"), content, {
+      mode: 0o644,
+      rootDir: installDir,
+    });
   });
 
-  // Step 6: Render Caddyfile
+  // Step 6: Render Caddyfile (atomic no-follow; track whether an existing
+  // Caddyfile changed so a running Caddy container gets recreated to pick up
+  // the new single-file bind-mount inode).
+  let caddyfileReplaced = false;
   await runStep("Render Caddyfile", onStep, log, async () => {
+    const caddyfilePath = join(installDir, "Caddyfile");
+    const prevCaddyfile = readRegularFileNoFollow(installDir, caddyfilePath);
     const content = renderCaddyfile(services, {
       mode: state.remote_access.mode === "none" ? "none" : state.remote_access.mode,
       domain: state.remote_access.domain,
       localDns: state.local_dns,
       vpn: { enabled: effectiveVpn.enabled },
     });
-    writeFileSync(join(installDir, "Caddyfile"), content);
+    if (prevCaddyfile !== content) {
+      atomicWriteFileExclusive(caddyfilePath, content, {
+        mode: 0o644,
+        rootDir: installDir,
+      });
+      caddyfileReplaced = prevCaddyfile !== null;
+    }
   });
 
   // Step 6b: Materialize Caddy build context with xcaddy Dockerfile so the
@@ -866,16 +906,11 @@ export async function runInstall(
       bazarrProvidersProvisioned = [];
     }
     persistSnapshotState();
-    // Persist the admin password early (mode 600). state.json never stores it,
-    // so without this a resumed install would generate a *new* password, rewrite
-    // qBittorrent.conf with a new hash, and then fail to log into the qbit
-    // container still running from the failed attempt (compose up does not
-    // recreate an unchanged container). The wizard reads this back on resume.
-    writeFileSync(
-      join(installDir, "admin.txt"),
-      `username: ${state.admin.username}\npassword: ${adminPassword}\ngenerated: ${installStartedAt}\n`,
-      { mode: 0o600 }
-    );
+    // Persist the admin password early (atomic no-follow, mode 600). state.json
+    // never stores it, so without this a resumed install would generate a *new*
+    // password, rewrite qBittorrent.conf with a new hash, and then fail to log
+    // into the qbit container still running from the failed attempt.
+    writeAdminCredentials(installDir, state.admin.username, adminPassword, installStartedAt);
   });
 
   // Step 9a: Prepare custom Caddy image (only when remote mode needs DNS
@@ -955,6 +990,19 @@ export async function runInstall(
 
     if (!result.ok) {
       throw new Error(`docker compose up failed: ${result.stderr}`);
+    }
+
+    // Caddyfile is a single-file Docker bind mount. When we atomically replaced
+    // an existing Caddyfile (new inode), force-recreate caddy so any already-
+    // running container sees the replacement inode instead of the unlinked one.
+    if (caddyfileReplaced && state.services_enabled.includes("caddy")) {
+      const caddyRecreate = await d.execFn(
+        ["docker", "compose", "-f", composeFile, "up", "-d", "--force-recreate", "--no-deps", "caddy"],
+        { timeoutMs: 60_000 },
+      );
+      if (!caddyRecreate.ok) {
+        log.warn("caddy-recreate", `could not recreate caddy after Caddyfile update: ${caddyRecreate.stderr}`);
+      }
     }
 
     // If Bazarr+ config.yaml was written (either merged or recreated over a
@@ -1308,16 +1356,7 @@ export async function runInstall(
 
   // Step 14: Write admin.txt (atomic no-follow write, mode 600)
   await runStep("Write admin.txt", onStep, log, async () => {
-    const lines = [
-      `username: ${state.admin.username}`,
-      `password: ${adminPassword}`,
-      `generated: ${new Date().toISOString()}`,
-      "",
-    ].join("\n");
-    atomicWriteFileExclusive(join(installDir, "admin.txt"), lines, {
-      mode: 0o600,
-      rootDir: installDir,
-    });
+    writeAdminCredentials(installDir, state.admin.username, adminPassword);
   });
 
   // Step 15: Write final state

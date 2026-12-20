@@ -27,13 +27,16 @@ Your media library is irreplaceable to you. Your configs took an hour of tuning 
   SRC="$HOME/arrstack/data/media"
   DST="/mnt/backup/media"
   mountpoint -q /mnt/backup
+  if [[ -e "$DST" ]]; then
+    [[ -d "$DST" && -r "$DST" && -x "$DST" ]] || { echo "Refusing rsync --delete: backup destination $DST is not readable" >&2; exit 1; }
+  fi
   SRC_FILE=$(find "$SRC" \( -type d ! -readable -prune \) -o -type f -print -quit)
   [[ -n "$SRC_FILE" ]] || { echo "Refusing rsync --delete: no files found under $SRC" >&2; exit 1; }
   shopt -s dotglob nullglob
   for dst_sub in "$DST"/*/; do
     [[ -d "$dst_sub" ]] || continue
     sub=$(basename "$dst_sub")
-    DST_FILE=$(find "$dst_sub" \( -type d ! -readable -prune \) -o -type f -print -quit)
+    DST_FILE=$(find "$dst_sub" -type f -print -quit)
     if [[ -n "$DST_FILE" ]]; then
       [[ -d "$SRC/$sub" ]] || { echo "Refusing rsync --delete: $SRC/$sub is missing (unmounted? If intentionally retired, remove $dst_sub from the backup first)" >&2; exit 1; }
       SUB_FILE=$(find "$SRC/$sub" \( -type d ! -readable -prune \) -o -type f -print -quit)
@@ -139,7 +142,16 @@ SRC_HOME=/home/your-user
 DEST=/mnt/backup/arrstack-configs
 ARCHIVE="$DEST/arrstack-configs-$(date +%F).tar.gz"
 
-test -f "$SRC_HOME/arrstack/state.json"
+for f in state.json admin.txt; do
+  [[ -f "$SRC_HOME/arrstack/$f" && ! -L "$SRC_HOME/arrstack/$f" ]] || {
+    echo "Refusing backup: $SRC_HOME/arrstack/$f is missing or a symlink" >&2
+    exit 1
+  }
+done
+[[ -d "$SRC_HOME/arrstack/config" && ! -L "$SRC_HOME/arrstack/config" ]] || {
+  echo "Refusing backup: $SRC_HOME/arrstack/config is missing or a symlink" >&2
+  exit 1
+}
 mountpoint -q /mnt/backup || { echo "Refusing backup: /mnt/backup is not mounted" >&2; exit 1; }
 mkdir -p "$DEST"
 chmod 700 "$DEST"
@@ -184,8 +196,14 @@ Always verify the backup mount, every separate source mount, and per-library fil
   SRC="$HOME/arrstack/data/media"
   DST="/mnt/backup/media"
 
-  # Verify destination mount (add `mountpoint -q` for each separate source mount too, e.g. /mnt/movies)
+  # Verify destination mount and readability (add `mountpoint -q` for each separate source mount too)
   mountpoint -q /mnt/backup
+  if [[ -e "$DST" ]]; then
+    [[ -d "$DST" && -r "$DST" && -x "$DST" ]] || {
+      echo "Refusing rsync --delete: backup destination $DST is not readable" >&2
+      exit 1
+    }
+  fi
   test -d "$SRC"
   SRC_FILE=$(find "$SRC" \( -type d ! -readable -prune \) -o -type f -print -quit)
   [[ -n "$SRC_FILE" ]] || {
@@ -194,12 +212,12 @@ Always verify the backup mount, every separate source mount, and per-library fil
   }
 
   # Verify every backed-up library directory in DST (including hidden folders via dotglob) still
-  # exists and has files in SRC before allowing deletions
+  # exists and has files in SRC before allowing deletions; fail closed if DST cannot be inspected
   shopt -s dotglob nullglob
   for dst_sub in "$DST"/*/; do
     [[ -d "$dst_sub" ]] || continue
     sub=$(basename "$dst_sub")
-    DST_FILE=$(find "$dst_sub" \( -type d ! -readable -prune \) -o -type f -print -quit)
+    DST_FILE=$(find "$dst_sub" -type f -print -quit)
     if [[ -n "$DST_FILE" ]]; then
       [[ -d "$SRC/$sub" ]] || {
         echo "Refusing rsync --delete: $SRC/$sub is missing (unmounted library mount? If intentionally retired, remove $dst_sub from the backup first)" >&2

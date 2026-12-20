@@ -111,15 +111,22 @@ function openDirStepNoFollow(parentFd: number, segment: string, displayPath: str
 function openDirChainNoFollow(
   rootDir: string,
   segments: string[],
-  opts: { allowMissing?: boolean; createMissing?: boolean } = {},
-): number | null {
+  opts: { allowMissing?: boolean; createMissing?: boolean; rootFd?: number } = {},
+): { fd: number; owned: boolean } | null {
   const absRoot = resolve(rootDir);
   let dirFd: number | null = null;
-  try {
-    dirFd = openSync(absRoot, fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0));
-  } catch (err: any) {
-    if (opts.allowMissing && err && err.code === "ENOENT") return null;
-    throw err;
+  let owned = false;
+  if (opts.rootFd !== undefined) {
+    dirFd = opts.rootFd;
+    owned = false;
+  } else {
+    try {
+      dirFd = openSync(absRoot, fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0));
+      owned = true;
+    } catch (err: any) {
+      if (opts.allowMissing && err && err.code === "ENOENT") return null;
+      throw err;
+    }
   }
 
   let displayPath = absRoot;
@@ -128,8 +135,10 @@ function openDirChainNoFollow(
     try {
       const nextFd = openDirStepNoFollow(dirFd, seg, displayPath);
       const prev = dirFd;
+      const prevOwned = owned;
       dirFd = nextFd;
-      safeClose(prev);
+      owned = true;
+      if (prevOwned) safeClose(prev);
     } catch (err: any) {
       if (err && err.code === "ENOENT") {
         if (opts.createMissing) {
@@ -137,30 +146,32 @@ function openDirChainNoFollow(
             mkdirSync(`/proc/self/fd/${dirFd}/${seg}`);
           } catch (mkErr: any) {
             if (!mkErr || mkErr.code !== "EEXIST") {
-              safeClose(dirFd);
+              if (owned) safeClose(dirFd);
               throw mkErr;
             }
           }
           try {
             const nextFd = openDirStepNoFollow(dirFd, seg, displayPath);
             const prev = dirFd;
+            const prevOwned = owned;
             dirFd = nextFd;
-            safeClose(prev);
+            owned = true;
+            if (prevOwned) safeClose(prev);
             continue;
           } catch (retryErr) {
-            safeClose(dirFd);
+            if (owned) safeClose(dirFd);
             throw retryErr;
           }
         }
-        safeClose(dirFd);
+        if (owned) safeClose(dirFd);
         if (opts.allowMissing) return null;
       } else {
-        safeClose(dirFd);
+        if (owned) safeClose(dirFd);
       }
       throw err;
     }
   }
-  return dirFd;
+  return { fd: dirFd, owned };
 }
 
 /**
@@ -176,16 +187,16 @@ export function assertSafeSubpathNoSymlinks(
   const segments = splitRelativeSegments(rootDir, targetPath);
   const absRoot = resolve(rootDir);
   if (opts.expectDir) {
-    const fd = openDirChainNoFollow(rootDir, segments, { allowMissing: opts.allowMissing });
-    safeClose(fd);
+    const res = openDirChainNoFollow(rootDir, segments, { allowMissing: opts.allowMissing });
+    if (res && res.owned) safeClose(res.fd);
     return;
   }
   const parentSegs = segments.slice(0, -1);
   const fileName = segments[segments.length - 1];
-  const parentFd = openDirChainNoFollow(rootDir, parentSegs, { allowMissing: opts.allowMissing });
-  if (parentFd === null) return;
+  const parent = openDirChainNoFollow(rootDir, parentSegs, { allowMissing: opts.allowMissing });
+  if (parent === null) return;
   try {
-    const finalPath = `/proc/self/fd/${parentFd}/${fileName}`;
+    const finalPath = `/proc/self/fd/${parent.fd}/${fileName}`;
     let st: ReturnType<typeof lstatSync>;
     try {
       st = lstatSync(finalPath);
@@ -199,7 +210,7 @@ export function assertSafeSubpathNoSymlinks(
       );
     }
   } finally {
-    safeClose(parentFd);
+    if (parent.owned) safeClose(parent.fd);
   }
 }
 
@@ -210,8 +221,8 @@ export function assertSafeSubpathNoSymlinks(
  */
 export function ensureDirNoFollow(rootDir: string, targetDir: string): void {
   const segments = splitRelativeSegments(rootDir, targetDir);
-  const fd = openDirChainNoFollow(rootDir, segments, { createMissing: true });
-  safeClose(fd);
+  const res = openDirChainNoFollow(rootDir, segments, { createMissing: true });
+  if (res && res.owned) safeClose(res.fd);
 }
 
 /**
@@ -226,16 +237,16 @@ export function chownDirNoFollow(
   gid: number,
 ): void {
   const segments = splitRelativeSegments(rootDir, dirPath);
-  const fd = openDirChainNoFollow(rootDir, segments, { allowMissing: false });
-  if (fd === null) return;
+  const res = openDirChainNoFollow(rootDir, segments, { allowMissing: false });
+  if (res === null) return;
   try {
     try {
-      fchownSync(fd, uid, gid);
+      fchownSync(res.fd, uid, gid);
     } catch {
       /* non-root */
     }
   } finally {
-    safeClose(fd);
+    if (res.owned) safeClose(res.fd);
   }
 }
 
@@ -268,10 +279,11 @@ export function atomicWriteFileExclusive(
     const segments = splitRelativeSegments(opts.rootDir, targetPath);
     const parentSegs = segments.slice(0, -1);
     const fileName = segments[segments.length - 1];
-    parentFd = openDirChainNoFollow(opts.rootDir, parentSegs, { allowMissing: false });
-    if (parentFd === null) {
+    const parent = openDirChainNoFollow(opts.rootDir, parentSegs, { allowMissing: false });
+    if (parent === null) {
       throw new Error(`parent directory missing for ${targetPath}`);
     }
+    parentFd = parent.fd;
     const basePrefix = `/proc/self/fd/${parentFd}`;
     destOpPath = `${basePrefix}/${fileName}`;
     // Refuse replacing an existing symlink, directory, or FIFO at the destination.
@@ -353,14 +365,21 @@ export function atomicWriteFileExclusive(
   }
 }
 
-function openRegularFileNoFollow(rootDir: string, filePath: string): number | null {
+function openRegularFileNoFollow(
+  rootDir: string,
+  filePath: string,
+  opts: { rootFd?: number } = {},
+): number | null {
   const segments = splitRelativeSegments(rootDir, filePath);
   const parentSegs = segments.slice(0, -1);
   const fileName = segments[segments.length - 1];
-  const parentFd = openDirChainNoFollow(rootDir, parentSegs, { allowMissing: true });
-  if (parentFd === null) return null;
+  const parent = openDirChainNoFollow(rootDir, parentSegs, {
+    allowMissing: true,
+    rootFd: opts.rootFd,
+  });
+  if (parent === null) return null;
 
-  const targetOpPath = `/proc/self/fd/${parentFd}/${fileName}`;
+  const targetOpPath = `/proc/self/fd/${parent.fd}/${fileName}`;
   const flags =
     fsConstants.O_RDONLY |
     (fsConstants.O_NOFOLLOW ?? 0) |
@@ -404,7 +423,7 @@ function openRegularFileNoFollow(rootDir: string, filePath: string): number | nu
     }
     return fd;
   } finally {
-    safeClose(parentFd);
+    if (parent.owned) safeClose(parent.fd);
   }
 }
 
@@ -413,10 +432,14 @@ function openRegularFileNoFollow(rootDir: string, filePath: string): number | nu
  * `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`, and `fstatSync().isFile()`.
  * Returns `null` on `ENOENT`; throws `UnsafePathError` on symlinks or FIFOs.
  */
-export function readRegularFileBufferNoFollow(rootDir: string, filePath: string): Buffer | null {
+export function readRegularFileBufferNoFollow(
+  rootDir: string,
+  filePath: string,
+  opts?: { rootFd?: number },
+): Buffer | null {
   let fd: number | null = null;
   try {
-    fd = openRegularFileNoFollow(rootDir, filePath);
+    fd = openRegularFileNoFollow(rootDir, filePath, opts);
     if (fd === null) return null;
     return readFileSync(fd);
   } finally {
@@ -433,8 +456,12 @@ export function readRegularFileBufferNoFollow(rootDir: string, filePath: string)
  * `O_NOFOLLOW | O_NONBLOCK | O_NOCTTY`, and `fstatSync().isFile()`.
  * Returns `null` on `ENOENT`; throws `UnsafePathError` on symlinks or FIFOs.
  */
-export function readRegularFileNoFollow(rootDir: string, filePath: string): string | null {
-  const buf = readRegularFileBufferNoFollow(rootDir, filePath);
+export function readRegularFileNoFollow(
+  rootDir: string,
+  filePath: string,
+  opts?: { rootFd?: number },
+): string | null {
+  const buf = readRegularFileBufferNoFollow(rootDir, filePath, opts);
   return buf === null ? null : buf.toString("utf-8");
 }
 

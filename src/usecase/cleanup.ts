@@ -11,8 +11,9 @@ import {
   statSync,
   unlinkSync,
 } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 import { exec } from "../lib/exec.js";
+import { readRegularFileNoFollow } from "../lib/fs.js";
 import {
   cleanupBazarrManagedOci,
   validateBazarrOciOwnerPath,
@@ -37,6 +38,103 @@ const STATE_TMP_FILE_RE = /^\.state\.json\.\d+\.[0-9a-f]{16}\.tmp$/;
 
 export function ociOwnerIdPath(installDir: string): string {
   return join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id");
+}
+
+function canonicalizePathBestEffort(targetPath: string): string {
+  const abs = resolve(targetPath);
+  const trailing: string[] = [];
+  let cur = abs;
+  while (true) {
+    try {
+      const real = realpathSync(cur);
+      return trailing.length > 0 ? join(real, ...trailing.reverse()) : real;
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return abs;
+      trailing.push(cur.slice(parent.length + (parent.endsWith(sep) ? 0 : 1)));
+      cur = parent;
+    }
+  }
+}
+
+/**
+ * Verify that none of the configured media paths (`storage_root` or
+ * `extra_paths`) falls inside any recursive purge target under `installDir`
+ * (notably `config/` and `caddy/`, or any other entry in `PURGE_ENTRIES`).
+ * Compares both lexical and canonical (realpath-resolved) paths so symlink
+ * aliases cannot hide an overlap.
+ *
+ * Returns a descriptive error string when a conflict is detected, or `null`.
+ */
+export function findMediaPurgeConflict(
+  installDir: string,
+  mediaPaths: ReadonlyArray<string | undefined | null>,
+): string | null {
+  const purgeTargets = PURGE_ENTRIES.map((entry) => {
+    const lexical = resolve(join(installDir, entry));
+    const canonical = canonicalizePathBestEffort(lexical);
+    return { entry, lexical, canonical };
+  });
+
+  for (const rawPath of mediaPaths) {
+    if (!rawPath || typeof rawPath !== "string" || !rawPath.trim()) continue;
+    const lexMedia = resolve(rawPath);
+    const canMedia = canonicalizePathBestEffort(lexMedia);
+    for (const target of purgeTargets) {
+      const lexOverlap =
+        lexMedia === target.lexical || lexMedia.startsWith(target.lexical + sep);
+      const canOverlap =
+        canMedia === target.canonical || canMedia.startsWith(target.canonical + sep);
+      if (lexOverlap || canOverlap) {
+        return (
+          `Configured media path '${rawPath}' falls inside purge target '${join(installDir, target.entry)}'. ` +
+          `Place media outside '<install-dir>/config/' and '<install-dir>/caddy/' (for example '${join(installDir, "data")}' or a separate drive).`
+        );
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Best-effort extract `storage_root` and `extra_paths` from `state.json` via
+ * the pinned root FD so `--fresh` can refuse destructive purge if media was
+ * configured inside a purge target, without failing when `state.json` is absent
+ * or malformed JSON.
+ */
+function readMediaPathsFromPinnedState(
+  installDir: string,
+  pinnedRoot: PinnedInstallRoot,
+): string[] {
+  try {
+    const raw = readRegularFileNoFollow(installDir, join(installDir, "state.json"), {
+      rootFd: pinnedRoot.fd,
+    });
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as {
+      storage_root?: unknown;
+      extra_paths?: unknown;
+    };
+    if (!parsed || typeof parsed !== "object") return [];
+    const paths: string[] = [];
+    if (typeof parsed.storage_root === "string" && parsed.storage_root.trim()) {
+      paths.push(parsed.storage_root);
+    }
+    if (Array.isArray(parsed.extra_paths)) {
+      for (const p of parsed.extra_paths) {
+        if (typeof p === "string" && p.trim()) paths.push(p);
+      }
+    }
+    return paths;
+  } catch {
+    return [];
+  }
+}
+
+export function hasPinnedOciOwnerId(pinnedRoot: PinnedInstallRoot): boolean {
+  return pathExistsNoFollow(
+    `/proc/self/fd/${pinnedRoot.fd}/config/bazarr/provider_hub/oci_owner_id`,
+  );
 }
 
 export interface PinnedInstallRoot {
@@ -664,20 +762,50 @@ export async function resetInstallDirForFresh(
 
   // Pin the intended install root BEFORE preflight, Docker teardown, and OCI
   // cleanup so a concurrent root replacement during teardown cannot redirect
-  // OCI cleanup or purge onto another directory.
+  // OCI cleanup or purge onto another directory. Never enter destructive
+  // cleanup without a retained root descriptor.
   const pinResult = pinInstallRoot(installDir);
+  if (pinResult.status === "missing") {
+    return {
+      ociCleanup: {
+        ownerId: null,
+        removedContainers: [],
+        removedNetworks: [],
+        removedVolumes: [],
+        skippedForeignContainers: [],
+        skippedForeignNetworks: [],
+        skippedForeignVolumes: [],
+        incomplete: false,
+        errors: [],
+      },
+      removed: [],
+      preserved: [],
+      partial: false,
+      ownerIdPreserved: false,
+    };
+  }
   if (pinResult.status === "unpinnable") {
     throw new Error(
       `Cannot continue fresh install: could not safely pin install directory ${installDir}.`,
     );
   }
-  const pinnedRoot = pinResult.status === "ok" ? pinResult.root : undefined;
+  const pinnedRoot = pinResult.root;
 
   try {
+    // Refuse destructive purge if configured media paths fall inside any
+    // recursive purge target (such as config/ or caddy/).
+    const mediaConflict = findMediaPurgeConflict(
+      installDir,
+      readMediaPathsFromPinnedState(installDir, pinnedRoot),
+    );
+    if (mediaConflict) {
+      throw new Error(`Cannot continue fresh install: ${mediaConflict}`);
+    }
+
     // Preflight the OCI owner path chain BEFORE stopping containers or deleting
     // state.json / admin.txt so symlinked config/bazarr or non-regular oci_owner_id
     // aborts cleanly with zero data loss and zero Docker mutations.
-    const ownerPathCheck = validateBazarrOciOwnerPath(installDir);
+    const ownerPathCheck = validateBazarrOciOwnerPath(installDir, { rootFd: pinnedRoot.fd });
     if (ownerPathCheck.status === "unsafe") {
       throw new Error(
         `Cannot continue fresh install: ${ownerPathCheck.error}. ` +
@@ -692,14 +820,13 @@ export async function resetInstallDirForFresh(
       warn,
     });
 
-    if (pinnedRoot) {
-      assertInstallRootUnchanged(pinnedRoot, installDir);
-    }
+    assertInstallRootUnchanged(pinnedRoot, installDir);
 
     const ociCleanup = await cleanupBazarrManagedOci(installDir, {
       execFn: run,
       removeVolumes: true,
       log,
+      rootFd: pinnedRoot.fd,
     });
     if (ociCleanup.incomplete) {
       const filter = ociCleanup.ownerId
@@ -710,13 +837,11 @@ export async function resetInstallDirForFresh(
       );
     }
 
-    if (pinnedRoot) {
-      assertInstallRootUnchanged(pinnedRoot, installDir);
-    }
+    assertInstallRootUnchanged(pinnedRoot, installDir);
 
     // Re-evaluate post-shutdown so an oci_owner_id created by Bazarr+ right
     // before shutdown completed is still preserved if OCI cleanup was incomplete.
-    const postOwnerCheck = validateBazarrOciOwnerPath(installDir);
+    const postOwnerCheck = validateBazarrOciOwnerPath(installDir, { rootFd: pinnedRoot.fd });
     if (postOwnerCheck.status === "unsafe") {
       throw new Error(
         `Cannot continue fresh install: ${postOwnerCheck.error}. ` +
@@ -739,11 +864,7 @@ export async function resetInstallDirForFresh(
 
     const ownerPath = ociOwnerIdPath(installDir);
     const absOwnerPath = resolve(ownerPath);
-    const ownerIdPreserved =
-      preserveOwner &&
-      (pinnedRoot
-        ? pathExistsNoFollow(`/proc/self/fd/${pinnedRoot.fd}/config/bazarr/provider_hub/oci_owner_id`)
-        : pathExistsNoFollow(ownerPath));
+    const ownerIdPreserved = preserveOwner && hasPinnedOciOwnerId(pinnedRoot);
     if (ownerIdPreserved && !purgeRes.preserved.includes(absOwnerPath)) {
       warn(`Preserved ${ownerPath} so remaining OCI resources can be cleaned up.`);
     }
@@ -756,6 +877,6 @@ export async function resetInstallDirForFresh(
       ownerIdPreserved,
     };
   } finally {
-    pinnedRoot?.close();
+    pinnedRoot.close();
   }
 }

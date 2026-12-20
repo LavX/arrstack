@@ -1,4 +1,3 @@
-import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { readStateOrExplain } from "../state/store.js";
 import { exec } from "../lib/exec.js";
@@ -6,6 +5,8 @@ import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
 import {
   assertInstallRootUnchanged,
   ensureStackStopped,
+  findMediaPurgeConflict,
+  hasPinnedOciOwnerId,
   ociOwnerIdPath,
   pinInstallRoot,
   purgeInstallDirDetailed,
@@ -24,6 +25,16 @@ export async function runUninstall(
   const state = readStateOrExplain(installDir);
   if (!state) {
     throw new Error(`No state.json found in ${installDir}. Nothing to uninstall.`);
+  }
+
+  if (purge) {
+    const mediaConflict = findMediaPurgeConflict(installDir, [
+      state.storage_root,
+      ...(state.extra_paths ?? []),
+    ]);
+    if (mediaConflict) {
+      throw new Error(`Cannot proceed with uninstall --purge: ${mediaConflict}`);
+    }
   }
 
   // Pin the intended install root BEFORE stopping containers so a concurrent
@@ -54,6 +65,7 @@ export async function runUninstall(
       execFn: run,
       removeVolumes: purge,
       log: (msg) => console.log(msg),
+      rootFd: pinnedRoot.fd,
     });
     if (ociCleanup.incomplete) {
       const filter = ociCleanup.ownerId
@@ -78,7 +90,11 @@ export async function runUninstall(
         console.warn(`Preserved (partial purge): ${path}`);
       }
       const ownerPath = ociOwnerIdPath(installDir);
-      if (ociCleanup.incomplete && existsSync(ownerPath) && !purgeRes.preserved.includes(resolve(ownerPath))) {
+      if (
+        ociCleanup.incomplete &&
+        hasPinnedOciOwnerId(pinnedRoot) &&
+        !purgeRes.preserved.includes(resolve(ownerPath))
+      ) {
         console.warn(
           `Preserved ${ownerPath} so remaining OCI resources can be cleaned up.`,
         );

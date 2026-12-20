@@ -16,7 +16,7 @@ When something is wrong enough that re-running the wizard is the fastest fix. Th
 
 "Keep" means the file is untouched on disk. "Rewritten" means the installer overwrites the file with freshly rendered content. "Deleted" means the file or directory is recursively purged from `<install-dir>` (`state.json`, `state.json.tmp`, `admin.txt`, `docker-compose.yml`, `.env`, `Caddyfile`, `FIRST-RUN.md`, `install.log`, `caddy/`, and `config/`).
 
-Media (your storage root: `torrents/`, `media/`, and any `extra_paths`) is **never** touched by the installer. You delete media yourself, deliberately, with `rm`.
+Media under `storage_root` (default `~/arrstack/data/`) and `extra_paths` is preserved; the installer refuses to install or purge if any configured media path falls inside a purge target such as `<install-dir>/config/` or `<install-dir>/caddy/`. You delete media yourself, deliberately, with `rm`.
 
 **Partial purge and bind-mount notes:**
 - If Bazarr+ managed OCI cleanup was incomplete (for example, Docker was unreachable), `config/bazarr/provider_hub/oci_owner_id` is preserved in place so orphan cleanup can still be run later, and any root-owned unreadable entries (such as Caddy state) are reported as partial-purge leftovers rather than aborting.
@@ -51,11 +51,13 @@ arrstack install --resume --yes
 
 ### arrstack install --fresh
 
-Ignores any existing `state.json` and walks the wizard from scratch. Your previous config directory and media are still on disk, but the new install will generate a new `state.json` and may pick different API keys and ports.
+Stops existing containers, cleans up Bazarr+ managed OCI resources (including cache volumes), recursively purges all installer-owned files in `<install-dir>` (`state.json`, `state.json.tmp`, `admin.txt`, `docker-compose.yml`, `.env`, `Caddyfile`, `FIRST-RUN.md`, `install.log`, `caddy/`, and the entire `config/` tree including service databases), and then walks the wizard from scratch.
+
+Back up `<install-dir>/config/` to an external directory outside `<install-dir>` BEFORE running `--fresh` if you want to keep service databases. Media under `storage_root` and `extra_paths` is preserved (as long as it is not nested inside a purge target like `config/` or `caddy/`, which the installer refuses to purge).
 
 Use when:
-- You want to reconfigure from zero but keep your media files.
-- `state.json` is corrupt (see "recovery from corrupted state.json" below).
+- You want a clean rebuild from zero (new configs and service databases) while keeping your media files.
+- You have already backed up what you need externally and want to discard the old stack state completely.
 
 ```bash
 arrstack install --fresh
@@ -63,48 +65,48 @@ arrstack install --fresh
 
 ### arrstack uninstall
 
-Runs `docker compose down` and exits. Containers stop, the compose network is removed, but nothing on disk is deleted:
+Runs `docker compose down --remove-orphans`, removes Bazarr+ managed OCI containers and networks, and exits. Nothing in `<install-dir>` or your media directory is deleted:
 
 - `~/arrstack/state.json` stays
 - `~/arrstack/docker-compose.yml` stays
 - `~/arrstack/config/*` stays
 - `~/arrstack/admin.txt` stays
-- `storage_root` (media) stays
+- `storage_root` (media) and Bazarr+ OCI cache volumes stay
 
-To bring everything back exactly as it was:
+To bring everything back:
 ```bash
 docker compose -f ~/arrstack/docker-compose.yml up -d
 ```
 
 ### arrstack uninstall --purge
 
-Runs `docker compose down`, then recursively deletes `<install-dir>/config/`. Everything else survives: `state.json`, `admin.txt`, `docker-compose.yml`, and your media under `storage_root`. This is the right choice when a service's config tree is unrecoverable but your media is fine.
+Stops existing containers, removes Bazarr+ managed OCI containers, networks, and cache volumes, and recursively deletes all installer-owned files in `<install-dir>`: `state.json`, `state.json.tmp`, `admin.txt`, `docker-compose.yml`, `.env`, `Caddyfile`, `FIRST-RUN.md`, `install.log`, `caddy/`, and `config/` (including all service databases). Media under `storage_root` and `extra_paths` is preserved (the installer refuses `--purge` if any configured media path falls inside a purge target).
 
 ```bash
 arrstack uninstall --purge
-arrstack install --fresh        # rebuild from a clean config tree
+arrstack install --fresh        # optional: rebuild from a clean config tree
 ```
 
-`--purge` preserves `storage_root` by design. The uninstall command prints the preserved storage-root path before it exits.
+If Bazarr+ OCI cleanup was incomplete, `config/bazarr/provider_hub/oci_owner_id` is preserved in place as a partial purge so orphan cleanup can still be run later. The uninstall command prints the preserved `storage_root` path before it exits.
 
 ### Full wipe (install dir + media)
 
-The installer never does this for you. If you truly want every byte gone:
+The installer never deletes your media directory for you. If you truly want every byte gone:
 
 ```bash
-# 1. Capture the storage root BEFORE deleting state.json
+# 1. Capture the storage root BEFORE purging state.json
 STORAGE_ROOT=$(jq -r .storage_root < ~/arrstack/state.json)
 
-# 2. Stop containers and remove the config tree
+# 2. Stop containers, remove Bazarr+ OCI resources, and purge installer files and config/
 arrstack uninstall --purge
 
-# 3. Delete everything that survived purge (state.json, .env, admin.txt, compose file)
-rm -rf ~/arrstack
-
-# 4. Delete the media root you saved in step 1
+# 3. Delete the media root you saved in step 1 (this includes ~/arrstack/data if you used the default)
 rm -rf "$STORAGE_ROOT"
 
-# 5. Remove any arrstack-scoped named volumes
+# 4. Remove the now-empty install directory if nothing custom remains inside it
+rmdir ~/arrstack
+
+# 5. Remove any remaining arrstack-scoped named volumes
 docker volume ls -q | grep ^arrstack_ | xargs -r docker volume rm
 ```
 
@@ -161,23 +163,26 @@ If resume fails at the same step, run `arrstack doctor` and look at the specific
 
 `arrstack doctor` or `install --resume` throws a zod validation error. `state.json` is not parseable or is missing required fields.
 
-First, back it up:
+First, back up BOTH `state.json` and `config/` to a directory **outside** `~/arrstack` (so destructive recovery cannot wipe your backup):
 ```bash
-cp ~/arrstack/state.json ~/arrstack/state.json.broken
+mkdir -p ~/arrstack-recovery-backup
+cp ~/arrstack/state.json ~/arrstack-recovery-backup/state.json.broken
+cp -a ~/arrstack/config ~/arrstack-recovery-backup/config
 ```
 
 Two paths:
 
-1. **Hand-fix it.** Check the zod schema in `src/state/schema.ts` to see required keys. Common fixes: missing `schema_version: 1`, `services_enabled` not an array, `gpu.vendor` outside the allowed set.
-
-2. **Regenerate it.** Run a fresh install, using the old `state.json.broken` as a reference for wizard answers:
+1. **Hand-fix `state.json` (preserves all existing service configs and databases).** Check the zod schema in `src/state/schema.ts` to see required keys. Common fixes: missing `schema_version: 1`, `services_enabled` not an array, `gpu.vendor` outside the allowed set. Once repaired, run:
 ```bash
-arrstack install --fresh
-# answer the wizard with values from state.json.broken
-# existing configs and media are picked up automatically if paths match
+arrstack install --resume
 ```
 
-Because container configs (`~/arrstack/config/*`) hold authoritative copies of API keys and service settings, a fresh install over the same install dir usually slots right in without losing anything meaningful. Seeded admin passwords get regenerated; old ones in `admin.txt.broken` still work until the installer resets them.
+2. **Rebuild from scratch with `--fresh` (wipes `~/arrstack/config/`).** Only use this after backing up `~/arrstack/config` externally above, because `arrstack install --fresh` deletes `state.json`, `admin.txt`, `.env`, `docker-compose.yml`, and the entire `config/` tree before starting the wizard:
+```bash
+arrstack install --fresh
+# answer the wizard with values from ~/arrstack-recovery-backup/state.json.broken
+```
+Media under `storage_root` survives, while service databases start fresh (or can be manually restored from `~/arrstack-recovery-backup/config` while containers are stopped).
 
 ### Wiped config directory, media intact
 
@@ -193,13 +198,30 @@ Your media is untouched, so libraries re-scan without data loss.
 
 ### Wrong install dir picked during wizard
 
-You accepted `~/arrstack` but meant `/srv/arrstack`.
+You accepted `~/arrstack` but meant `/srv/arrstack`. Note that the wizard's default media directory is `~/arrstack/data`, so **do not run `rm -rf ~/arrstack`** before checking or moving your media!
 
 ```bash
-arrstack uninstall --purge                       # removes ~/arrstack/config
-rm -rf ~/arrstack                                # drop state.json, compose, admin.txt
+# 1. Check where your media lives BEFORE purging state.json
+STORAGE_ROOT=$(jq -r .storage_root < ~/arrstack/state.json)
+echo "Media root: $STORAGE_ROOT"
+
+# 2. Stop containers and purge installer-owned files in ~/arrstack (preserves ~/arrstack/data)
+arrstack uninstall --purge
+
+# 3. Create the new install dir
 sudo mkdir -p /srv/arrstack
-sudo chown -R $USER:$USER /srv/arrstack
+sudo chown -R "$USER:$USER" /srv/arrstack
+
+# 4. If your media was at the default ~/arrstack/data, move it to /srv/arrstack/data
+#    (or leave it in place and point the wizard's storage_root at it)
+if [ "$STORAGE_ROOT" = "$HOME/arrstack/data" ] && [ -d "$HOME/arrstack/data" ]; then
+  mv "$HOME/arrstack/data" /srv/arrstack/data
+fi
+
+# 5. Remove ~/arrstack ONLY if it is now empty
+rmdir ~/arrstack 2>/dev/null || true
+
+# 6. Install into the new directory
 arrstack install --fresh --install-dir /srv/arrstack
 ```
 
@@ -252,8 +274,7 @@ arrstack install --resume
 
 ## What the installer never touches
 
-- Your media library files.
-- Files under paths in `extra_paths[]`.
+- Your media library files under `storage_root` and `extra_paths[]` (the installer refuses to install or purge if any configured media path falls inside a purge target such as `<install-dir>/config/` or `<install-dir>/caddy/`).
 - Docker daemon config (`/etc/docker/daemon.json`).
 - Firewall rules (UFW, firewalld, nftables).
 - systemd services outside of Docker.

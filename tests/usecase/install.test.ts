@@ -1,5 +1,5 @@
 import { describe, test, expect, afterEach } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, statSync, symlinkSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -1703,7 +1703,100 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     const installLog = readFileSync(join(installDir, "install.log"), "utf-8");
     expect(installLog).not.toContain('"step":"provider-hub","msg":"skipped:');
     expect(installLog).not.toContain("list providers returned invalid state");
+    expect(installLog).toContain("re-enable your desired subtitle providers");
     // Recreated config.yaml while container predated the write MUST restart bazarr!
     expect(dockerCalls.some((c) => c.includes("restart") && c.includes("bazarr"))).toBe(true);
+
+    // Branch B: Interrupted fresh install (explicit [] history, NO install_completed_at)
+    // with existing db/bazarr.db and zero-byte config.yaml MUST still render the 5 defaults!
+    globalThis.fetch = (async (url: any) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) return new Response(JSON.stringify([]), { status: 200 });
+      if (u.includes("/api/system/languages")) return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
+      if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+      if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    const interruptedDir = mkdtempSync(join(tmpdir(), "arrstack-zero-interrupted-"));
+    dirs.push(interruptedDir);
+    mkdirSync(join(interruptedDir, "config", "bazarr", "config"), { recursive: true });
+    mkdirSync(join(interruptedDir, "config", "bazarr", "db"), { recursive: true });
+    const interruptedCfg = join(interruptedDir, "config", "bazarr", "config", "config.yaml");
+    writeFileSync(interruptedCfg, "");
+    writeFileSync(join(interruptedDir, "config", "bazarr", "db", "bazarr.db"), "fresh-boot-db");
+    await runInstall(
+      makeState(interruptedDir, storageDir, {
+        services_enabled: ["bazarr"],
+        install_completed_at: undefined,
+        bazarr_providers_provisioned: [],
+      }),
+      "AdminPass123!",
+      () => {},
+      {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      },
+    );
+    expect(readFileSync(interruptedCfg, "utf-8")).toContain("- opensubtitles");
+    expect(readFileSync(interruptedCfg, "utf-8")).toContain("- addic7ed");
+
+    // Branch C: Completed install with non-empty history and zero-byte config.yaml
+    // over existing db/bazarr.db MUST render enabled_providers: []!
+    const completedDir = mkdtempSync(join(tmpdir(), "arrstack-zero-completed-"));
+    dirs.push(completedDir);
+    mkdirSync(join(completedDir, "config", "bazarr", "config"), { recursive: true });
+    mkdirSync(join(completedDir, "config", "bazarr", "db"), { recursive: true });
+    const completedCfg = join(completedDir, "config", "bazarr", "config", "config.yaml");
+    writeFileSync(completedCfg, "");
+    writeFileSync(join(completedDir, "config", "bazarr", "db", "bazarr.db"), "completed-db");
+    await runInstall(
+      makeState(completedDir, storageDir, {
+        services_enabled: ["bazarr"],
+        install_completed_at: "2026-12-01T00:00:00.000Z",
+        bazarr_providers_provisioned: ["opensubtitles"],
+      }),
+      "AdminPass123!",
+      () => {},
+      {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+      },
+    );
+    expect(readFileSync(completedCfg, "utf-8")).toContain("enabled_providers: []");
+    expect(readFileSync(completedCfg, "utf-8")).not.toContain("- opensubtitles");
+  });
+
+  test("runInstall refuses storage_root or extra_paths placed inside a purgeable install-dir target (config/ or caddy/)", async () => {
+    const installDir = mkdtempSync(join(tmpdir(), "arrstack-bad-media-"));
+    dirs.push(installDir);
+
+    await expect(
+      runInstall(
+        makeState(installDir, join(installDir, "config", "media-storage"), {
+          services_enabled: ["sonarr"],
+        }),
+        "AdminPass123!",
+        () => {},
+        {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        },
+      ),
+    ).rejects.toThrow(/falls inside purge target/);
+    expect(existsSync(join(installDir, "state.json"))).toBe(false);
+    expect(existsSync(join(installDir, "docker-compose.yml"))).toBe(false);
   });
 });

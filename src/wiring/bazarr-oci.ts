@@ -52,35 +52,42 @@ export type OwnerPathValidation =
  * - Every ancestor (`config`, `config/bazarr`, `config/bazarr/provider_hub`) must be a real directory.
  * - `oci_owner_id` itself must be a real regular file (not a symlink, directory, or special file).
  */
-export function validateBazarrOciOwnerPath(installDir: string): OwnerPathValidation {
-  const ancestors = [
-    join(installDir, "config"),
-    join(installDir, "config", "bazarr"),
-    join(installDir, "config", "bazarr", "provider_hub"),
-  ];
-  for (const dirPath of ancestors) {
+export function validateBazarrOciOwnerPath(
+  installDir: string,
+  opts: { rootFd?: number } = {},
+): OwnerPathValidation {
+  const base = opts.rootFd !== undefined ? `/proc/self/fd/${opts.rootFd}` : installDir;
+  const ancestorSegs = [
+    ["config"],
+    ["config", "bazarr"],
+    ["config", "bazarr", "provider_hub"],
+  ] as const;
+  for (const segs of ancestorSegs) {
+    const opPath = join(base, ...segs);
+    const displayPath = join(installDir, ...segs);
     let st: ReturnType<typeof lstatSync>;
     try {
-      st = lstatSync(dirPath);
+      st = lstatSync(opPath);
     } catch (err: any) {
       if (err && err.code === "ENOENT") return { status: "absent" };
       return {
         status: "unreadable",
-        error: `could not inspect ${dirPath}: ${err?.message ?? String(err)}`,
+        error: `could not inspect ${displayPath}: ${err?.message ?? String(err)}`,
       };
     }
     if (st.isSymbolicLink() || !st.isDirectory()) {
       return {
         status: "unsafe",
-        path: dirPath,
-        error: `refusing to traverse symlink or non-directory in OCI owner path: ${dirPath}`,
+        path: displayPath,
+        error: `refusing to traverse symlink or non-directory in OCI owner path: ${displayPath}`,
       };
     }
   }
+  const ownerOpPath = join(base, "config", "bazarr", "provider_hub", "oci_owner_id");
   const ownerPath = join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id");
   let st: ReturnType<typeof lstatSync>;
   try {
-    st = lstatSync(ownerPath);
+    st = lstatSync(ownerOpPath);
   } catch (err: any) {
     if (err && err.code === "ENOENT") return { status: "absent" };
     return {
@@ -98,13 +105,16 @@ export function validateBazarrOciOwnerPath(installDir: string): OwnerPathValidat
   return { status: "ok", path: ownerPath };
 }
 
-export function inspectBazarrOciOwnerId(installDir: string): OwnerIdReadResult {
+export function inspectBazarrOciOwnerId(
+  installDir: string,
+  opts: { rootFd?: number } = {},
+): OwnerIdReadResult {
   const path = join(installDir, "config", "bazarr", "provider_hub", "oci_owner_id");
   let rawBytes: Buffer | null;
   try {
     // Uses pinned directory FDs + O_NOFOLLOW | O_NONBLOCK | O_NOCTTY + fstat
     // regular-file verification so symlinks and FIFOs can never be followed or hang.
-    rawBytes = readRegularFileBufferNoFollow(installDir, path);
+    rawBytes = readRegularFileBufferNoFollow(installDir, path, { rootFd: opts.rootFd });
   } catch (err: any) {
     if (err instanceof UnsafePathError) {
       return { status: "malformed", error: err.message };
@@ -297,6 +307,11 @@ export interface OciCleanupOptions {
    * volumes across restarts and disable/re-enable).
    */
   removeVolumes?: boolean;
+  /**
+   * Optional pre-pinned install root FD so `oci_owner_id` is read relative to
+   * the retained root descriptor rather than reopening `installDir` by path.
+   */
+  rootFd?: number;
 }
 
 // When a user disables Bazarr+ Docker OCI managed containers, uninstalls, or
@@ -329,7 +344,7 @@ export async function cleanupBazarrManagedOci(
     errors,
   });
 
-  const inspected = inspectBazarrOciOwnerId(installDir);
+  const inspected = inspectBazarrOciOwnerId(installDir, { rootFd: opts.rootFd });
   if (inspected.status === "absent") {
     return emptyResult(null, false, []);
   }

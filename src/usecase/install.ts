@@ -73,6 +73,7 @@ import {
 import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
 import { configureBazarrProviderHub } from "../wiring/bazarr-providerhub.js";
 import { runRecyclarrSync } from "../wiring/recyclarr.js";
+import { findMediaPurgeConflict } from "./cleanup.js";
 
 export type StepStatus = "pending" | "running" | "done" | "failed";
 export interface StepUpdate {
@@ -316,6 +317,13 @@ export async function runInstall(
   };
   const { state } = normalizeState(rawState);
   const installDir = state.install_dir;
+  const mediaConflict = findMediaPurgeConflict(installDir, [
+    state.storage_root,
+    ...(state.extra_paths ?? []),
+  ]);
+  if (mediaConflict) {
+    throw new Error(`Invalid storage configuration: ${mediaConflict}`);
+  }
   const logPath = join(installDir, "install.log");
 
   mkdirSync(installDir, { recursive: true });
@@ -678,6 +686,12 @@ export async function runInstall(
       bazarrConfigWritten = true;
       bazarrConfigWrittenAtMs = d.now();
       log.info("bazarr-config", `${outcome} ${bazarrConfigPath} (mode 0600)`);
+      if (isRecoveringExistingBazarrDb && outcome === "created") {
+        log.warn(
+          "bazarr-config",
+          "recreated config.yaml over an existing Bazarr+ database with enabled_providers: [] to avoid re-enabling disabled or removed providers; re-enable your desired subtitle providers in Bazarr+ Settings > Providers",
+        );
+      }
     }
 
     const qbitSvc = services.find((s) => s.id === "qbittorrent");

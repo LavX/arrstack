@@ -769,7 +769,8 @@ test("resetInstallDirForFresh and runUninstall --purge abort if installDir is re
   expect(ociCalls2).toHaveLength(0);
   expect(readFileSync(join(f2.extDir, "state.json"), "utf-8")).toBe('{"victim":true}');
 
-  // Case 3: Legitimate installation-directory alias (e.g. /home <-> /var/home) succeeds cleanly!
+  // Case 3: Legitimate installation-directory alias (e.g. /home <-> /var/home) succeeds cleanly
+  // for BOTH resetInstallDirForFresh AND runUninstall --purge!
   const aliasRoot = makeTempDir("arrstack-alias-ok-");
   const realStack = join(aliasRoot, "real-stack");
   const aliasStack = join(aliasRoot, "alias-stack");
@@ -786,4 +787,132 @@ test("resetInstallDirForFresh and runUninstall --purge abort if installDir is re
   expect(aliasRes.partial).toBe(false);
   expect(existsSync(join(realStack, "state.json"))).toBe(false);
   expect(existsSync(join(realStack, "config"))).toBe(false);
+
+  mkdirSync(join(realStack, "config", "sonarr"), { recursive: true });
+  writeFileSync(join(realStack, "config", "sonarr", "config.xml"), "<Config/>");
+  writeState(realStack, {
+    schema_version: 1,
+    installer_version: "1.2.3",
+    install_dir: aliasStack,
+    storage_root: join(aliasRoot, "media"),
+    extra_paths: [],
+    admin: { username: "admin" },
+    services_enabled: ["sonarr"],
+    gpu: { vendor: "none" },
+    remote_access: { mode: "none" },
+    local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
+    vpn: { enabled: false },
+    timezone: "UTC",
+    puid: 1000,
+    pgid: 1000,
+    subtitle_languages: ["en"],
+    api_keys: {},
+    secrets: {},
+  });
+  await runUninstall(aliasStack, true, {
+    execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+  });
+  expect(existsSync(join(realStack, "state.json"))).toBe(false);
+  expect(existsSync(join(realStack, "config"))).toBe(false);
+});
+
+test("resetInstallDirForFresh returns empty no-op immediately without Docker calls when installDir is missing", async () => {
+  const root = makeTempDir("arrstack-missing-root-");
+  const missingDir = join(root, "does-not-exist");
+  let execCalls = 0;
+
+  const res = await resetInstallDirForFresh(missingDir, {
+    log: () => {},
+    warn: () => {},
+    execFn: async () => {
+      execCalls += 1;
+      // Even if something appeared concurrently, resetInstallDirForFresh must
+      // already have returned before invoking Docker or entering cleanup.
+      mkdirSync(missingDir, { recursive: true });
+      writeFileSync(join(missingDir, "state.json"), '{"late":true}');
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+
+  expect(execCalls).toBe(0);
+  expect(res.removed).toEqual([]);
+  expect(res.preserved).toEqual([]);
+  expect(res.partial).toBe(false);
+  expect(existsSync(missingDir)).toBe(false);
+});
+
+test("resetInstallDirForFresh and runUninstall --purge refuse destructive purge when storage_root or extra_paths overlaps a purge target", async () => {
+  const root = makeTempDir("arrstack-media-overlap-");
+  const stackDir = join(root, "stack");
+  const nestedMedia = join(stackDir, "config", "media-storage");
+  mkdirSync(nestedMedia, { recursive: true });
+  writeFileSync(join(nestedMedia, "movie.mkv"), "precious-media");
+  writeFileSync(join(stackDir, "docker-compose.yml"), "services:\n  sonarr:\n    image: x\n");
+  writeState(stackDir, {
+    schema_version: 1,
+    installer_version: "1.2.3",
+    install_dir: stackDir,
+    storage_root: nestedMedia,
+    extra_paths: [],
+    admin: { username: "admin" },
+    services_enabled: ["sonarr"],
+    gpu: { vendor: "none" },
+    remote_access: { mode: "none" },
+    local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
+    vpn: { enabled: false },
+    timezone: "UTC",
+    puid: 1000,
+    pgid: 1000,
+    subtitle_languages: ["en"],
+    api_keys: {},
+    secrets: {},
+  });
+
+  let dockerCalls = 0;
+  const countExec = async () => {
+    dockerCalls += 1;
+    return { ok: true, code: 0, stdout: "", stderr: "" };
+  };
+
+  await expect(
+    resetInstallDirForFresh(stackDir, { execFn: countExec, log: () => {}, warn: () => {} }),
+  ).rejects.toThrow(/falls inside purge target/);
+  await expect(runUninstall(stackDir, true, { execFn: countExec })).rejects.toThrow(
+    /falls inside purge target/,
+  );
+
+  // Also check extra_paths overlapping caddy/ via a symlink alias!
+  const extAlias = join(root, "caddy-alias");
+  mkdirSync(join(stackDir, "caddy"), { recursive: true });
+  symlinkSync(join(stackDir, "caddy"), extAlias);
+  writeState(stackDir, {
+    schema_version: 1,
+    installer_version: "1.2.3",
+    install_dir: stackDir,
+    storage_root: join(stackDir, "data"),
+    extra_paths: [join(extAlias, "movies")],
+    admin: { username: "admin" },
+    services_enabled: ["sonarr"],
+    gpu: { vendor: "none" },
+    remote_access: { mode: "none" },
+    local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
+    vpn: { enabled: false },
+    timezone: "UTC",
+    puid: 1000,
+    pgid: 1000,
+    subtitle_languages: ["en"],
+    api_keys: {},
+    secrets: {},
+  });
+
+  await expect(
+    resetInstallDirForFresh(stackDir, { execFn: countExec, log: () => {}, warn: () => {} }),
+  ).rejects.toThrow(/falls inside purge target/);
+  await expect(runUninstall(stackDir, true, { execFn: countExec })).rejects.toThrow(
+    /falls inside purge target/,
+  );
+
+  expect(dockerCalls).toBe(0);
+  expect(readFileSync(join(nestedMedia, "movie.mkv"), "utf-8")).toBe("precious-media");
+  expect(existsSync(join(stackDir, "state.json"))).toBe(true);
 });

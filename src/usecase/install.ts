@@ -27,6 +27,7 @@ import {
   mergeBazarrConfig,
   readExistingBazarrApiKey,
   type BazarrConfigOptions,
+  type MergeBazarrConfigOptions,
 } from "../renderer/bazarr-config.js";
 import { renderQbitConfig } from "../renderer/qbit-config.js";
 import { renderRecyclarrConfig } from "../renderer/recyclarr-config.js";
@@ -50,7 +51,12 @@ import { configureQbit } from "../wiring/qbittorrent.js";
 import { isNordVpnToken, resolveVpnWireguardKey } from "../wiring/nordvpn.js";
 import { setupJellyfin } from "../wiring/jellyfin.js";
 import { linkJellyseerr } from "../wiring/jellyseerr.js";
-import { configureBazarrLanguages, confirmLegacyTranslatorStopped } from "../wiring/bazarr.js";
+import {
+  configureBazarrLanguages,
+  confirmLegacyTranslatorStopped,
+  findLegacyTranslatorNotice,
+} from "../wiring/bazarr.js";
+import { cleanupBazarrManagedOci } from "../wiring/bazarr-oci.js";
 import { configureBazarrProviderHub } from "../wiring/bazarr-providerhub.js";
 import { runRecyclarrSync } from "../wiring/recyclarr.js";
 
@@ -145,7 +151,11 @@ export async function getHostIp(): Promise<string> {
 // URLs on the done screen dead-end. buildStateFromWizard already does this on
 // submit; this is the belt-and-suspenders for callers that build or load
 // State through any other path.
-function normalizeState(rawState: State): State {
+function normalizeState(rawState: State): {
+  state: State;
+  removedRetired: string[];
+  removedSidecars: string[];
+} {
   let state = rawState;
   if (
     state.remote_access.mode === "duckdns" &&
@@ -160,24 +170,30 @@ function normalizeState(rawState: State): State {
       },
     };
   }
-  return reconcileServices(state).state;
+  const reconciled = reconcileServices(state);
+  return {
+    state: reconciled.state,
+    removedRetired: reconciled.removedRetired,
+    removedSidecars: reconciled.removedSidecars,
+  };
 }
 
 // Atomically write or merge Bazarr+'s config.yaml with mode 0600 and PUID/PGID
-// ownership. On reconfigure/resume, merges only missing installer-owned keys so
-// Bazarr+ 2.8+'s general.secrets_encryption_key, provider credentials, and user
-// settings are never clobbered.
+// ownership. On reconfigure/resume, merges only installer-owned keys so
+// Bazarr+ 2.8+'s general.secrets_encryption_key, explicit auth.type: null,
+// provider credentials, and user settings are never clobbered.
 export function writeBazarrConfigFile(
   configPath: string,
   opts: BazarrConfigOptions,
   puid: number,
   pgid: number,
+  mergeOpts: MergeBazarrConfigOptions = {},
 ): "created" | "merged" {
   let content: string;
   let outcome: "created" | "merged";
   if (existsSync(configPath)) {
     const existing = readFileSync(configPath, "utf-8");
-    content = mergeBazarrConfig(existing, opts);
+    content = mergeBazarrConfig(existing, opts, mergeOpts);
     outcome = "merged";
   } else {
     content = renderBazarrConfig(opts);
@@ -209,9 +225,19 @@ export async function runInstall(
   adminPassword: string,
   onStep: (update: StepUpdate) => void
 ): Promise<InstallResult> {
-  const state = normalizeState(rawState);
+  const { state, removedRetired } = normalizeState(rawState);
   const installDir = state.install_dir;
   const logPath = join(installDir, "install.log");
+
+  // Detect before overwriting docker-compose.yml whether this compose project
+  // previously managed the retired ai-subtitle-translator sidecar.
+  const composeFilePath = join(installDir, "docker-compose.yml");
+  const priorComposeHadLegacyTranslator =
+    existsSync(composeFilePath) &&
+    /^\s*ai-subtitle-translator:/m.test(readFileSync(composeFilePath, "utf-8"));
+  const ownedLegacyTranslator =
+    removedRetired.includes("ai-subtitle-translator") || priorComposeHadLegacyTranslator;
+  let bazarrConfigMerged = false;
 
   mkdirSync(installDir, { recursive: true });
   const log = createLogger(logPath);
@@ -399,8 +425,17 @@ export async function runInstall(
       const existingBazarrApiKey = existsSync(bazarrConfigPath)
         ? readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"))
         : undefined;
-      if (!apiKeys["bazarr"]) {
-        apiKeys["bazarr"] = existingBazarrApiKey ?? generateApiKey();
+      let forceApiKey = false;
+      if (existingBazarrApiKey) {
+        // Prefer an existing plaintext auth.apikey in config.yaml over a
+        // potentially stale key in state.json (e.g. rotated by the user).
+        apiKeys["bazarr"] = existingBazarrApiKey;
+      } else if (!apiKeys["bazarr"]) {
+        // Fresh install, or state.json has no key while config.yaml holds only
+        // an enc:v1:... ciphertext we cannot send as X-API-KEY: mint a fresh
+        // key and write it into config.yaml so Bazarr+ loads and re-encrypts it.
+        apiKeys["bazarr"] = generateApiKey();
+        forceApiKey = existsSync(bazarrConfigPath);
       }
       const outcome = writeBazarrConfigFile(
         bazarrConfigPath,
@@ -414,7 +449,9 @@ export async function runInstall(
         },
         state.puid,
         state.pgid,
+        { forceApiKey, syncCredentials: true },
       );
+      bazarrConfigMerged = outcome === "merged";
       log.info("bazarr-config", `${outcome} ${bazarrConfigPath} (mode 0600)`);
     }
 
@@ -551,6 +588,26 @@ export async function runInstall(
     if (!result.ok) {
       throw new Error(`docker compose up failed: ${result.stderr}`);
     }
+    // If an existing Bazarr+ config.yaml was merged (e.g. admin password or
+    // API key sync on reconfigure), restart bazarr so the running process
+    // reloads the file rather than overwriting it from in-memory state.
+    if (bazarrConfigMerged && state.services_enabled.includes("bazarr")) {
+      const restart = await exec(
+        ["docker", "compose", "-f", join(installDir, "docker-compose.yml"), "restart", "bazarr"],
+        { timeoutMs: 60_000 },
+      );
+      if (!restart.ok) {
+        log.warn("bazarr-restart", `could not restart bazarr after config merge: ${restart.stderr}`);
+      }
+    }
+    // When Docker OCI managed containers are disabled, remove any containers
+    // and networks previously created by this Bazarr+ instance (e.g. Whisper
+    // GPU containers holding VRAM) since Bazarr+ can no longer reach Docker.
+    if (!state.bazarr_managed_containers) {
+      await cleanupBazarrManagedOci(installDir, {
+        log: (m) => log.info("bazarr-oci-cleanup", m),
+      });
+    }
   });
 
   // Step 11: Health gate
@@ -594,35 +651,53 @@ export async function runInstall(
   // so the activeProfileId=1 and activeDirectory exist on the arr side).
   // Moved to run after Sonarr/Radarr configuration below.
 
-  // Step 12b2: Bazarr languages + default profile (plus confirm legacy sidecar
-  // stopped if migrating a pre-2.8 install whose sidecar was just removed).
+  // Step 12b2: Bazarr languages + default profile. When this compose project
+  // owned and just removed ai-subtitle-translator, also poll briefly and
+  // confirm the legacy-translator-stopped notice so AI translation resumes.
   if (has("bazarr")) {
     await runStep("Configuring Bazarr languages and profile", onStep, log, async () => {
       await configureBazarrLanguages({
         apiKey: apiKeys["bazarr"] ?? "",
         languages: state.subtitle_languages,
       });
-      try {
-        await confirmLegacyTranslatorStopped({
-          apiKey: apiKeys["bazarr"] ?? "",
-          log: (m) => log.info("bazarr-migration", m),
-        });
-      } catch (err) {
-        log.warn("bazarr-migration", `legacy translator confirm skipped: ${(err as Error).message}`);
+      if (ownedLegacyTranslator) {
+        try {
+          await confirmLegacyTranslatorStopped({
+            apiKey: apiKeys["bazarr"] ?? "",
+            pollTimeoutMs: 30_000,
+            pollIntervalMs: 2000,
+            log: (m) => log.info("bazarr-migration", m),
+          });
+        } catch (err) {
+          log.warn("bazarr-migration", `legacy translator confirm skipped: ${(err as Error).message}`);
+        }
+      } else if (apiKeys["bazarr"]) {
+        try {
+          const notice = await findLegacyTranslatorNotice("http://localhost:6767", apiKeys["bazarr"]);
+          if (notice) {
+            log.warn(
+              "bazarr-migration",
+              "Bazarr+ reports a legacy translator pause notice (sidecar not managed by this arrstack compose); confirm in the Bazarr+ UI once stopped",
+            );
+          }
+        } catch {
+          // Non-blocking diagnostic check.
+        }
       }
     });
   }
 
   // Step 12b2b: Install + enable the default subtitle providers via the Bazarr+
-  // Subtitle Hub (seeded automatically on first boot in Bazarr+ 2.8+, installed
-  // on demand otherwise). Best-effort: a provider that fails to install logs a
-  // warning and never aborts install.
+  // Subtitle Hub. On reconfigure/resume of an existing install, use "update"
+  // mode so user-disabled and user-removed providers are preserved.
   if (has("bazarr")) {
+    const hubMode =
+      Boolean(state.install_completed_at) || bazarrConfigMerged ? "update" : "install";
     await runStep("Installing Bazarr subtitle providers (Provider Hub)", onStep, log, async () => {
       try {
         await configureBazarrProviderHub({
           apiKey: apiKeys["bazarr"] ?? "",
-          mode: "install",
+          mode: hubMode,
           username: state.admin.username,
           password: adminPassword,
           log: (m) => log.info("provider-hub", m),

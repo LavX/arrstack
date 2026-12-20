@@ -181,10 +181,11 @@ describe("providerHubTargets", () => {
 });
 
 describe("selectCatalogEntries", () => {
-  test("prefers official trusted entries over third-party entries regardless of array order and skips blocked entries", () => {
+  test("strictly prefers source='official' over trusted third-party catalogs and skips blocked entries", () => {
     const selected = selectCatalogEntries([
       { source: "official", provider_id: "opensubtitles", version: "0.1.17", trusted: true },
-      { source: "community-fork", provider_id: "opensubtitles", version: "9.9.9", trusted: false },
+      { source: "trusted-third-party", provider_id: "opensubtitles", version: "9.9.9", trusted: true },
+      { source: "community-fork", provider_id: "opensubtitles", version: "10.0.0", trusted: false },
       { source: "official", provider_id: "addic7ed", version: "0.2.0", trusted: true, blocked_reason: "revoked" },
       { source: "official", provider_id: "addic7ed", version: "0.1.7", trusted: true },
       { source: "official", provider_id: "yifysubtitles", version: "0.1.6", compatible: false },
@@ -376,6 +377,119 @@ describe("configureBazarrProviderHub", () => {
     expect(calls.filter((c) => c.url.endsWith("/api/system/account"))).toHaveLength(0);
     expect(calls.filter((c) => c.method === "POST" && c.url.endsWith("/installations"))).toHaveLength(0);
     expect(calls.filter((c) => c.method === "PATCH")).toHaveLength(0);
+  });
+
+  test("treats state='staged' (pending-restart update) as installed without reinstalling", async () => {
+    const { fetchFn, calls } = makeStatefulFetch({
+      preinstalled: [
+        ...IDS.slice(1).map((id) => ({ id, state: "active", enabled: true })),
+        { id: "opensubtitles", state: "staged", enabled: true },
+      ],
+      authMode: "form",
+    });
+    globalThis.fetch = fetchFn as any;
+
+    await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "update",
+      username: "admin",
+      password: "pw",
+      base: "http://bz.test",
+      pollTimeoutMs: 500,
+      pollIntervalMs: 5,
+    });
+
+    expect(calls.filter((c) => c.method === "POST" && c.url.endsWith("/installations"))).toHaveLength(0);
+  });
+
+  test("retrying a previously failed provider tracks /api/system/jobs and does NOT abort on its stale failed row", async () => {
+    let jobPolls = 0;
+    const providerStates = new Map<string, { state: string; enabled: boolean; last_error?: string }>(
+      IDS.slice(1).map((id) => [id, { state: "active", enabled: true }]),
+    );
+    providerStates.set("opensubtitles", {
+      state: "failed",
+      enabled: false,
+      last_error: "old transient failure",
+    });
+
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({
+            data: [...providerStates.entries()].map(([provider_id, v]) => ({ provider_id, ...v })),
+          }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+        // Row stays "failed" while job 99 is still queued/running!
+        return new Response(JSON.stringify({ job_id: 99 }), { status: 202 });
+      }
+      if (u.endsWith("/api/system/jobs")) {
+        jobPolls += 1;
+        if (jobPolls === 1) {
+          return new Response(JSON.stringify({ data: [{ job_id: 99, status: "running" }] }), { status: 200 });
+        }
+        providerStates.set("opensubtitles", { state: "active", enabled: false });
+        return new Response(JSON.stringify({ data: [{ job_id: 99, status: "completed" }] }), { status: 200 });
+      }
+      if (u.endsWith("/providers/opensubtitles") && init.method === "PATCH") {
+        providerStates.set("opensubtitles", { state: "active", enabled: true });
+        return new Response("{}", { status: 200 });
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    await configureBazarrProviderHub({
+      apiKey: "K",
+      mode: "install",
+      base: "http://bz.test",
+      pollTimeoutMs: 1000,
+      pollIntervalMs: 5,
+    });
+
+    expect(jobPolls).toBe(2);
+    expect(providerStates.get("opensubtitles")).toEqual({ state: "active", enabled: true });
+  });
+
+  test("fails fast via /api/system/jobs when a queued install job fails before creating a provider row", async () => {
+    const warnings: string[] = [];
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify(fakeCatalog()), { status: 200 });
+      if (u.endsWith("/provider-hub/providers")) {
+        return new Response(
+          JSON.stringify({ data: IDS.slice(1).map((provider_id) => ({ provider_id, state: "active", enabled: true })) }),
+          { status: 200 },
+        );
+      }
+      if (u.endsWith("/provider-hub/installations") && init.method === "POST") {
+        return new Response(JSON.stringify({ job_id: 77 }), { status: 202 });
+      }
+      if (u.endsWith("/api/system/jobs")) {
+        return new Response(
+          JSON.stringify({ data: [{ job_id: 77, status: "failed", error: { message: "bundle signature invalid" } }] }),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+    const start = Date.now();
+    await configureBazarrProviderHub({
+      apiKey: "K",
+      base: "http://bz.test",
+      pollTimeoutMs: 5000,
+      pollIntervalMs: 5,
+      log: (m) => warnings.push(m),
+    });
+    expect(Date.now() - start).toBeLessThan(1000);
+    expect(warnings.some((w) => w.includes("bundle signature invalid"))).toBe(true);
   });
 
   test("fails fast with last_error when an install transitions to state='failed'", async () => {

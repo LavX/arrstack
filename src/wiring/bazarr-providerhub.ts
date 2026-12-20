@@ -6,16 +6,21 @@ import { waitForBazarrApiReady } from "./bazarr.js";
 // or installed on demand through the REST API).
 //
 // Lifecycle guarantees:
-// 1. Respect user decisions: rows in state "removed" are never reinstalled, and
-//    already-active providers are not force-enabled or reconfigured on update.
+// 1. Respect user decisions: rows in state "removed" are never reinstalled,
+//    "staged" pending-restart rows are treated as installed, and already-active
+//    providers are never force-enabled or reconfigured on update/reconfigure.
 // 2. Host-wide FlareSolverr: arrstack injects FLARESOLVERR_URL on Bazarr+, so we
 //    do NOT stamp per-provider flaresolverr_url onto opensubtitles (which would
 //    override the host-wide setting and overwrite user edits).
 // 3. Deterministic catalog selection: exclude blocked/incompatible entries and
-//    prefer official/trusted catalog sources over third-party catalogs.
-// 4. Complete password confirmation: lazily authenticate and confirm for both
-//    form and basic auth modes, retry once on expired 600s confirm_password 403,
-//    and stop immediately on wrong-password 403 or 429 rate-limit responses.
+//    strictly rank source === "official" above trusted third-party catalogs.
+// 4. Complete password confirmation: handle form, basic, and disabled auth via
+//    server-reported 403 { code: "confirm_password", auth_type }, renew once on
+//    expired 600s confirmation window, and stop immediately on wrong-password
+//    403 or 429 rate limits.
+// 5. Accurate job tracking: read job_id from 202 responses and poll
+//    GET /api/system/jobs so retrying a previously failed provider never aborts
+//    on its stale failed row, while genuinely failed jobs fail fast.
 
 export interface ProviderHubTarget {
   id: string;
@@ -78,6 +83,12 @@ interface ProviderRow {
   last_error?: string | null;
 }
 
+interface SystemJobRow {
+  job_id?: number;
+  status?: string;
+  error?: { reason?: string; message?: string } | string | null;
+}
+
 type AuthMode = "form" | "basic";
 
 // Per-request timeout so a wedged Bazarr+ cannot hang an unattended run.
@@ -97,11 +108,16 @@ function compareSemver(a: string | undefined, b: string | undefined): number {
   return (a ?? "").localeCompare(b ?? "");
 }
 
-function isOfficialEntry(entry: CatalogEntry): boolean {
-  if (entry.source === "official") return true;
-  if (entry.trusted === true) return true;
+// Strict 3-tier trust ranking:
+// 2 = official catalog (source === "official")
+// 1 = other trusted catalog source
+// 0 = untrusted / community source
+function sourceTier(entry: CatalogEntry): number {
+  if (entry.source === "official") return 2;
+  if (entry.trusted === true) return 1;
   const m = entry.manifest as { source?: { trusted?: boolean } } | undefined;
-  return m?.source?.trusted === true;
+  if (m?.source?.trusted === true) return 1;
+  return 0;
 }
 
 function isEligibleEntry(entry: CatalogEntry): boolean {
@@ -115,7 +131,7 @@ function isEligibleEntry(entry: CatalogEntry): boolean {
 
 // Deterministically select the best eligible catalog entry per provider_id:
 // 1. Exclude blocked/incompatible entries.
-// 2. Prefer official/trusted catalog sources over community/third-party entries.
+// 2. Strictly prefer source === "official" > other trusted > untrusted.
 // 3. Break ties by highest version, then source id, never by array ordering.
 export function selectCatalogEntries(entries: CatalogEntry[]): Map<string, CatalogEntry> {
   const best = new Map<string, CatalogEntry>();
@@ -126,13 +142,13 @@ export function selectCatalogEntries(entries: CatalogEntry[]): Map<string, Catal
       best.set(entry.provider_id, entry);
       continue;
     }
-    const existingOfficial = isOfficialEntry(existing);
-    const candidateOfficial = isOfficialEntry(entry);
-    if (candidateOfficial && !existingOfficial) {
+    const existingTier = sourceTier(existing);
+    const candidateTier = sourceTier(entry);
+    if (candidateTier > existingTier) {
       best.set(entry.provider_id, entry);
       continue;
     }
-    if (existingOfficial && !candidateOfficial) continue;
+    if (candidateTier < existingTier) continue;
     const verCmp = compareSemver(entry.version, existing.version);
     if (verCmp > 0) {
       best.set(entry.provider_id, entry);
@@ -247,14 +263,18 @@ export async function configureBazarrProviderHub(opts: ProviderHubOptions): Prom
         continue;
       }
 
-      const alreadyActive =
+      // Treat "active", "staged" (pending-restart update), or legacy undefined
+      // state as already installed.
+      const alreadyInstalled =
         existing !== undefined &&
-        (existing.state === undefined || existing.state === "active");
+        (existing.state === undefined ||
+          existing.state === "active" ||
+          existing.state === "staged");
 
-      if (alreadyActive) {
-        // In update mode, never re-enable user-disabled providers or touch config.
-        // In install mode, only enable if explicitly disabled (fresh 2.8+ boots
-        // already seed enabled_providers as active + enabled).
+      if (alreadyInstalled) {
+        // In update/reconfigure mode, never re-enable user-disabled providers
+        // or touch config. In fresh install mode, only enable if explicitly
+        // disabled (fresh 2.8+ boots already seed enabled_providers as enabled).
         if (mode === "update" || existing.enabled !== false) {
           log(`Provider Hub: ${target.id} already installed`);
           continue;
@@ -278,9 +298,19 @@ export async function configureBazarrProviderHub(opts: ProviderHubOptions): Prom
         continue;
       }
 
+      const wasPreviouslyFailed = existing?.state === "failed";
       const res = await postInstallWithConfirm(installBody);
       if (!res.ok) throw new Error(`install returned ${res.status}`);
-      await waitForInstalled(base, headers, target.id, timeoutMs, intervalMs);
+      const jobId = await extractJobId(res);
+      await waitForInstalled(
+        base,
+        headers,
+        target.id,
+        timeoutMs,
+        intervalMs,
+        jobId,
+        wasPreviouslyFailed,
+      );
 
       const patch = await fetch(`${base}/api/provider-hub/providers/${target.id}`, {
         method: "PATCH",
@@ -312,6 +342,15 @@ function buildInstallPayload(entry: CatalogEntry | undefined): Record<string, un
     return { manifest: entry.manifest };
   }
   return null;
+}
+
+async function extractJobId(res: Response): Promise<number | undefined> {
+  try {
+    const body = (await res.json()) as { job_id?: unknown };
+    return typeof body?.job_id === "number" ? body.job_id : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 async function tryParseConfirmRefusal(
@@ -354,14 +393,6 @@ function basicAuthHeader(username: string, password: string): string {
   return `Basic ${Buffer.from(`${username}:${password}`, "utf-8").toString("base64")}`;
 }
 
-// Bazarr+ 2.8+ gates POST /api/provider-hub/installations behind
-// @require_password_confirmation when form or basic auth is enabled:
-// - form auth: POST /api/system/account (action=login) -> cookie, then
-//   POST /api/system/account/confirm -> confirmed session cookie.
-// - basic auth: POST /api/system/account/confirm with Authorization: Basic ->
-//   confirmed session cookie, plus Authorization: Basic on gated requests.
-// - auth disabled: /api/system/account returns 500 ("Unknown authentication type");
-//   return empty headers so the caller proceeds with X-API-KEY alone.
 async function establishConfirmedSession(
   base: string,
   apiKey: string,
@@ -387,7 +418,6 @@ async function establishConfirmedSession(
       signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
     });
     if (confirmRes.status === 500) {
-      // Auth is disabled in Bazarr+; X-API-KEY alone is accepted.
       return {};
     }
     if (!confirmRes.ok) {
@@ -411,7 +441,6 @@ async function establishConfirmedSession(
     signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
   });
   if (loginRes.status === 500) {
-    // Auth is disabled in Bazarr+ (auth.type is None); no session needed.
     return {};
   }
   if (!loginRes.ok) {
@@ -460,20 +489,78 @@ async function listProviderRows(
   return map;
 }
 
+async function fetchSystemJob(
+  base: string,
+  headers: Record<string, string>,
+  jobId: number,
+): Promise<SystemJobRow | null> {
+  try {
+    const r = await fetch(`${base}/api/system/jobs`, {
+      headers,
+      signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
+    });
+    if (!r.ok) return null;
+    const j = (await r.json()) as { data?: SystemJobRow[] };
+    if (!Array.isArray(j?.data)) return null;
+    return j.data.find((row) => row && row.job_id === jobId) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function formatJobError(job: SystemJobRow): string {
+  if (typeof job.error === "string" && job.error.trim()) return job.error.trim();
+  if (job.error && typeof job.error === "object") {
+    const msg = job.error.message || job.error.reason;
+    if (msg) return msg;
+  }
+  return `install job ${job.status ?? "failed"}`;
+}
+
 async function waitForInstalled(
   base: string,
   headers: Record<string, string>,
   id: string,
   timeoutMs: number,
   intervalMs: number,
+  jobId?: number,
+  wasPreviouslyFailed = false,
 ): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {
+      // Prefer tracking the queued job via /api/system/jobs when job_id was
+      // returned: avoids mistaking a pre-existing stale "failed" row for a
+      // failure of the retry job, and surfaces early job failures fast even
+      // before any provider row is created.
+      if (jobId !== undefined) {
+        const job = await fetchSystemJob(base, headers, jobId);
+        if (job) {
+          if (job.status === "failed" || job.status === "cancelled") {
+            throw new Error(`install failed: ${formatJobError(job)}`);
+          }
+          if (job.status === "completed") {
+            const row = (await listProviderRows(base, headers)).get(id);
+            if (
+              row &&
+              (row.state === undefined || row.state === "active" || row.state === "staged")
+            ) {
+              return;
+            }
+          }
+          // Job is still queued or running; wait for the next poll without
+          // aborting on any stale pre-existing row state.
+          await new Promise((r) => setTimeout(r, intervalMs));
+          continue;
+        }
+      }
+
       const row = (await listProviderRows(base, headers)).get(id);
       if (row) {
-        if (row.state === undefined || row.state === "active") return;
-        if (row.state === "failed") {
+        if (row.state === undefined || row.state === "active" || row.state === "staged") {
+          return;
+        }
+        if (row.state === "failed" && !wasPreviouslyFailed) {
           throw new Error(
             row.last_error ? `install failed: ${row.last_error}` : "install job failed",
           );

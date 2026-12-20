@@ -14,6 +14,24 @@ export interface BazarrConfigOptions {
   radarrApiKey: string;
 }
 
+export interface MergeBazarrConfigOptions {
+  // Force-write auth.apikey (used when state.json lacks the plaintext key and
+  // config.yaml only holds an enc:v1:... ciphertext we cannot send as X-API-KEY).
+  forceApiKey?: boolean;
+  // Sync auth.username and auth.password when auth is enabled (non-null) so an
+  // admin password rotation during reconfigure keeps Bazarr+ in sync with
+  // admin.txt. Never re-enables explicitly disabled auth (auth.type === null).
+  syncCredentials?: boolean;
+}
+
+// Bazarr+ 2.8+ encrypts stored secrets in config.yaml with a versioned prefix
+// (e.g. "enc:v1:..."). Those ciphertexts cannot be used directly as X-API-KEY.
+const ENCRYPTED_SECRET_RE = /^enc:v\d+:/;
+
+export function isEncryptedBazarrSecret(value: unknown): boolean {
+  return typeof value === "string" && ENCRYPTED_SECRET_RE.test(value.trim());
+}
+
 export function renderBazarrConfig(opts: BazarrConfigOptions): string {
   return renderFile("bazarr-config.yaml.hbs", { ...opts });
 }
@@ -24,24 +42,31 @@ function asRecord(value: unknown): Record<string, unknown> {
     : {};
 }
 
-// Merge installer-owned wiring keys into an existing Bazarr+ config.yaml
-// without clobbering Bazarr+-managed secrets or user customizations.
-// In particular, Bazarr+ 2.8+ stores its Fernet master key under
-// general.secrets_encryption_key; dropping it makes encrypted DB credentials
-// (arr_instances, translator keys, AI Harness creds) undecryptable.
+// Read plaintext auth.apikey from an existing Bazarr+ config.yaml.
+// Ignores Bazarr+ 2.8+ encrypted ciphertext (enc:v1:...) so ciphertext is never
+// adopted as an HTTP X-API-KEY header.
 export function readExistingBazarrApiKey(existingYaml: string): string | undefined {
   try {
     const parsed = YAML.parse(existingYaml) as { auth?: { apikey?: unknown } } | null;
     const key = parsed?.auth?.apikey;
-    return typeof key === "string" && key.trim() ? key.trim() : undefined;
+    if (typeof key !== "string") return undefined;
+    const trimmed = key.trim();
+    if (!trimmed || isEncryptedBazarrSecret(trimmed)) return undefined;
+    return trimmed;
   } catch {
     return undefined;
   }
 }
 
+// Merge installer-owned wiring keys into an existing Bazarr+ config.yaml
+// without clobbering Bazarr+-managed secrets or user customizations.
+// Preserves general.secrets_encryption_key, explicit auth.type: null (disabled
+// authentication), provider credentials, enabled_providers, and custom
+// general.trusted_proxy.
 export function mergeBazarrConfig(
   existingYaml: string,
   opts: BazarrConfigOptions,
+  mergeOpts: MergeBazarrConfigOptions = {},
 ): string {
   const parsed = YAML.parse(existingYaml);
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -50,10 +75,24 @@ export function mergeBazarrConfig(
   const doc = parsed as Record<string, unknown>;
 
   const auth = asRecord(doc.auth);
-  if (!auth.apikey) auth.apikey = opts.bazarrApiKey;
-  if (!auth.type) auth.type = "form";
-  if (!auth.username) auth.username = opts.username;
-  if (!auth.password) auth.password = opts.passwordHash;
+  if (mergeOpts.forceApiKey || !auth.apikey) {
+    auth.apikey = opts.bazarrApiKey;
+  }
+  // Distinguish missing property from explicit null: Bazarr+ treats auth.type:
+  // null (None) as intentionally disabled authentication, which must be kept.
+  const hasExplicitType = Object.prototype.hasOwnProperty.call(auth, "type");
+  if (!hasExplicitType) {
+    auth.type = "form";
+  }
+  const authDisabled = auth.type === null || auth.type === "";
+  if (!authDisabled) {
+    if (mergeOpts.syncCredentials || !auth.username) {
+      auth.username = opts.username;
+    }
+    if (mergeOpts.syncCredentials || !auth.password) {
+      auth.password = opts.passwordHash;
+    }
+  }
   doc.auth = auth;
 
   const general = asRecord(doc.general);

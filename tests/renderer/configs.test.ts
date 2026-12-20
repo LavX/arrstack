@@ -123,6 +123,46 @@ describe("bazarr config.yaml", () => {
     expect(readExistingBazarrApiKey(yaml)).toBe("right-bazarr");
   });
 
+  test("readExistingBazarrApiKey ignores Bazarr+ 2.8+ enc:v1:... ciphertext", () => {
+    const yaml = "auth:\n  apikey: enc:v1:gAAAAABencryptedvalue\n";
+    expect(readExistingBazarrApiKey(yaml)).toBeUndefined();
+  });
+
+  test("mergeBazarrConfig preserves explicit auth.type: null (disabled auth) even when syncCredentials is true", () => {
+    const existing = [
+      "auth:",
+      "  apikey: existing-key",
+      "  type: null",
+      "  username: ''",
+      "  password: ''",
+      "general:",
+      "  secrets_encryption_key: fernet-xyz",
+    ].join("\n");
+    const merged = mergeBazarrConfig(existing, opts, { syncCredentials: true });
+    expect(merged).toContain("type: null");
+    expect(merged).not.toContain("type: form");
+    expect(merged).not.toContain("pbkdf2:deadbeef:cafef00d");
+  });
+
+  test("mergeBazarrConfig syncs admin password and force-replaces encrypted apikey when requested", () => {
+    const existing = [
+      "auth:",
+      "  apikey: enc:v1:ciphertext",
+      "  type: form",
+      "  username: admin",
+      "  password: enc:v1:oldhash",
+      "general:",
+      "  secrets_encryption_key: fernet-xyz",
+    ].join("\n");
+    const merged = mergeBazarrConfig(existing, opts, {
+      forceApiKey: true,
+      syncCredentials: true,
+    });
+    expect(merged).toContain("apikey: bazarr-key");
+    expect(merged).toContain("password: pbkdf2:deadbeef:cafef00d");
+    expect(merged).toContain("secrets_encryption_key: fernet-xyz");
+  });
+
   test("drops the legacy 2.7 ai-subtitle-translator sidecar block (in-process in 2.8+)", () => {
     const output = renderBazarrConfig(opts);
     expect(output).not.toContain("ai-subtitle-translator");

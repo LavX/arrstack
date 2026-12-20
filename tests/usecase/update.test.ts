@@ -73,6 +73,9 @@ function makeDeps(overrides: Partial<UpdateDeps> = {}): { deps: UpdateDeps; call
     },
     checkHealth: async () => true,
     seedArrAdmin: async () => "exists",
+    execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+    legacyConfirmTimeoutMs: 20,
+    legacyConfirmIntervalMs: 5,
     now: Date.now,
     ...overrides,
   };
@@ -302,9 +305,10 @@ test("runUpdate removes bazarr-docker-proxy when bazarr_managed_containers flips
   expect(readState(dir)?.services_enabled).not.toContain("bazarr-docker-proxy");
 });
 
-test("runUpdate rolls back docker-compose.yml and leaves state.json untouched if compose up fails", async () => {
+test("runUpdate rolls back docker-compose.yml and unlinks newly-created Caddyfile if compose up fails", async () => {
   const dir = makeInstallDir(true, false);
   writeFileSync(join(dir, "docker-compose.yml"), "# original-compose\n");
+  // Caddyfile intentionally absent prior to update.
   writeState(dir, {
     ...VALID_STATE,
     install_dir: dir,
@@ -318,21 +322,55 @@ test("runUpdate rolls back docker-compose.yml and leaves state.json untouched if
   });
 
   await expect(silently(() => runUpdate(dir, deps))).rejects.toThrow(/docker compose up failed/);
-  // Previous compose restored and state.json NOT prematurely migrated.
   expect(readFileSync(join(dir, "docker-compose.yml"), "utf-8")).toBe("# original-compose\n");
+  expect(existsSync(join(dir, "Caddyfile"))).toBe(false);
   expect(readState(dir)?.services_enabled).toContain("ai-subtitle-translator");
 });
 
-test("runUpdate confirms legacy ai-subtitle-translator stopped via Bazarr announcements API", async () => {
+test("runUpdate syncs a user-rotated plaintext Bazarr API key from config.yaml into state.json", async () => {
   const dir = makeInstallDir(true, false);
+  const bzCfgDir = join(dir, "config", "bazarr", "config");
+  const { mkdirSync } = await import("node:fs");
+  mkdirSync(bzCfgDir, { recursive: true });
+  writeFileSync(join(bzCfgDir, "config.yaml"), "auth:\n  apikey: rotated-live-key\n");
   writeState(dir, {
     ...VALID_STATE,
     install_dir: dir,
+    services_enabled: ["bazarr", "flaresolverr"],
+    api_keys: { bazarr: "stale-state-key" },
+  });
+  let seenKey = "";
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: any, init: any = {}) => {
+    const u = String(url);
+    seenKey = init?.headers?.["X-API-KEY"] ?? seenKey;
+    if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+    if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  }) as any;
+  try {
+    const { deps } = makeDeps();
+    await silently(() => runUpdate(dir, deps));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  expect(seenKey).toBe("rotated-live-key");
+  expect(readState(dir)?.api_keys["bazarr"]).toBe("rotated-live-key");
+});
+
+test("runUpdate confirms legacy ai-subtitle-translator stopped ONLY when arrstack owned and removed it", async () => {
+  const token = "abcdef0123456789abcdef0123456789";
+
+  // Case 1: arrstack owned ai-subtitle-translator -> auto-confirms.
+  const ownedDir = makeInstallDir(true, false);
+  writeState(ownedDir, {
+    ...VALID_STATE,
+    install_dir: ownedDir,
     services_enabled: ["sonarr", "bazarr", "flaresolverr", "ai-subtitle-translator"],
     api_keys: { bazarr: "BZKEY" },
   });
-  const token = "abcdef0123456789abcdef0123456789";
-  let confirmedNotice = "";
+  let confirmedOwned = "";
   const origFetch = globalThis.fetch;
   globalThis.fetch = (async (url: any, init: any = {}) => {
     const u = String(url);
@@ -345,18 +383,52 @@ test("runUpdate confirms legacy ai-subtitle-translator stopped via Bazarr announ
       );
     }
     if (u.endsWith("/api/system/announcements/legacy-translator-stopped")) {
-      confirmedNotice = String(init.body ?? "");
+      confirmedOwned = String(init.body ?? "");
       return new Response(null, { status: 204 });
     }
     return new Response("{}", { status: 200 });
   }) as any;
   try {
     const { deps } = makeDeps();
-    await silently(() => runUpdate(dir, deps));
+    await silently(() => runUpdate(ownedDir, deps));
   } finally {
     globalThis.fetch = origFetch;
   }
-  expect(confirmedNotice).toBe(`notice=${token}`);
+  expect(confirmedOwned).toBe(`notice=${token}`);
+
+  // Case 2: arrstack did NOT manage ai-subtitle-translator -> logs notice, does NOT auto-confirm.
+  const externalDir = makeInstallDir(true, false);
+  writeState(externalDir, {
+    ...VALID_STATE,
+    install_dir: externalDir,
+    services_enabled: ["sonarr", "bazarr", "flaresolverr"],
+    api_keys: { bazarr: "BZKEY" },
+  });
+  let confirmedExternal = false;
+  globalThis.fetch = (async (url: any) => {
+    const u = String(url);
+    if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+    if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    if (u.endsWith("/api/system/announcements")) {
+      return new Response(
+        JSON.stringify({ data: [{ action: "confirm_legacy_translator_stopped", action_token: token }] }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith("/api/system/announcements/legacy-translator-stopped")) {
+      confirmedExternal = true;
+      return new Response(null, { status: 204 });
+    }
+    return new Response("{}", { status: 200 });
+  }) as any;
+  try {
+    const { deps } = makeDeps();
+    await silently(() => runUpdate(externalDir, deps));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+  expect(confirmedExternal).toBe(false);
+  expect(readFileSync(join(externalDir, "update.log"), "utf-8")).toContain("sidecar not managed by this arrstack compose");
 });
 
 test("runUpdate seeds arr admin credentials from admin.txt after a failed install", async () => {

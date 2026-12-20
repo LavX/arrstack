@@ -1,8 +1,10 @@
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { readState } from "../state/store.js";
 import { runPreflight, type CheckResult } from "../platform/preflight.js";
 import { exec } from "../lib/exec.js";
 import { getServicesByIds } from "../catalog/index.js";
+import { readExistingBazarrApiKey } from "../renderer/bazarr-config.js";
 import { findLegacyTranslatorNotice } from "../wiring/bazarr.js";
 
 const GREEN = "\x1b[32m";
@@ -172,7 +174,11 @@ export async function runDoctor(installDir: string): Promise<void> {
   // --- Bazarr+ runtime checks (OCI proxy + legacy migration notice) ---
   if (state.services_enabled.includes("bazarr")) {
     const checkOci = Boolean(state.bazarr_managed_containers);
-    const bazarrApiKey = state.api_keys["bazarr"];
+    const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
+    const liveBazarrApiKey = existsSync(bazarrConfigPath)
+      ? readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"))
+      : undefined;
+    const bazarrApiKey = liveBazarrApiKey ?? state.api_keys["bazarr"];
     if (checkOci || bazarrApiKey) {
       section("Bazarr+ runtime");
     }
@@ -204,8 +210,11 @@ export async function runDoctor(installDir: string): Promise<void> {
             "Bazarr+ is waiting for confirmation that the old ai-subtitle-translator sidecar stopped (run 'arrstack update' or confirm in the Bazarr+ UI)",
           );
         }
-      } catch {
-        // Non-blocking: HTTP health above already reports if Bazarr+ is unreachable.
+      } catch (err) {
+        warn(
+          "AI translation migration",
+          `could not inspect Bazarr+ announcements (${(err as Error).message})`,
+        );
       }
     }
   }

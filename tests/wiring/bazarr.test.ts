@@ -107,6 +107,54 @@ describe("configureBazarrLanguages", () => {
     expect(p2.name).toBe("Anime");
     expect(p2.items[0].language).toBe("ja");
   });
+
+  test("fails closed and sends ZERO settings POSTs when GET /languages/profiles fails", async () => {
+    let settingsPostCount = 0;
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) {
+        return new Response("db locked", { status: 500 });
+      }
+      if (u.includes("/api/system/languages")) {
+        return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      }
+      if (u.endsWith("/api/system/settings") && init.method === "POST") {
+        settingsPostCount += 1;
+        return new Response("", { status: 204 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as any;
+
+    await expect(
+      configureBazarrLanguages({ apiKey: "K", languages: ["en"], base: "http://bz.test" }),
+    ).rejects.toThrow(/500|Failed to read existing Bazarr language profiles/);
+    expect(settingsPostCount).toBe(0);
+  });
+
+  test("fails closed and sends ZERO settings POSTs when GET /languages returns unexpected shape", async () => {
+    let settingsPostCount = 0;
+    globalThis.fetch = (async (url: any, init: any = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (u.includes("/api/system/languages")) {
+        return new Response(JSON.stringify({ unexpected: true }), { status: 200 });
+      }
+      if (u.endsWith("/api/system/settings") && init.method === "POST") {
+        settingsPostCount += 1;
+        return new Response("", { status: 204 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as any;
+
+    await expect(
+      configureBazarrLanguages({ apiKey: "K", languages: ["en"], base: "http://bz.test" }),
+    ).rejects.toThrow(/expected array/);
+    expect(settingsPostCount).toBe(0);
+  });
 });
 
 describe("confirmLegacyTranslatorStopped", () => {
@@ -179,5 +227,40 @@ describe("confirmLegacyTranslatorStopped", () => {
 
     const result = await confirmLegacyTranslatorStopped({ apiKey: "K", base: "http://bz.test" });
     expect(result).toBe("still_active");
+  });
+
+  test("polls briefly until the drain watcher publishes the notice when pollTimeoutMs > 0", async () => {
+    let polls = 0;
+    globalThis.fetch = (async (url: any) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/announcements")) {
+        polls += 1;
+        const data =
+          polls >= 2
+            ? [{ action: "confirm_legacy_translator_stopped", action_token: TOKEN }]
+            : [];
+        return new Response(JSON.stringify({ data }), { status: 200 });
+      }
+      if (u.endsWith("/api/system/announcements/legacy-translator-stopped")) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as any;
+
+    const result = await confirmLegacyTranslatorStopped({
+      apiKey: "K",
+      base: "http://bz.test",
+      pollTimeoutMs: 500,
+      pollIntervalMs: 5,
+    });
+    expect(result).toBe("confirmed");
+    expect(polls).toBe(2);
+  });
+
+  test("throws on HTTP 401 from /api/system/announcements instead of returning none", async () => {
+    globalThis.fetch = (async () => new Response("Unauthorized", { status: 401 })) as any;
+    await expect(
+      confirmLegacyTranslatorStopped({ apiKey: "BAD", base: "http://bz.test" }),
+    ).rejects.toThrow(/401/);
   });
 });

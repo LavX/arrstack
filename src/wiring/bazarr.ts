@@ -1,4 +1,4 @@
-import { withRetry } from "../lib/retry.js";
+import { withRetry, fetchWithRetry } from "../lib/retry.js";
 
 // Wires Bazarr's language settings and default language profile via its REST API,
 // preserving any existing user-created profiles and enabled languages on reconfigure.
@@ -14,6 +14,10 @@ export interface BazarrWiringOptions {
 export interface LegacyTranslatorConfirmOptions {
   apiKey: string;
   base?: string;
+  // When arrstack just stopped and removed the legacy sidecar, poll briefly
+  // for Bazarr+'s legacy_drain watcher to emit the notice before giving up.
+  pollTimeoutMs?: number;
+  pollIntervalMs?: number;
   log?: (msg: string) => void;
 }
 
@@ -93,41 +97,72 @@ export async function waitForBazarrApiReady(
   );
 }
 
+// Fail closed: POST /api/system/settings deletes any language profile omitted
+// from languages-profiles. Never fall back to [] on a failed or malformed read.
 async function fetchExistingProfiles(
   base: string,
   apiKey: string,
 ): Promise<BazarrLanguageProfile[]> {
-  try {
-    const res = await fetch(`${base}/api/system/languages/profiles`, {
-      headers: { "X-API-KEY": apiKey },
-      signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
-    });
-    if (!res.ok) return [];
-    const body = (await res.json()) as unknown;
-    return Array.isArray(body) ? (body as BazarrLanguageProfile[]) : [];
-  } catch {
-    return [];
+  const res = await fetchWithRetry(`${base}/api/system/languages/profiles`, {
+    headers: { "X-API-KEY": apiKey },
+    signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(
+      `Failed to read existing Bazarr language profiles (HTTP ${res.status}); ` +
+        `aborting settings update to avoid deleting existing profiles.`,
+    );
   }
+  const body = (await res.json()) as unknown;
+  if (!Array.isArray(body)) {
+    throw new Error(
+      "Unexpected response from /api/system/languages/profiles (expected array); aborting settings update.",
+    );
+  }
+  for (const row of body) {
+    if (!row || typeof row !== "object" || typeof (row as any).profileId !== "number") {
+      throw new Error(
+        "Malformed profile entry in /api/system/languages/profiles; aborting settings update.",
+      );
+    }
+  }
+  return body as BazarrLanguageProfile[];
 }
 
+// Fail closed: POST /api/system/settings disables every language omitted from
+// languages-enabled. Never fall back to [] on a failed or malformed read.
 async function fetchExistingEnabledLanguages(
   base: string,
   apiKey: string,
 ): Promise<string[]> {
-  try {
-    const res = await fetch(`${base}/api/system/languages?enabled=true`, {
-      headers: { "X-API-KEY": apiKey },
-      signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
-    });
-    if (!res.ok) return [];
-    const body = (await res.json()) as unknown;
-    if (!Array.isArray(body)) return [];
-    return body
-      .filter((row: any) => row && row.enabled && typeof row.code2 === "string")
-      .map((row: any) => row.code2 as string);
-  } catch {
-    return [];
+  const res = await fetchWithRetry(`${base}/api/system/languages?enabled=true`, {
+    headers: { "X-API-KEY": apiKey },
+    signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(
+      `Failed to read existing Bazarr enabled languages (HTTP ${res.status}); ` +
+        `aborting settings update to avoid disabling existing languages.`,
+    );
   }
+  const body = (await res.json()) as unknown;
+  if (!Array.isArray(body)) {
+    throw new Error(
+      "Unexpected response from /api/system/languages (expected array); aborting settings update.",
+    );
+  }
+  const codes: string[] = [];
+  for (const row of body) {
+    if (!row || typeof row !== "object" || typeof (row as any).code2 !== "string") {
+      throw new Error(
+        "Malformed language entry in /api/system/languages; aborting settings update.",
+      );
+    }
+    if ((row as any).enabled) {
+      codes.push((row as any).code2);
+    }
+  }
+  return codes;
 }
 
 function buildDefaultItems(languages: string[]): BazarrProfileItem[] {
@@ -181,9 +216,7 @@ export async function configureBazarrLanguages(
   await waitForBazarrApiReady(base, opts.apiKey);
 
   // Preserve any existing user-created profiles and enabled languages.
-  // POST /api/system/settings deletes any profile omitted from languages-profiles,
-  // so reconfigure must fetch and carry forward existing profiles rather than
-  // replacing the table with a single default profile.
+  // Both reads fail closed so a transient error never wipes user data.
   const [existingProfiles, existingEnabledLangs] = await Promise.all([
     fetchExistingProfiles(base, opts.apiKey),
     fetchExistingEnabledLanguages(base, opts.apiKey),
@@ -269,9 +302,14 @@ export async function findLegacyTranslatorNotice(
     headers: { "X-API-KEY": apiKey },
     signal: AbortSignal.timeout(REQ_TIMEOUT_MS),
   });
-  if (!res.ok) return null;
+  if (!res.ok) {
+    throw new Error(`GET /api/system/announcements returned HTTP ${res.status}`);
+  }
   const body = (await res.json()) as { data?: AnnouncementRow[] };
-  for (const row of body.data ?? []) {
+  if (!body || !Array.isArray(body.data)) {
+    throw new Error("GET /api/system/announcements returned an invalid payload");
+  }
+  for (const row of body.data) {
     if (
       row &&
       row.action === "confirm_legacy_translator_stopped" &&
@@ -284,18 +322,27 @@ export async function findLegacyTranslatorNotice(
   return null;
 }
 
-// When upgrading a pre-2.8 arrstack install, Bazarr+ 2.8+'s legacy_drain
-// watcher pauses in-process AI translation until the user confirms that the
-// old ai-subtitle-translator sidecar container has been stopped for good.
-// Once arrstack has stopped and removed the sidecar via --remove-orphans,
-// call this to clear the pause banner cleanly via the authenticated API.
+// When upgrading a pre-2.8 arrstack install whose legacy ai-subtitle-translator
+// sidecar was managed and just stopped/removed by arrstack, Bazarr+ 2.8+'s
+// legacy_drain watcher pauses in-process AI translation until confirmation is
+// posted. Polls briefly when pollTimeoutMs > 0 in case the drain watcher has
+// not emitted the notice yet on first boot.
 export async function confirmLegacyTranslatorStopped(
   opts: LegacyTranslatorConfirmOptions,
 ): Promise<LegacyTranslatorConfirmResult> {
   const base = opts.base ?? "http://localhost:6767";
   const log = opts.log ?? (() => {});
+  const pollTimeoutMs = opts.pollTimeoutMs ?? 0;
+  const pollIntervalMs = opts.pollIntervalMs ?? 2000;
 
-  const notice = await findLegacyTranslatorNotice(base, opts.apiKey);
+  let notice = await findLegacyTranslatorNotice(base, opts.apiKey);
+  if (!notice && pollTimeoutMs > 0) {
+    const deadline = Date.now() + pollTimeoutMs;
+    while (!notice && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, Math.max(1, deadline - Date.now()))));
+      notice = await findLegacyTranslatorNotice(base, opts.apiKey);
+    }
+  }
   if (!notice) return "none";
 
   const form = new URLSearchParams({ notice: notice.token });

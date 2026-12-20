@@ -7,6 +7,7 @@ import {
   writeFileSync,
   readFileSync,
   chmodSync,
+  rmSync,
 } from "node:fs";
 import { join } from "node:path";
 import { readState, writeState, readAdminCredentials } from "../state/store.js";
@@ -17,8 +18,13 @@ import type { Service } from "../catalog/schema.js";
 import type { State } from "../state/schema.js";
 import { renderCaddyfile } from "../renderer/caddy.js";
 import { renderCompose } from "../renderer/compose.js";
+import { readExistingBazarrApiKey } from "../renderer/bazarr-config.js";
 import { resolveVpnWireguardKey } from "../wiring/nordvpn.js";
-import { confirmLegacyTranslatorStopped } from "../wiring/bazarr.js";
+import {
+  confirmLegacyTranslatorStopped,
+  findLegacyTranslatorNotice,
+} from "../wiring/bazarr.js";
+import { cleanupBazarrManagedOci, type ExecFn } from "../wiring/bazarr-oci.js";
 import { configureBazarrProviderHub } from "../wiring/bazarr-providerhub.js";
 import {
   seedArrAdmin,
@@ -33,6 +39,9 @@ export interface UpdateDeps {
   pruneImages: () => Promise<{ ok: boolean; message: string }>;
   checkHealth: (url: string, timeoutMs: number) => Promise<boolean>;
   seedArrAdmin: (opts: ArrAuthOptions) => Promise<SeedArrAdminResult>;
+  execFn: ExecFn;
+  legacyConfirmTimeoutMs: number;
+  legacyConfirmIntervalMs: number;
   now: () => number;
 }
 
@@ -60,6 +69,9 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     pruneImages: deps?.pruneImages ?? defaultPruneImages,
     checkHealth: deps?.checkHealth ?? defaultCheckHealth,
     seedArrAdmin: deps?.seedArrAdmin ?? seedArrAdmin,
+    execFn: deps?.execFn ?? exec,
+    legacyConfirmTimeoutMs: deps?.legacyConfirmTimeoutMs ?? 30_000,
+    legacyConfirmIntervalMs: deps?.legacyConfirmIntervalMs ?? 2000,
     now: deps?.now ?? Date.now,
   };
 
@@ -94,22 +106,27 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     // safe; the .env (which holds secrets like admin password / encryption
     // key) is intentionally left alone.
     const caddyfilePath = join(installDir, "Caddyfile");
-    const prevCompose = existsSync(composeFile) ? readFileSync(composeFile, "utf-8") : null;
-    const prevCaddy = existsSync(caddyfilePath) ? readFileSync(caddyfilePath, "utf-8") : null;
+    const prevComposeExisted = existsSync(composeFile);
+    const prevCaddyExisted = existsSync(caddyfilePath);
+    const prevCompose = prevComposeExisted ? readFileSync(composeFile, "utf-8") : null;
+    const prevCaddy = prevCaddyExisted ? readFileSync(caddyfilePath, "utf-8") : null;
+    const priorComposeHadLegacyTranslator =
+      prevCompose !== null && /^\s*ai-subtitle-translator:/m.test(prevCompose);
     let deployed = false;
 
-    const renderStart = d.now();
-    logAndEcho("[update] rendering docker-compose.yml + Caddyfile from current templates");
-    const reconciled = await regenerateInstallerConfig(installDir, state, logAndEcho);
-    phaseTimes["render-config"] = d.now() - renderStart;
-
-    // Tighten Bazarr config.yaml permissions if an older install left it world-readable.
-    const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
-    if (existsSync(bazarrConfigPath)) {
-      try { chmodSync(bazarrConfigPath, 0o600); } catch { /* ignore */ }
-    }
-
+    let reconciled!: ReturnType<typeof reconcileServices>;
     try {
+      const renderStart = d.now();
+      logAndEcho("[update] rendering docker-compose.yml + Caddyfile from current templates");
+      reconciled = await regenerateInstallerConfig(installDir, state, logAndEcho);
+      phaseTimes["render-config"] = d.now() - renderStart;
+
+      // Tighten Bazarr config.yaml permissions if an older install left it world-readable.
+      const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
+      if (existsSync(bazarrConfigPath)) {
+        try { chmodSync(bazarrConfigPath, 0o600); } catch { /* ignore */ }
+      }
+
       const buildStart = d.now();
       logAndEcho("[update] docker compose build");
       const build = await d.runStreaming(
@@ -154,20 +171,52 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       deployed = true;
     } catch (err) {
       if (!deployed) {
-        if (prevCompose !== null) writeFileSync(composeFile, prevCompose);
-        if (prevCaddy !== null) writeFileSync(caddyfilePath, prevCaddy);
+        if (prevComposeExisted && prevCompose !== null) {
+          writeFileSync(composeFile, prevCompose);
+        } else {
+          try { rmSync(composeFile, { force: true }); } catch { /* ignore */ }
+        }
+        if (prevCaddyExisted && prevCaddy !== null) {
+          writeFileSync(caddyfilePath, prevCaddy);
+        } else {
+          try { rmSync(caddyfilePath, { force: true }); } catch { /* ignore */ }
+        }
         logAndEcho("[update] restored previous docker-compose.yml and Caddyfile after failure");
       }
       throw err;
     }
 
+    // Sync rotated plaintext Bazarr API key from config.yaml if present.
+    const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
+    const liveBazarrApiKey = existsSync(bazarrConfigPath)
+      ? readExistingBazarrApiKey(readFileSync(bazarrConfigPath, "utf-8"))
+      : undefined;
+    let activeState = reconciled.state;
+    let stateNeedsWrite = reconciled.changed;
+    if (liveBazarrApiKey && liveBazarrApiKey !== activeState.api_keys["bazarr"]) {
+      activeState = {
+        ...activeState,
+        api_keys: { ...activeState.api_keys, bazarr: liveBazarrApiKey },
+      };
+      stateNeedsWrite = true;
+    }
+
     // Commit reconciled state ONLY after compose deployment succeeded so a
-    // failed build/pull/up never leaves state.json claiming a migration landed.
-    const activeState = reconciled.state;
-    if (reconciled.changed) {
+    // failed render/build/pull/up never leaves state.json claiming a migration landed.
+    if (stateNeedsWrite) {
       writeState(installDir, {
         ...activeState,
         last_updated_at: new Date().toISOString(),
+      });
+    }
+
+    // When Docker OCI is disabled (including on-to-off transitions), remove
+    // any managed containers and networks created by this Bazarr+ instance so
+    // they do not keep holding VRAM after the proxy is removed.
+    if (!activeState.bazarr_managed_containers) {
+      await cleanupBazarrManagedOci(installDir, {
+        execFn: d.execFn,
+        log: (m) => logAndEcho(`[update]   ${m}`),
       });
     }
 
@@ -185,10 +234,9 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     phaseTimes["seed-arr-admins"] = d.now() - seedStart;
 
     // Provider Hub & 2.8 migration: reconcile default subtitle providers in
-    // "update" mode (preserving user-removed and user-disabled providers), and
-    // confirm the legacy ai-subtitle-translator sidecar stopped so Bazarr+ 2.8+
-    // clears its pause banner once --remove-orphans has stopped the sidecar.
-    // Best-effort: a failure here logs a warning and never fails the update.
+    // "update" mode (preserving user-removed and user-disabled providers).
+    // Only auto-confirm the legacy translator stop notice when this compose
+    // project actually managed and removed ai-subtitle-translator.
     if (activeState.services_enabled.includes("bazarr")) {
       logAndEcho("[update] Provider Hub: ensuring default subtitle providers");
       const creds = readAdminCredentials(installDir);
@@ -204,15 +252,33 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       } catch (err) {
         logAndEcho(`[update]   Provider Hub wiring skipped: ${(err as Error).message}`);
       }
-      if (bazarrApiKey) {
+      const ownedLegacyTranslator =
+        reconciled.removedRetired.includes("ai-subtitle-translator") ||
+        priorComposeHadLegacyTranslator;
+      if (bazarrApiKey && ownedLegacyTranslator) {
         try {
           await confirmLegacyTranslatorStopped({
             apiKey: bazarrApiKey,
+            pollTimeoutMs: d.legacyConfirmTimeoutMs,
+            pollIntervalMs: d.legacyConfirmIntervalMs,
             log: (m) => logAndEcho(`[update]   ${m}`),
           });
         } catch (err) {
           logAndEcho(
             `[update]   legacy translator confirmation skipped: ${(err as Error).message}`,
+          );
+        }
+      } else if (bazarrApiKey) {
+        try {
+          const notice = await findLegacyTranslatorNotice("http://localhost:6767", bazarrApiKey);
+          if (notice) {
+            logAndEcho(
+              "[update]   notice: Bazarr+ reports a legacy translator pause banner (sidecar not managed by this arrstack compose); confirm in the Bazarr+ UI once stopped",
+            );
+          }
+        } catch (err) {
+          logAndEcho(
+            `[update]   could not check Bazarr+ announcements: ${(err as Error).message}`,
           );
         }
       }
@@ -299,6 +365,8 @@ async function regenerateInstallerConfig(
         `(${(err as Error).message}); reusing the existing WireGuard key`,
     );
   }
+  // Render BOTH files completely in memory before touching disk so a render
+  // error in Caddyfile never leaves docker-compose.yml partially overwritten.
   const composeContent = renderCompose(services, {
     installDir,
     storageRoot: state.storage_root,
@@ -311,8 +379,6 @@ async function regenerateInstallerConfig(
     vpn: effectiveVpn,
     remoteMode: state.remote_access.mode,
   });
-  writeFileSync(composePath, composeContent);
-  log(`[update]   wrote ${composePath}`);
 
   const caddyfilePath = join(installDir, "Caddyfile");
   const caddyContent = renderCaddyfile(services, {
@@ -323,6 +389,9 @@ async function regenerateInstallerConfig(
     // `reverse_proxy qbittorrent:8080`, which is unreachable under VPN.
     vpn: { enabled: state.vpn.enabled },
   });
+
+  writeFileSync(composePath, composeContent);
+  log(`[update]   wrote ${composePath}`);
   writeFileSync(caddyfilePath, caddyContent);
   log(`[update]   wrote ${caddyfilePath}`);
   return reconciled;

@@ -248,13 +248,15 @@ function detectTimezone(): string {
   }
 }
 
-// Read the admin password from a previous install/attempt (admin.txt, mode 600)
-// without following symlinks so the wizard reuses it instead of generating a
-// fresh one. Returns null when there is no readable admin.txt; propagates
-// UnsafePathError on symlinks or special files.
-function readExistingAdminPassword(installDir: string): string | null {
+// Read the admin username and password atomically from a previous
+// install/attempt (admin.txt, mode 600) without following symlinks so
+// interactive reconfigure and --resume reuse the exact same credential pair
+// instead of rotating the password or reverting an interrupted username change.
+// Returns null when there is no readable admin.txt; propagates UnsafePathError
+// on symlinks or special files.
+function readExistingAdminCreds(installDir: string): { username: string; password: string } | null {
   try {
-    return readAdminCredentials(installDir)?.password ?? null;
+    return readAdminCredentials(installDir);
   } catch (err) {
     if (err instanceof UnsafePathError) throw err;
     return null;
@@ -320,13 +322,14 @@ export function useWizardState(
   const [extraPaths, setExtraPaths] = useState(
     existingState?.extra_paths?.join(", ") ?? ""
   );
+  const [savedAdminCreds] = useState(() => readExistingAdminCreds(targetInstallDir));
   const [adminUsername, setAdminUsername] = useState(
-    existingState?.admin?.username ?? "admin"
+    savedAdminCreds?.username ?? existingState?.admin?.username ?? "admin"
   );
   const [adminPassword, setAdminPassword] = useState(() => {
     // Reuse the password from a prior install/attempt so reconfigure and
     // --resume don't rotate it out from under already-running containers.
-    return readExistingAdminPassword(targetInstallDir) ?? generatePassword();
+    return savedAdminCreds?.password ?? generatePassword();
   });
 
   const [detectedGpus, setDetectedGpus] = useState<GpuInfo[]>([]);

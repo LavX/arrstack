@@ -2969,6 +2969,60 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         expect(readState(renameDir)?.bazarr_restart_pending).toBeUndefined();
         expect(readState(renameDir)?.bazarr_restart_expected_auth_type).toBeUndefined();
 
+        // Deleting/truncating config.yaml while bazarr_restart_pending + expected "basic" is set
+        // MUST recreate config.yaml with `type: basic` (not hardcoded `type: form`) and clear markers.
+        rmSync(join(rnCfgDir, "config.yaml"));
+        writeState(renameDir, {
+          ...readState(renameDir)!,
+          bazarr_restart_pending: true,
+          bazarr_restart_expected_auth_type: "basic",
+        });
+        await runInstall(readState(renameDir)!, resumedCreds.password, () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: okInstallExec,
+        });
+        expect(readFileSync(join(rnCfgDir, "config.yaml"), "utf-8")).toContain("type: basic");
+        expect(readState(renameDir)?.bazarr_restart_pending).toBeUndefined();
+        expect(readState(renameDir)?.bazarr_restart_expected_auth_type).toBeUndefined();
+
+        // Session generation at Number.MAX_SAFE_INTEGER advances to 9007199254740992, persists
+        // losslessly as a decimal string in state.json (readable by readState), and advances again
+        // to 9007199254740993 when config.yaml is recreated.
+        writeFileSync(
+          join(rnCfgDir, "config.yaml"),
+          'auth:\n  type: form\n  username: "bob"\n  password: "pbkdf2:old:hash"\n  apikey: "rn-key"\n  session_generation: 9007199254740991\ngeneral:\n  flask_secret_key: "plain-flask"\n',
+        );
+        await runInstall(readState(renameDir)!, resumedCreds.password, () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: okInstallExec,
+        });
+        expect(readFileSync(join(rnCfgDir, "config.yaml"), "utf-8")).toContain(
+          "session_generation: 9007199254740992",
+        );
+        expect(readState(renameDir)?.bazarr_session_generation).toBe("9007199254740992");
+
+        rmSync(join(rnCfgDir, "config.yaml"));
+        await runInstall(readState(renameDir)!, resumedCreds.password, () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: okInstallExec,
+        });
+        expect(readFileSync(join(rnCfgDir, "config.yaml"), "utf-8")).toContain(
+          "session_generation: 9007199254740993",
+        );
+        expect(readState(renameDir)?.bazarr_session_generation).toBe("9007199254740993");
+
         // Legacy bazarr_restart_pending without bazarr_restart_expected_auth_type encountering
         // auth.type: null fails closed in BOTH runUpdate and runInstall without modifying admin.txt.
         writeFileSync(join(rnCfgDir, "config.yaml"), "auth:\n  type: null\n  apikey: rn-key\n");

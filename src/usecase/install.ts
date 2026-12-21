@@ -672,6 +672,20 @@ export async function runInstall(
     });
   });
 
+function parseSessionGenBigInt(raw: number | string | undefined): bigint {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
+    return BigInt(raw);
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw)) {
+    return BigInt(raw);
+  }
+  return 0n;
+}
+
+function serializeSessionGen(gen: bigint): number | string {
+  return gen <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(gen) : gen.toString();
+}
+
   // Step 6: Render Caddyfile (atomic no-follow; persist caddy_recreate_pending
   // before replacing an existing Caddyfile so interrupted runs or failed
   // recreations still force-recreate caddy on the next run to mount the new inode).
@@ -681,10 +695,9 @@ export async function runInstall(
     state.bazarr_restart_expected_auth_type !== undefined
       ? state.bazarr_restart_expected_auth_type
       : diskState?.bazarr_restart_expected_auth_type;
-  let bazarrSessionGen = Math.max(
-    state.bazarr_session_generation ?? 0,
-    diskState?.bazarr_session_generation ?? 0,
-  );
+  const stateSessionGen = parseSessionGenBigInt(state.bazarr_session_generation);
+  const diskSessionGen = parseSessionGenBigInt(diskState?.bazarr_session_generation);
+  let bazarrSessionGen: bigint = stateSessionGen > diskSessionGen ? stateSessionGen : diskSessionGen;
   let lastBazarrWriteOpts: BazarrConfigOptions | null = null;
   let lastBazarrMergeOpts: MergeBazarrConfigOptions | null = null;
   let writtenBazarrAuthType: "form" | "basic" | null | undefined;
@@ -908,12 +921,15 @@ export async function runInstall(
       // existing install/DB (or when prior generation history exists), jump to
       // max(bazarrSessionGen + 1, epochSeconds, 1) so repeated recoveries or
       // clock rollbacks can never revive previously revoked cookies.
-      const nextSessionGeneration =
+      const epochSec = BigInt(Math.max(Math.floor(d.now() / 1000), 1));
+      const nextSessionGeneration: bigint =
         existingBazarrYaml !== undefined
-          ? Math.max(bazarrSessionGen + 1, 1)
-          : existingBazarrLikelyRunning || bazarrSessionGen > 0
-            ? Math.max(bazarrSessionGen + 1, Math.floor(d.now() / 1000), 1)
-            : 0;
+          ? bazarrSessionGen + 1n
+          : existingBazarrLikelyRunning || bazarrSessionGen > 0n
+            ? bazarrSessionGen + 1n > epochSec
+              ? bazarrSessionGen + 1n
+              : epochSec
+            : 0n;
       if (nextSessionGeneration > bazarrSessionGen) {
         bazarrSessionGen = nextSessionGeneration;
       }
@@ -923,14 +939,24 @@ export async function runInstall(
         prevDiskAuthType !== bazarrRestartExpectedAuthType
           ? bazarrRestartExpectedAuthType
           : undefined;
+      if (forceAuthTypeOnResume !== undefined) {
+        log.warn(
+          "bazarr-config",
+          `restoring pending expected auth.type "${forceAuthTypeOnResume}" over on-disk ${
+            prevDiskAuthType === undefined ? "missing/invalid" : JSON.stringify(prevDiskAuthType)
+          } auth.type during resume`,
+        );
+      }
       const expectedAuthTypeForWrite: "form" | "basic" | null =
         forceAuthTypeOnResume ??
         (existingBazarrYaml !== undefined
           ? prevDiskAuthType !== undefined
             ? prevDiskAuthType
             : "form"
-          : "form");
-      if (existingBazarrLikelyRunning || bazarrSessionGen > 0) {
+          : bazarrRestartPending && bazarrRestartExpectedAuthType === null
+            ? null
+            : "form");
+      if (existingBazarrLikelyRunning || bazarrSessionGen > 0n) {
         if (existingBazarrLikelyRunning) {
           bazarrRestartPending = true;
           bazarrRestartExpectedAuthType = expectedAuthTypeForWrite;
@@ -957,7 +983,9 @@ export async function runInstall(
           ...(bazarrRestartPending && bazarrRestartExpectedAuthType !== undefined
             ? { bazarr_restart_expected_auth_type: bazarrRestartExpectedAuthType }
             : {}),
-          ...(bazarrSessionGen > 0 ? { bazarr_session_generation: bazarrSessionGen } : {}),
+          ...(bazarrSessionGen > 0n
+            ? { bazarr_session_generation: serializeSessionGen(bazarrSessionGen) }
+            : {}),
           install_started_at: installStartedAt,
           install_in_progress: true,
         });
@@ -970,6 +998,7 @@ export async function runInstall(
         sonarrApiKey: apiKeys["sonarr"] ?? "",
         radarrApiKey: apiKeys["radarr"] ?? "",
         emptyEnabledProviders: isRecoveringExistingBazarrDb,
+        authType: expectedAuthTypeForWrite,
         sessionGeneration: nextSessionGeneration,
       };
       const bazarrMergeOpts: MergeBazarrConfigOptions = {
@@ -990,6 +1019,11 @@ export async function runInstall(
       const writtenBazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
       writtenBazarrAuthType =
         writtenBazarrYaml !== null ? readExistingBazarrAuthType(writtenBazarrYaml) : undefined;
+      if (writtenBazarrAuthType !== expectedAuthTypeForWrite) {
+        throw new Error(
+          `Bazarr+ config.yaml auth.type (${JSON.stringify(writtenBazarrAuthType)}) does not match expected auth.type (${JSON.stringify(expectedAuthTypeForWrite)}) after write`,
+        );
+      }
       const writtenGen =
         writtenBazarrYaml !== null
           ? readExistingBazarrSessionGeneration(writtenBazarrYaml)
@@ -1112,7 +1146,9 @@ export async function runInstall(
       ...(bazarrRestartPending && bazarrRestartExpectedAuthType !== undefined
         ? { bazarr_restart_expected_auth_type: bazarrRestartExpectedAuthType }
         : {}),
-      ...(bazarrSessionGen > 0 ? { bazarr_session_generation: bazarrSessionGen } : {}),
+      ...(bazarrSessionGen > 0n
+        ? { bazarr_session_generation: serializeSessionGen(bazarrSessionGen) }
+        : {}),
       api_keys: apiKeys,
       secrets,
       install_started_at: installStartedAt,
@@ -1313,7 +1349,9 @@ export async function runInstall(
               state.admin.username,
             )
           ) {
-            const reapplyGen = Math.max(bazarrSessionGen + 1, Math.floor(d.now() / 1000), 1);
+            const reapplyEpoch = BigInt(Math.max(Math.floor(d.now() / 1000), 1));
+            const reapplyGen =
+              bazarrSessionGen + 1n > reapplyEpoch ? bazarrSessionGen + 1n : reapplyEpoch;
             bazarrSessionGen = reapplyGen;
             persistSnapshotState();
             writeBazarrConfigFile(
@@ -1726,7 +1764,9 @@ export async function runInstall(
       ...(bazarrRestartPending && bazarrRestartExpectedAuthType !== undefined
         ? { bazarr_restart_expected_auth_type: bazarrRestartExpectedAuthType }
         : {}),
-      ...(bazarrSessionGen > 0 ? { bazarr_session_generation: bazarrSessionGen } : {}),
+      ...(bazarrSessionGen > 0n
+        ? { bazarr_session_generation: serializeSessionGen(bazarrSessionGen) }
+        : {}),
       ...(legacyConfirmPending ? { bazarr_legacy_translator_confirm_pending: true } : {}),
       ...(legacyConfirmPending && legacyRemovedAtIso
         ? { bazarr_legacy_translator_removed_at: legacyRemovedAtIso }

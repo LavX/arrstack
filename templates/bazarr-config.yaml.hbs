@@ -1,9 +1,11 @@
 ---
 auth:
   apikey: {{{bazarrApiKey}}}
-  type: form
+  type: {{authType}}
+{{#if authEnabled}}
   username: {{{username}}}
   password: {{{passwordHash}}}
+{{/if}}
   session_generation: {{sessionGeneration}}
 general:
   auto_update: false

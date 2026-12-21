@@ -140,7 +140,11 @@ export const StateSchema = z.object({
   // Durable high-water mark for Bazarr+ auth.session_generation so recreating a
   // missing/empty config.yaml over an existing install strictly advances past
   // every previously issued generation even across clock rollbacks or retries.
-  bazarr_session_generation: z.number().int().nonnegative().optional(),
+  // Serialized as a JSON number up to Number.MAX_SAFE_INTEGER and as a decimal
+  // string above that so arbitrary non-negative integers round-trip losslessly.
+  bazarr_session_generation: z
+    .union([z.number().int().nonnegative(), z.string().regex(/^\d+$/)])
+    .optional(),
   last_updated_at: z.string().datetime().optional(),
 });
 

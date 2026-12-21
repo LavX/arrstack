@@ -18,10 +18,14 @@ export interface BazarrConfigOptions {
   // database, render `enabled_providers: []` so Bazarr+ startup seeding does
   // not silently re-enable disabled providers or resurrect removed ones.
   emptyEnabledProviders?: boolean;
+  // Initial auth.type when rendering a fresh or recreated config.yaml
+  // (defaults to "form"; callers recovering a pending "basic" or deliberate
+  // null expectation pass it explicitly so recreated configs preserve it).
+  authType?: "form" | "basic" | null;
   // Initial auth.session_generation value (defaults to 0 on brand-new installs;
   // set to a monotonic positive integer when recreating a missing/empty
   // config.yaml over an existing install so revoked cookies cannot be revived).
-  sessionGeneration?: number;
+  sessionGeneration?: number | bigint;
 }
 
 export interface MergeBazarrConfigOptions {
@@ -121,13 +125,18 @@ export function formatYamlStringScalar(value: string): string {
 
 export function renderBazarrConfig(opts: BazarrConfigOptions): string {
   const sessionGeneration =
-    typeof opts.sessionGeneration === "number" &&
-    Number.isInteger(opts.sessionGeneration) &&
-    opts.sessionGeneration >= 0
-      ? opts.sessionGeneration
-      : 0;
+    typeof opts.sessionGeneration === "bigint" && opts.sessionGeneration >= 0n
+      ? opts.sessionGeneration.toString()
+      : typeof opts.sessionGeneration === "number" &&
+          Number.isInteger(opts.sessionGeneration) &&
+          opts.sessionGeneration >= 0
+        ? String(opts.sessionGeneration)
+        : "0";
+  const resolvedAuthType = opts.authType === undefined ? "form" : opts.authType;
   return renderFile("bazarr-config.yaml.hbs", {
     ...opts,
+    authType: resolvedAuthType === null ? "null" : resolvedAuthType,
+    authEnabled: resolvedAuthType !== null,
     sessionGeneration,
     username: formatYamlStringScalar(opts.username),
     passwordHash: formatYamlStringScalar(opts.passwordHash),
@@ -264,15 +273,17 @@ export function readExistingBazarrFlaskSecret(existingYaml: string): string | un
   }
 }
 
-export function readExistingBazarrSessionGeneration(existingYaml: string): number | undefined {
+export function readExistingBazarrSessionGeneration(existingYaml: string): bigint | undefined {
   try {
-    const parsed = YAML.parse(existingYaml) as {
+    const parsed = YAML.parse(existingYaml, { intAsBigInt: true }) as {
       auth?: { session_generation?: unknown };
     } | null;
     const rawGen = parsed?.auth?.session_generation;
-    return typeof rawGen === "number" && Number.isInteger(rawGen) && rawGen >= 0
-      ? rawGen
-      : undefined;
+    if (typeof rawGen === "bigint" && rawGen >= 0n) return rawGen;
+    if (typeof rawGen === "number" && Number.isInteger(rawGen) && rawGen >= 0) {
+      return BigInt(rawGen);
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -504,11 +515,13 @@ export function mergeBazarrConfig(
           ? BigInt(rawGen)
           : 0n;
     const requestedGen =
-      typeof opts.sessionGeneration === "number" &&
-      Number.isInteger(opts.sessionGeneration) &&
-      opts.sessionGeneration >= 0
-        ? BigInt(opts.sessionGeneration)
-        : 0n;
+      typeof opts.sessionGeneration === "bigint" && opts.sessionGeneration >= 0n
+        ? opts.sessionGeneration
+        : typeof opts.sessionGeneration === "number" &&
+            Number.isInteger(opts.sessionGeneration) &&
+            opts.sessionGeneration >= 0
+          ? BigInt(opts.sessionGeneration)
+          : 0n;
     const minNext = requestedGen > prevGen ? requestedGen : prevGen + 1n;
     outDoc.setIn(
       ["auth", "session_generation"],

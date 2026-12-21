@@ -7,6 +7,7 @@ import {
   mergeBazarrConfig,
   readExistingBazarrApiKey,
   readExistingBazarrFlaskSecret,
+  readExistingBazarrSessionGeneration,
   validateBazarrAuthConfig,
   bazarrConfigMatchesPasswordHash,
   bazarrConfigMatchesAdminPassword,
@@ -475,13 +476,30 @@ describe("bazarr config.yaml", () => {
       }
     }
 
-    // Very large session_generation values (> MAX_SAFE_INTEGER) advance monotonically without regressing.
+    // Very large session_generation values (> MAX_SAFE_INTEGER) advance monotonically without regressing,
+    // readExistingBazarrSessionGeneration returns exact bigint, and renderBazarrConfig honors authType + bigint.
     const hugeGenMerged = mergeBazarrConfig(
       "auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: 12345678901234567890\n",
       opts,
       { syncCredentials: true },
     );
     expect(hugeGenMerged).toContain("session_generation: 12345678901234567891");
+    expect(readExistingBazarrSessionGeneration(hugeGenMerged)).toBe(12345678901234567891n);
+
+    const basicFresh = renderBazarrConfig({
+      ...opts,
+      authType: "basic",
+      sessionGeneration: 9007199254740992n,
+    });
+    expect(basicFresh).toContain("type: basic");
+    expect(basicFresh).toContain('username: "admin"');
+    expect(basicFresh).toContain("session_generation: 9007199254740992");
+    expect(readExistingBazarrSessionGeneration(basicFresh)).toBe(9007199254740992n);
+
+    const nullFresh = renderBazarrConfig({ ...opts, authType: null, sessionGeneration: 5n });
+    expect(nullFresh).toContain("type: null");
+    expect(nullFresh).not.toContain('username: "admin"');
+    expect(nullFresh).toContain("session_generation: 5");
 
     // bazarrConfigMatchesPasswordHash and bazarrConfigMatchesAdminPassword enforce
     // exact 64-hex PBKDF2 digests, expectedAuthType, and expectedUsername (failing

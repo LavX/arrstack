@@ -29,7 +29,6 @@ import { getTemplateSource } from "../renderer/engine.js";
 import { renderCaddyfile } from "../renderer/caddy.js";
 import { renderServarrConfig } from "../renderer/servarr-config.js";
 import {
-  BAZARR_MAX_SESSION_GENERATION_DIGITS,
   renderBazarrConfig,
   mergeBazarrConfig,
   bazarrConfigMatchesPasswordHash,
@@ -50,13 +49,6 @@ import {
   type BazarrConfigOptions,
   type MergeBazarrConfigOptions,
 } from "../renderer/bazarr-config.js";
-import {
-  accumulateBazarrSessionGenFromYaml,
-  bazarrConfigMeetsExpectedSessionGen,
-  parseOptionalSessionGenBigInt,
-  parseSessionGenBigInt,
-  serializeSessionGen,
-} from "./bazarr-session-gen.js";
 import { renderQbitConfig } from "../renderer/qbit-config.js";
 import { renderRecyclarrConfig } from "../renderer/recyclarr-config.js";
 import { renderJellyfinEncoding } from "../renderer/jellyfin-encoding.js";
@@ -221,24 +213,18 @@ function normalizeState(rawState: State): {
   };
 }
 
-export interface WriteBazarrConfigResult {
-  outcome: "created" | "merged";
-  authType: "form" | "basic" | null | undefined;
-  sessionGeneration: bigint | undefined;
-}
-
 // Atomically write or merge Bazarr+'s config.yaml with mode 0600 and PUID/PGID
-// ownership, returning both the outcome and the validated auth.type and
-// auth.session_generation emitted into the written content (independent of any
-// subsequent concurrent disk modification).
-export function writeBazarrConfigFileDetailed(
+// ownership. On reconfigure/resume, merges only installer-owned keys so
+// Bazarr+ 2.8+'s general.secrets_encryption_key, explicit auth.type: null,
+// provider credentials, and user settings are never clobbered.
+export function writeBazarrConfigFile(
   configPath: string,
   opts: BazarrConfigOptions,
   puid: number,
   pgid: number,
   mergeOpts: MergeBazarrConfigOptions = {},
   rootDir?: string,
-): WriteBazarrConfigResult {
+): "created" | "merged" {
   let content: string;
   let outcome: "created" | "merged";
   const existing = rootDir
@@ -246,11 +232,6 @@ export function writeBazarrConfigFileDetailed(
     : existsSync(configPath)
       ? readFileSync(configPath, "utf-8")
       : null;
-  // Bazarr+ initializes a zero-byte config.yaml as a fresh install
-  // (bazarr/app/config.py:2043-2050, 2122-2124); the installer intentionally
-  // also treats whitespace/comment-only YAML documents as empty. Continue
-  // rejecting malformed nonempty YAML (scalars, explicit null, sequences, or
-  // syntax errors).
   if (existing !== null && !isEmptyBazarrYaml(existing)) {
     content = mergeBazarrConfig(existing, opts, mergeOpts);
     outcome = "merged";
@@ -264,9 +245,7 @@ export function writeBazarrConfigFileDetailed(
   }
   const writtenApiKeyCheck = validateExistingBazarrApiKeyForHttp(content);
   if (!writtenApiKeyCheck.ok) {
-    throw new Error(
-      `refusing to write Bazarr config.yaml: ${writtenApiKeyCheck.reason}`,
-    );
+    throw new Error(`refusing to write Bazarr config.yaml: ${writtenApiKeyCheck.reason}`);
   }
   const writtenApiKey = readExistingBazarrApiKey(content);
   const writtenApiKeyEncrypted = hasEncryptedBazarrApiKey(content);
@@ -292,10 +271,7 @@ export function writeBazarrConfigFileDetailed(
       `refusing to write Bazarr config.yaml: auth.type (${JSON.stringify(writtenAuthType)}) does not match expected auth.type (${JSON.stringify(opts.authType)})`,
     );
   }
-  if (
-    (outcome === "created" || mergeOpts.syncCredentials) &&
-    writtenAuthType !== null
-  ) {
+  if ((outcome === "created" || mergeOpts.syncCredentials) && writtenAuthType !== null) {
     if (isDynaconfConverterDirective(opts.username)) {
       throw new Error(
         "refusing to write Bazarr config.yaml: auth.username starts with a Dynaconf conversion directive that Bazarr+ cannot load literally",
@@ -318,33 +294,13 @@ export function writeBazarrConfigFileDetailed(
       "refusing to write Bazarr config.yaml: flask_secret_key failed YAML round-trip check",
     );
   }
-  const emittedSessionGeneration = readExistingBazarrSessionGeneration(content);
   atomicWriteFileExclusive(configPath, content, {
     mode: 0o600,
     uid: puid,
     gid: pgid,
     rootDir,
   });
-  return {
-    outcome,
-    authType: writtenAuthType,
-    sessionGeneration: emittedSessionGeneration,
-  };
-}
-
-// Atomically write or merge Bazarr+'s config.yaml with mode 0600 and PUID/PGID
-// ownership. On reconfigure/resume, merges only installer-owned keys so
-// Bazarr+ 2.8+'s general.secrets_encryption_key, explicit auth.type: null,
-// provider credentials, and user settings are never clobbered.
-export function writeBazarrConfigFile(
-  configPath: string,
-  opts: BazarrConfigOptions,
-  puid: number,
-  pgid: number,
-  mergeOpts: MergeBazarrConfigOptions = {},
-  rootDir?: string,
-): "created" | "merged" {
-  return writeBazarrConfigFileDetailed(configPath, opts, puid, pgid, mergeOpts, rootDir).outcome;
+  return outcome;
 }
 
 // Recover a secret already written into an installer-owned file (.env,
@@ -377,7 +333,6 @@ export interface InstallDeps {
   legacyConfirmIntervalMs: number;
   bazarrPingWaitMs: number;
   now: () => number;
-  writeBazarrConfigFn: typeof writeBazarrConfigFileDetailed;
 }
 
 async function waitBrieflyForBazarrPing(timeoutMs: number): Promise<void> {
@@ -470,87 +425,6 @@ export function prepareCaddyAutosaveDir(
   }
 }
 
-function assertRepresentableSessionGeneration(
-  gen: bigint,
-  installDir: string,
-  context: string,
-  stateField:
-    | "bazarr_session_generation"
-    | "bazarr_restart_expected_session_generation" = "bazarr_session_generation",
-): void {
-  if (gen.toString().length > BAZARR_MAX_SESSION_GENERATION_DIGITS) {
-    throw new Error(
-      `Bazarr+ auth.session_generation (${context}) exceeds Python's ${BAZARR_MAX_SESSION_GENERATION_DIGITS}-digit decimal integer limit. ` +
-        `Stop Bazarr+, reset auth.session_generation in ${join(installDir, "config", "bazarr", "config", "config.yaml")} and ${stateField} (and any bazarr_session_generation / bazarr_restart_expected_session_generation entries) in ${join(installDir, "state.json")} to a smaller non-negative integer, then re-run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
-    );
-  }
-}
-
-interface BazarrSessionGenerationPlan {
-  forceAuthTypeOnResume: "form" | "basic" | undefined;
-  expectedAuthTypeForWrite: "form" | "basic" | null;
-  willEmitNextSessionGen: boolean;
-  effectiveSessionGenForWrite: bigint;
-}
-
-// Single source of truth for Bazarr+ auth.type and next auth.session_generation
-// planning, shared between read-only preflight and Step 7 so both paths always
-// agree on representability and monotonic advancement.
-function planBazarrSessionGeneration(opts: {
-  highWaterGen: bigint;
-  existingYaml: string | undefined;
-  prevDiskAuthType: "form" | "basic" | null | undefined;
-  existingBazarrLikelyRunning: boolean;
-  bazarrRestartPending: boolean;
-  bazarrRestartExpectedAuthType: "form" | "basic" | null | undefined;
-  epochSec: bigint;
-}): BazarrSessionGenerationPlan {
-  const candidateSessionGen = accumulateBazarrSessionGenFromYaml(
-    opts.highWaterGen,
-    opts.existingYaml,
-  );
-  // When merging an existing config.yaml, advance past the durable high-water
-  // mark (prevGen + 1). When recreating a missing/empty config.yaml over an
-  // existing install/DB (or when prior generation history exists), jump to
-  // max(candidateSessionGen + 1, epochSeconds, 1) so repeated recoveries or
-  // clock rollbacks can never revive previously revoked cookies.
-  const nextSessionGeneration: bigint =
-    opts.existingYaml !== undefined
-      ? candidateSessionGen + 1n
-      : opts.existingBazarrLikelyRunning || candidateSessionGen > 0n
-        ? candidateSessionGen + 1n > opts.epochSec
-          ? candidateSessionGen + 1n
-          : opts.epochSec
-        : 0n;
-  const forceAuthTypeOnResume =
-    opts.bazarrRestartPending &&
-    (opts.bazarrRestartExpectedAuthType === "form" ||
-      opts.bazarrRestartExpectedAuthType === "basic") &&
-    opts.prevDiskAuthType !== opts.bazarrRestartExpectedAuthType
-      ? opts.bazarrRestartExpectedAuthType
-      : undefined;
-  const expectedAuthTypeForWrite: "form" | "basic" | null =
-    forceAuthTypeOnResume ??
-    (opts.existingYaml !== undefined
-      ? opts.prevDiskAuthType !== undefined
-        ? opts.prevDiskAuthType
-        : "form"
-      : opts.bazarrRestartPending && opts.bazarrRestartExpectedAuthType === null
-        ? null
-        : "form");
-  const willEmitNextSessionGen =
-    opts.existingYaml === undefined || expectedAuthTypeForWrite !== null;
-  const effectiveSessionGenForWrite = willEmitNextSessionGen
-    ? nextSessionGeneration
-    : candidateSessionGen;
-  return {
-    forceAuthTypeOnResume,
-    expectedAuthTypeForWrite,
-    willEmitNextSessionGen,
-    effectiveSessionGenForWrite,
-  };
-}
-
 export async function runInstall(
   rawState: State,
   adminPassword: string,
@@ -565,7 +439,6 @@ export async function runInstall(
     legacyConfirmIntervalMs: deps?.legacyConfirmIntervalMs ?? 2000,
     bazarrPingWaitMs: deps?.bazarrPingWaitMs ?? 15_000,
     now: deps?.now ?? Date.now,
-    writeBazarrConfigFn: deps?.writeBazarrConfigFn ?? writeBazarrConfigFileDetailed,
   };
   const { state } = normalizeState(rawState);
   const installDir = state.install_dir;
@@ -646,62 +519,6 @@ export async function runInstall(
         }
       }
     }
-  }
-  // Preflight persisted and next Bazarr+ session_generation representability
-  // BEFORE creating install.log or mutating .env, Caddyfile, state.json, or
-  // admin.txt so a 4300-digit overflow never contaminates recovery state.
-  if (state.services_enabled.includes("bazarr")) {
-    const pfStateGen = parseSessionGenBigInt(state.bazarr_session_generation);
-    const pfDiskStateGen = parseSessionGenBigInt(diskState?.bazarr_session_generation);
-    const pfExpectedRestartGen = parseOptionalSessionGenBigInt(
-      state.bazarr_restart_expected_session_generation ??
-        diskState?.bazarr_restart_expected_session_generation,
-    );
-    let pfHighWaterGen = pfStateGen > pfDiskStateGen ? pfStateGen : pfDiskStateGen;
-    assertRepresentableSessionGeneration(pfHighWaterGen, installDir, "persisted in state.json");
-    if (pfExpectedRestartGen !== undefined) {
-      assertRepresentableSessionGeneration(
-        pfExpectedRestartGen,
-        installDir,
-        "persisted pending restart generation in state.json",
-        "bazarr_restart_expected_session_generation",
-      );
-      if (pfExpectedRestartGen > pfHighWaterGen) {
-        pfHighWaterGen = pfExpectedRestartGen;
-      }
-    }
-    const pfExistingYaml =
-      preflightBazarrRaw !== null && !isEmptyBazarrYaml(preflightBazarrRaw)
-        ? preflightBazarrRaw
-        : undefined;
-    const pfRestartPending = Boolean(
-      state.bazarr_restart_pending ?? diskState?.bazarr_restart_pending,
-    );
-    const pfExpectedAuthType =
-      state.bazarr_restart_expected_auth_type !== undefined
-        ? state.bazarr_restart_expected_auth_type
-        : diskState?.bazarr_restart_expected_auth_type;
-    const pfDiskAuthType =
-      pfExistingYaml !== undefined ? readExistingBazarrAuthType(pfExistingYaml) : undefined;
-    const pfLikelyRunning =
-      pfExistingYaml !== undefined ||
-      existsSync(join(installDir, "config", "bazarr", "db", "bazarr.db")) ||
-      Boolean(diskState?.install_completed_at);
-    const pfEpoch = BigInt(Math.max(Math.floor(d.now() / 1000), 1));
-    const pfPlan = planBazarrSessionGeneration({
-      highWaterGen: pfHighWaterGen,
-      existingYaml: pfExistingYaml,
-      prevDiskAuthType: pfDiskAuthType,
-      existingBazarrLikelyRunning: pfLikelyRunning,
-      bazarrRestartPending: pfRestartPending,
-      bazarrRestartExpectedAuthType: pfExpectedAuthType,
-      epochSec: pfEpoch,
-    });
-    assertRepresentableSessionGeneration(
-      pfPlan.effectiveSessionGenForWrite,
-      installDir,
-      pfPlan.willEmitNextSessionGen ? "reserved for credential update" : "existing config.yaml",
-    );
   }
   // Enforce ADMIN_USERNAME_RE on newly submitted usernames BEFORE creating
   // installDir or install.log, while allowing legacy installs to keep their
@@ -960,30 +777,10 @@ export async function runInstall(
     state.bazarr_restart_expected_auth_type !== undefined
       ? state.bazarr_restart_expected_auth_type
       : diskState?.bazarr_restart_expected_auth_type;
-  const stateSessionGen = parseSessionGenBigInt(state.bazarr_session_generation);
-  const diskSessionGen = parseSessionGenBigInt(diskState?.bazarr_session_generation);
-  let bazarrSessionGen: bigint = stateSessionGen > diskSessionGen ? stateSessionGen : diskSessionGen;
-  let bazarrRestartExpectedSessionGen: bigint | undefined = parseOptionalSessionGenBigInt(
-    state.bazarr_restart_expected_session_generation ??
-      diskState?.bazarr_restart_expected_session_generation,
+  let bazarrSessionGen = Math.max(
+    state.bazarr_session_generation ?? 0,
+    diskState?.bazarr_session_generation ?? 0,
   );
-  if (
-    bazarrRestartExpectedSessionGen !== undefined &&
-    bazarrRestartExpectedSessionGen > bazarrSessionGen
-  ) {
-    bazarrSessionGen = bazarrRestartExpectedSessionGen;
-  }
-  if (state.services_enabled.includes("bazarr")) {
-    assertRepresentableSessionGeneration(bazarrSessionGen, installDir, "persisted in state.json");
-    if (bazarrRestartExpectedSessionGen !== undefined) {
-      assertRepresentableSessionGeneration(
-        bazarrRestartExpectedSessionGen,
-        installDir,
-        "persisted pending restart generation in state.json",
-        "bazarr_restart_expected_session_generation",
-      );
-    }
-  }
   let lastBazarrWriteOpts: BazarrConfigOptions | null = null;
   let lastBazarrMergeOpts: MergeBazarrConfigOptions | null = null;
   let writtenBazarrAuthType: "form" | "basic" | null | undefined;
@@ -1211,28 +1008,22 @@ export async function runInstall(
             `and re-run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
         );
       }
-      // Compute and validate the next session_generation BEFORE mutating
-      // admin.txt or state.json so a 4300-digit overflow never contaminates
-      // persisted recovery state.
       const existingBazarrLikelyRunning =
         existingBazarrYaml !== undefined ||
         hadExistingBazarrDb ||
         Boolean(diskState?.install_completed_at);
-      const epochSec = BigInt(Math.max(Math.floor(d.now() / 1000), 1));
-      const {
-        forceAuthTypeOnResume,
-        expectedAuthTypeForWrite,
-        willEmitNextSessionGen,
-        effectiveSessionGenForWrite,
-      } = planBazarrSessionGeneration({
-        highWaterGen: bazarrSessionGen,
-        existingYaml: existingBazarrYaml,
-        prevDiskAuthType,
-        existingBazarrLikelyRunning,
-        bazarrRestartPending,
-        bazarrRestartExpectedAuthType,
-        epochSec,
-      });
+      const diskGen =
+        existingBazarrYaml !== undefined
+          ? (readExistingBazarrSessionGeneration(existingBazarrYaml) ?? 0)
+          : 0;
+      const candidateSessionGen = Math.max(bazarrSessionGen, diskGen);
+      const epochSec = Math.max(Math.floor(d.now() / 1000), 1);
+      const forceAuthTypeOnResume =
+        bazarrRestartPending &&
+        (bazarrRestartExpectedAuthType === "form" || bazarrRestartExpectedAuthType === "basic") &&
+        prevDiskAuthType !== bazarrRestartExpectedAuthType
+          ? bazarrRestartExpectedAuthType
+          : undefined;
       if (forceAuthTypeOnResume !== undefined) {
         const diskSummary =
           existingBazarrYaml === undefined
@@ -1253,23 +1044,37 @@ export async function runInstall(
           'pending restart expected auth.type null, but existing config.yaml has a missing or invalid auth.type; normalizing to "form" for safety',
         );
       }
-      assertRepresentableSessionGeneration(
-        effectiveSessionGenForWrite,
-        installDir,
-        willEmitNextSessionGen ? "reserved for credential update" : "existing config.yaml",
-      );
-      // Persist admin.txt, reserve the next bazarr_session_generation durably,
-      // AND persist bazarr_restart_pending BEFORE rewriting Bazarr config.yaml
-      // so a failure anywhere between Step 7 and Step 8b can never leave
-      // admin.txt stale, lose the restart obligation, or reissue a generation.
+      const expectedAuthTypeForWrite: "form" | "basic" | null =
+        forceAuthTypeOnResume ??
+        (existingBazarrYaml !== undefined
+          ? prevDiskAuthType !== undefined
+            ? prevDiskAuthType
+            : "form"
+          : bazarrRestartPending && bazarrRestartExpectedAuthType === null
+            ? null
+            : "form");
+      const nextSessionGen =
+        existingBazarrYaml !== undefined
+          ? expectedAuthTypeForWrite !== null
+            ? candidateSessionGen + 1
+            : candidateSessionGen
+          : existingBazarrLikelyRunning || candidateSessionGen > 0
+            ? Math.max(candidateSessionGen + 1, epochSec)
+            : 0;
+
+      // Persist admin.txt and pending restart state BEFORE rewriting Bazarr
+      // config.yaml so an interruption between Step 7 and Step 8b never leaves
+      // admin.txt stale or loses the restart obligation.
       writeAdminCredentials(installDir, state.admin.username, adminPassword, installStartedAt, {
         uid: state.puid,
         gid: state.pgid,
       });
-      if (effectiveSessionGenForWrite > bazarrSessionGen) {
-        bazarrSessionGen = effectiveSessionGenForWrite;
-      }
-      const persistStep7BazarrState = (): void => {
+      bazarrSessionGen = Math.max(bazarrSessionGen, nextSessionGen);
+      if (existingBazarrLikelyRunning || bazarrSessionGen > 0) {
+        if (existingBazarrLikelyRunning) {
+          bazarrRestartPending = true;
+          bazarrRestartExpectedAuthType = expectedAuthTypeForWrite;
+        }
         const freshBazarrHistory =
           diskState === null &&
           !hadExplicitProviderHistory &&
@@ -1281,45 +1086,18 @@ export async function runInstall(
           api_keys: apiKeys,
           secrets,
         };
-        const {
-          bazarr_restart_expected_session_generation: _prevPreWriteExpectedGen,
-          ...preWriteRest
-        } = baseForPreWrite;
         writeState(installDir, {
-          ...preWriteRest,
-          // Keep state.json's admin.username synchronized with admin.txt before
-          // Step 7 rewrites Bazarr config.yaml so an interrupted username change
-          // resumes with the new username rather than reverting to diskState.
+          ...baseForPreWrite,
           admin: { ...baseForPreWrite.admin, username: state.admin.username },
           ...(caddyRecreatePending ? { caddy_recreate_pending: true } : {}),
           ...(bazarrRestartPending ? { bazarr_restart_pending: true } : {}),
           ...(bazarrRestartPending && bazarrRestartExpectedAuthType !== undefined
             ? { bazarr_restart_expected_auth_type: bazarrRestartExpectedAuthType }
             : {}),
-          ...(bazarrRestartPending && bazarrRestartExpectedSessionGen !== undefined
-            ? {
-                bazarr_restart_expected_session_generation: serializeSessionGen(
-                  bazarrRestartExpectedSessionGen,
-                ),
-              }
-            : {}),
-          ...(bazarrSessionGen > 0n
-            ? { bazarr_session_generation: serializeSessionGen(bazarrSessionGen) }
-            : {}),
+          ...(bazarrSessionGen > 0 ? { bazarr_session_generation: bazarrSessionGen } : {}),
           install_started_at: installStartedAt,
           install_in_progress: true,
         });
-      };
-      if (existingBazarrLikelyRunning || bazarrSessionGen > 0n) {
-        if (existingBazarrLikelyRunning) {
-          bazarrRestartPending = true;
-          bazarrRestartExpectedAuthType = expectedAuthTypeForWrite;
-          bazarrRestartExpectedSessionGen =
-            expectedAuthTypeForWrite !== null && effectiveSessionGenForWrite > 0n
-              ? effectiveSessionGenForWrite
-              : undefined;
-        }
-        persistStep7BazarrState();
       }
       const bazarrWriteOpts: BazarrConfigOptions = {
         username: state.admin.username,
@@ -1330,7 +1108,7 @@ export async function runInstall(
         radarrApiKey: apiKeys["radarr"] ?? "",
         emptyEnabledProviders: isRecoveringExistingBazarrDb,
         authType: expectedAuthTypeForWrite,
-        sessionGeneration: effectiveSessionGenForWrite,
+        sessionGeneration: nextSessionGen,
       };
       const bazarrMergeOpts: MergeBazarrConfigOptions = {
         forceApiKey,
@@ -1339,7 +1117,7 @@ export async function runInstall(
       };
       lastBazarrWriteOpts = bazarrWriteOpts;
       lastBazarrMergeOpts = bazarrMergeOpts;
-      const writeRes = d.writeBazarrConfigFn(
+      const outcome = writeBazarrConfigFile(
         bazarrConfigPath,
         bazarrWriteOpts,
         state.puid,
@@ -1347,55 +1125,18 @@ export async function runInstall(
         bazarrMergeOpts,
         installDir,
       );
-      const outcome = writeRes.outcome;
-      writtenBazarrAuthType = writeRes.authType;
+      const writtenBazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
+      writtenBazarrAuthType =
+        writtenBazarrYaml !== null ? readExistingBazarrAuthType(writtenBazarrYaml) : undefined;
       if (writtenBazarrAuthType !== expectedAuthTypeForWrite) {
         throw new Error(
           `Bazarr+ config.yaml auth.type (${JSON.stringify(writtenBazarrAuthType)}) does not match expected auth.type (${JSON.stringify(expectedAuthTypeForWrite)}) after write`,
         );
       }
-      // Promote and persist the validated generation emitted by the writer
-      // IMMEDIATELY BEFORE reading back from disk so a failed readback or
-      // concurrent overwrite between atomic write and readback can never lose
-      // the durable high-water mark or restart threshold.
-      let writerGenPromoted = false;
-      if (writeRes.sessionGeneration !== undefined && writeRes.sessionGeneration > bazarrSessionGen) {
-        bazarrSessionGen = writeRes.sessionGeneration;
-        writerGenPromoted = true;
-      }
-      let writerThresholdPromoted = false;
-      if (
-        writtenBazarrAuthType !== null &&
-        bazarrSessionGen > (bazarrRestartExpectedSessionGen ?? 0n)
-      ) {
-        bazarrRestartExpectedSessionGen = bazarrSessionGen;
-        writerThresholdPromoted = true;
-      }
-      if (writerGenPromoted || (writerThresholdPromoted && bazarrRestartPending)) {
-        persistStep7BazarrState();
-      }
-      // Independently verify the on-disk auth.type before permitting Compose
-      // deployment so a concurrent replacement changing auth.type (for example
-      // to `null`) cannot reach `docker compose up`, while also folding any
-      // even higher generation observed on readback.
-      const writtenBazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
-      const readbackGen =
-        writtenBazarrYaml !== null
-          ? readExistingBazarrSessionGeneration(writtenBazarrYaml)
-          : undefined;
-      if (readbackGen !== undefined && readbackGen > bazarrSessionGen) {
-        bazarrSessionGen = readbackGen;
-        if (writtenBazarrAuthType !== null) {
-          bazarrRestartExpectedSessionGen = readbackGen;
-        }
-        persistStep7BazarrState();
-      }
-      const readbackAuthType =
-        writtenBazarrYaml !== null ? readExistingBazarrAuthType(writtenBazarrYaml) : undefined;
-      if (writtenBazarrYaml === null || readbackAuthType !== expectedAuthTypeForWrite) {
-        throw new Error(
-          `Bazarr+ config.yaml auth.type (${JSON.stringify(readbackAuthType)}) does not match expected auth.type (${JSON.stringify(expectedAuthTypeForWrite)}) on disk after write`,
-        );
+      const writtenGen =
+        writtenBazarrYaml !== null ? readExistingBazarrSessionGeneration(writtenBazarrYaml) : undefined;
+      if (writtenGen !== undefined && writtenGen > bazarrSessionGen) {
+        bazarrSessionGen = writtenGen;
       }
       bazarrConfigMerged = outcome === "merged";
       bazarrConfigWritten = true;
@@ -1493,7 +1234,6 @@ export async function runInstall(
       caddy_recreate_pending: _prevCaddyPending,
       bazarr_restart_pending: _prevBazarrRestartPending,
       bazarr_restart_expected_auth_type: _prevBazarrRestartAuthType,
-      bazarr_restart_expected_session_generation: _prevBazarrRestartGen,
       bazarr_session_generation: _prevBazarrSessionGen,
       ...baseState
     } = effectiveState;
@@ -1513,16 +1253,7 @@ export async function runInstall(
       ...(bazarrRestartPending && bazarrRestartExpectedAuthType !== undefined
         ? { bazarr_restart_expected_auth_type: bazarrRestartExpectedAuthType }
         : {}),
-      ...(bazarrRestartPending && bazarrRestartExpectedSessionGen !== undefined
-        ? {
-            bazarr_restart_expected_session_generation: serializeSessionGen(
-              bazarrRestartExpectedSessionGen,
-            ),
-          }
-        : {}),
-      ...(bazarrSessionGen > 0n
-        ? { bazarr_session_generation: serializeSessionGen(bazarrSessionGen) }
-        : {}),
+      ...(bazarrSessionGen > 0 ? { bazarr_session_generation: bazarrSessionGen } : {}),
       api_keys: apiKeys,
       secrets,
       install_started_at: installStartedAt,
@@ -1660,7 +1391,6 @@ export async function runInstall(
     if (bazarrRestartPending && !state.services_enabled.includes("bazarr")) {
       bazarrRestartPending = false;
       bazarrRestartExpectedAuthType = undefined;
-      bazarrRestartExpectedSessionGen = undefined;
       persistSnapshotState();
     } else if (
       (bazarrConfigWritten || bazarrRestartPending) &&
@@ -1684,28 +1414,15 @@ export async function runInstall(
             bazarrHash,
             writtenBazarrAuthType,
             state.admin.username,
-          ) &&
-          bazarrConfigMeetsExpectedSessionGen(preCheckYaml, bazarrRestartExpectedSessionGen));
-      let preCheckGenPromoted = false;
-      if (credentialsStillMatch && preCheckYaml !== null) {
-        const promotedPreCheckGen = accumulateBazarrSessionGenFromYaml(
-          bazarrSessionGen,
-          preCheckYaml,
-        );
-        if (promotedPreCheckGen > bazarrSessionGen) {
-          bazarrSessionGen = promotedPreCheckGen;
-          preCheckGenPromoted = true;
-          if (writtenBazarrAuthType !== null) {
-            bazarrRestartExpectedSessionGen = promotedPreCheckGen;
-          }
-        }
-      }
+          ));
       if (alreadyRestartedAfterWrite && credentialsStillMatch) {
         log.info("bazarr-restart", "bazarr started after config write; skipping redundant restart");
-        if (bazarrRestartPending || preCheckGenPromoted) {
+        const diskGen =
+          preCheckYaml !== null ? readExistingBazarrSessionGeneration(preCheckYaml) : undefined;
+        if (diskGen !== undefined && diskGen > bazarrSessionGen) bazarrSessionGen = diskGen;
+        if (bazarrRestartPending) {
           bazarrRestartPending = false;
           bazarrRestartExpectedAuthType = undefined;
-          bazarrRestartExpectedSessionGen = undefined;
           persistSnapshotState();
         }
       } else if (
@@ -1720,20 +1437,13 @@ export async function runInstall(
           if (writtenBazarrAuthType !== undefined) {
             bazarrRestartExpectedAuthType = writtenBazarrAuthType;
           }
-          if (writtenBazarrAuthType !== null && bazarrSessionGen > 0n) {
-            bazarrRestartExpectedSessionGen = bazarrSessionGen;
-          }
-          persistSnapshotState();
-        } else if (preCheckGenPromoted) {
           persistSnapshotState();
         }
         if (!startedAtKnown) {
           await waitBrieflyForBazarrPing(d.bazarrPingWaitMs);
         }
-        // Guard against a background Bazarr+ settings flush overwriting our
-        // Step 7 credentials during a slow pull/up window: reserve the next
-        // session_generation durably, re-apply config.yaml immediately before
-        // restart if credentials no longer match, and verify again after restart.
+        // Re-apply config.yaml immediately before restart if a background
+        // Bazarr+ settings flush overwrote Step 7 credentials during pull/up.
         if (bazarrConfigWritten && lastBazarrWriteOpts && lastBazarrMergeOpts) {
           const preRestartYaml = readRegularFileNoFollow(installDir, bazarrConfigPathForRestart);
           if (
@@ -1743,14 +1453,10 @@ export async function runInstall(
               bazarrHash,
               writtenBazarrAuthType,
               state.admin.username,
-            ) ||
-            !bazarrConfigMeetsExpectedSessionGen(preRestartYaml, bazarrRestartExpectedSessionGen)
+            )
           ) {
             const preRestartDiskAuthType =
               preRestartYaml !== null ? readExistingBazarrAuthType(preRestartYaml) : undefined;
-            // Never silently downgrade an enabled auth mode back to `null`, and
-            // fail closed early if an invalid/unexpected auth.type appeared on
-            // disk while pending restart expected `auth.type: null`.
             if (
               writtenBazarrAuthType === null &&
               preRestartYaml !== null &&
@@ -1771,34 +1477,19 @@ export async function runInstall(
                   `and re-run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
               );
             }
-            // Deliberately fold any higher on-disk generation even after
-            // credential verification failed so the reapply advances strictly
-            // past anything Bazarr+ may have already issued.
-            bazarrSessionGen = accumulateBazarrSessionGenFromYaml(bazarrSessionGen, preRestartYaml);
-            const reapplyEpoch = BigInt(Math.max(Math.floor(d.now() / 1000), 1));
-            const reapplyGen =
-              bazarrSessionGen + 1n > reapplyEpoch ? bazarrSessionGen + 1n : reapplyEpoch;
-            const reapplyWillRecreate =
-              preRestartYaml === null || isEmptyBazarrYaml(preRestartYaml);
-            const effectiveReapplyGen =
-              writtenBazarrAuthType !== null || reapplyWillRecreate ? reapplyGen : bazarrSessionGen;
-            assertRepresentableSessionGeneration(
-              effectiveReapplyGen,
-              installDir,
-              "reserved for restart recovery",
-            );
-            if (effectiveReapplyGen > bazarrSessionGen) {
-              bazarrSessionGen = effectiveReapplyGen;
-            }
-            if (writtenBazarrAuthType !== null) {
-              bazarrRestartExpectedSessionGen = effectiveReapplyGen;
+            const preRestartDiskGen =
+              preRestartYaml !== null ? (readExistingBazarrSessionGeneration(preRestartYaml) ?? 0) : 0;
+            const reapplyEpoch = Math.max(Math.floor(d.now() / 1000), 1);
+            const reapplyGen = Math.max(bazarrSessionGen + 1, preRestartDiskGen + 1, reapplyEpoch);
+            if (writtenBazarrAuthType !== null || preRestartYaml === null || isEmptyBazarrYaml(preRestartYaml)) {
+              bazarrSessionGen = Math.max(bazarrSessionGen, reapplyGen);
             }
             persistSnapshotState();
-            const reapplyRes = d.writeBazarrConfigFn(
+            writeBazarrConfigFile(
               bazarrConfigPathForRestart,
               {
                 ...lastBazarrWriteOpts,
-                sessionGeneration: effectiveReapplyGen,
+                sessionGeneration: bazarrSessionGen,
               },
               state.puid,
               state.pgid,
@@ -1810,68 +1501,6 @@ export async function runInstall(
               },
               installDir,
             );
-            // Promote the validated generation emitted by the writer BEFORE
-            // readback so a concurrent replacement between write and readback
-            // cannot lower the durable high-water mark or restart threshold.
-            let reapplyPromoted = false;
-            if (
-              reapplyRes.sessionGeneration !== undefined &&
-              reapplyRes.sessionGeneration > bazarrSessionGen
-            ) {
-              bazarrSessionGen = reapplyRes.sessionGeneration;
-              reapplyPromoted = true;
-            }
-            if (
-              writtenBazarrAuthType !== null &&
-              bazarrSessionGen > (bazarrRestartExpectedSessionGen ?? 0n)
-            ) {
-              bazarrRestartExpectedSessionGen = bazarrSessionGen;
-              reapplyPromoted = true;
-            }
-            if (reapplyPromoted) {
-              persistSnapshotState();
-            }
-            const reappliedYaml = readRegularFileNoFollow(installDir, bazarrConfigPathForRestart);
-            const promotedReappliedGen = accumulateBazarrSessionGenFromYaml(
-              bazarrSessionGen,
-              reappliedYaml,
-            );
-            if (promotedReappliedGen > bazarrSessionGen) {
-              bazarrSessionGen = promotedReappliedGen;
-              if (writtenBazarrAuthType !== null) {
-                bazarrRestartExpectedSessionGen = promotedReappliedGen;
-              }
-              persistSnapshotState();
-            }
-            if (
-              reappliedYaml === null ||
-              !bazarrConfigMatchesPasswordHash(
-                reappliedYaml,
-                bazarrHash,
-                writtenBazarrAuthType,
-                state.admin.username,
-              ) ||
-              !bazarrConfigMeetsExpectedSessionGen(reappliedYaml, bazarrRestartExpectedSessionGen)
-            ) {
-              throw new Error(
-                "Bazarr+ config.yaml credentials or session_generation could not be reapplied before restart; re-run install --resume to retry",
-              );
-            }
-          } else {
-            // Promote any higher verified on-disk generation observed right
-            // before restart so a mid-restart flush rollback is rejected and
-            // never loses the higher high-water mark.
-            const promotedPreRestartGen = accumulateBazarrSessionGenFromYaml(
-              bazarrSessionGen,
-              preRestartYaml,
-            );
-            if (promotedPreRestartGen > bazarrSessionGen) {
-              bazarrSessionGen = promotedPreRestartGen;
-              if (writtenBazarrAuthType !== null) {
-                bazarrRestartExpectedSessionGen = promotedPreRestartGen;
-              }
-              persistSnapshotState();
-            }
           }
         }
         const restart = await d.execFn(
@@ -1890,21 +1519,19 @@ export async function runInstall(
               bazarrHash,
               writtenBazarrAuthType,
               state.admin.username,
-            ) ||
-            !bazarrConfigMeetsExpectedSessionGen(postRestartYaml, bazarrRestartExpectedSessionGen)
+            )
           ) {
             throw new Error(
               "Bazarr+ config.yaml credentials were overwritten during restart; re-run install --resume to retry",
             );
           }
-          bazarrSessionGen = accumulateBazarrSessionGenFromYaml(
-            bazarrSessionGen,
-            postRestartYaml,
-          );
+          const postGen = readExistingBazarrSessionGeneration(postRestartYaml);
+          if (postGen !== undefined && postGen > bazarrSessionGen) {
+            bazarrSessionGen = postGen;
+          }
         }
         bazarrRestartPending = false;
         bazarrRestartExpectedAuthType = undefined;
-        bazarrRestartExpectedSessionGen = undefined;
         persistSnapshotState();
       }
     }
@@ -2253,7 +1880,6 @@ export async function runInstall(
       caddy_recreate_pending: _prevCaddyPending,
       bazarr_restart_pending: _prevBazarrRestartPending,
       bazarr_restart_expected_auth_type: _prevBazarrRestartAuthType,
-      bazarr_restart_expected_session_generation: _prevBazarrRestartGen,
       bazarr_session_generation: _prevBazarrSessionGen,
       ...baseState
     } = effectiveState;
@@ -2266,16 +1892,7 @@ export async function runInstall(
       ...(bazarrRestartPending && bazarrRestartExpectedAuthType !== undefined
         ? { bazarr_restart_expected_auth_type: bazarrRestartExpectedAuthType }
         : {}),
-      ...(bazarrRestartPending && bazarrRestartExpectedSessionGen !== undefined
-        ? {
-            bazarr_restart_expected_session_generation: serializeSessionGen(
-              bazarrRestartExpectedSessionGen,
-            ),
-          }
-        : {}),
-      ...(bazarrSessionGen > 0n
-        ? { bazarr_session_generation: serializeSessionGen(bazarrSessionGen) }
-        : {}),
+      ...(bazarrSessionGen > 0 ? { bazarr_session_generation: bazarrSessionGen } : {}),
       ...(legacyConfirmPending ? { bazarr_legacy_translator_confirm_pending: true } : {}),
       ...(legacyConfirmPending && legacyRemovedAtIso
         ? { bazarr_legacy_translator_removed_at: legacyRemovedAtIso }

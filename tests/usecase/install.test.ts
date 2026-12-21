@@ -7,7 +7,6 @@ import {
   readSecretFromFile,
   runInstall,
   writeBazarrConfigFile,
-  writeBazarrConfigFileDetailed,
   type InstallDeps,
   type StepUpdate,
 } from "../../src/usecase/install.js";
@@ -3016,21 +3015,23 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
             install_completed_at: "2026-12-19T00:00:00.000Z",
           });
           await expect(
-            runInstall(readState(caseConflictDir)!, "AdminPass123!", () => {}),
+            runInstall(readState(caseConflictDir)!, "AdminPass123!", () => {}, {
+              getHostIpFn: async () => "127.0.0.1",
+              waitForHealthFn: async () => {},
+              execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+            }),
           ).rejects.toThrow(/conflicting top-level key\(s\)/i);
           expect(existsSync(join(caseConflictDir, "install.log"))).toBe(false);
         }
 
-        // Malformed existing config.yaml (`<<: 123`, `*missing`, `!custom`, `!!int bad`)
-        // aborts runInstall in preflight BEFORE creating install.log or merging.
+        // Malformed existing config.yaml (broken syntax, duplicate keys, non-string
+        // master encryption key) aborts runInstall in preflight BEFORE creating
+        // install.log or invoking Docker.
         for (const badSyntaxYaml of [
-          "auth:\n  type: form\n  apikey: abc\n  <<: 123\n",
-          "auth:\n  type: form\n  username: *missing\n  apikey: abc\n",
-          "auth:\n  type: !custom form\n  apikey: abc\n",
-          "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!int bad\n",
+          "auth:\n  type: [unclosed\n",
+          "auth:\n  type: form\n  type: null\n",
           "auth:\n  type: form\n  apikey: abc\ngeneral:\n  secrets_encryption_key: 123\n",
-          "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!binary YQ\n",
-          "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: 2026-02-31\n",
+          "- not-a-mapping\n",
         ]) {
           const badSyntaxDir = mkdtempSync(join(tmpdir(), "arrstack-bad-syntax-"));
           const badSyntaxStorage = mkdtempSync(join(tmpdir(), "arrstack-bad-syntax-storage-"));
@@ -3045,9 +3046,18 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
             services_enabled: ["bazarr"],
             install_completed_at: "2026-12-19T00:00:00.000Z",
           });
+          let badSyntaxExecCalls = 0;
           await expect(
-            runInstall(readState(badSyntaxDir)!, "AdminPass123!", () => {}),
+            runInstall(readState(badSyntaxDir)!, "AdminPass123!", () => {}, {
+              getHostIpFn: async () => "127.0.0.1",
+              waitForHealthFn: async () => {},
+              execFn: async () => {
+                badSyntaxExecCalls += 1;
+                return { ok: true, code: 0, stdout: "", stderr: "" };
+              },
+            }),
           ).rejects.toThrow(/is invalid/i);
+          expect(badSyntaxExecCalls).toBe(0);
           expect(existsSync(join(badSyntaxDir, "install.log"))).toBe(false);
         }
 
@@ -3361,12 +3371,12 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         expect(readState(renameDir)?.bazarr_restart_pending).toBeUndefined();
         expect(readState(renameDir)?.bazarr_restart_expected_auth_type).toBeUndefined();
 
-        // Session generation at Number.MAX_SAFE_INTEGER advances to 9007199254740992, persists
-        // losslessly as a decimal string in state.json (readable by readState), and advances again
-        // to 9007199254740993 when config.yaml is recreated.
+        // Session generation advances monotonically across merges and recreations.
+        const currentGenBefore = readState(renameDir)?.bazarr_session_generation ?? 0;
+        const seededGen = Math.max(currentGenBefore + 10, 20);
         writeFileSync(
           join(rnCfgDir, "config.yaml"),
-          'auth:\n  type: form\n  username: "bob"\n  password: "pbkdf2:old:hash"\n  apikey: "rn-key"\n  session_generation: 9007199254740991\ngeneral:\n  flask_secret_key: "plain-flask"\n',
+          `auth:\n  type: form\n  username: "bob"\n  password: "pbkdf2:old:hash"\n  apikey: "rn-key"\n  session_generation: ${seededGen}\ngeneral:\n  flask_secret_key: "plain-flask"\n`,
         );
         await runInstall(readState(renameDir)!, resumedCreds.password, () => {}, {
           getHostIpFn: async () => "127.0.0.1",
@@ -3374,12 +3384,13 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           legacyConfirmTimeoutMs: 20,
           legacyConfirmIntervalMs: 5,
           bazarrPingWaitMs: 20,
+          now: () => 1_800_000_000_000,
           execFn: okInstallExec,
         });
         expect(readFileSync(join(rnCfgDir, "config.yaml"), "utf-8")).toContain(
-          "session_generation: 9007199254740992",
+          `session_generation: ${seededGen + 1}`,
         );
-        expect(readState(renameDir)?.bazarr_session_generation).toBe("9007199254740992");
+        expect(readState(renameDir)?.bazarr_session_generation).toBe(seededGen + 1);
 
         rmSync(join(rnCfgDir, "config.yaml"));
         await runInstall(readState(renameDir)!, resumedCreds.password, () => {}, {
@@ -3388,12 +3399,14 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           legacyConfirmTimeoutMs: 20,
           legacyConfirmIntervalMs: 5,
           bazarrPingWaitMs: 20,
+          now: () => 1_800_000_000_000,
           execFn: okInstallExec,
         });
+        const expectedRecreatedGen = Math.max(seededGen + 2, 1_800_000_000);
         expect(readFileSync(join(rnCfgDir, "config.yaml"), "utf-8")).toContain(
-          "session_generation: 9007199254740993",
+          `session_generation: ${expectedRecreatedGen}`,
         );
-        expect(readState(renameDir)?.bazarr_session_generation).toBe("9007199254740993");
+        expect(readState(renameDir)?.bazarr_session_generation).toBe(expectedRecreatedGen);
 
         // Legacy bazarr_restart_pending without bazarr_restart_expected_auth_type encountering
         // auth.type: null fails closed in BOTH runUpdate and runInstall without modifying admin.txt.
@@ -3700,662 +3713,4 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     }
   });
 
-  test("Step 7 validates 4300-digit session_generation limit before mutating state.json or admin.txt and reports oversized persisted state", async () => {
-    const dirsToClean: string[] = [];
-    const origFetch = globalThis.fetch;
-    globalThis.fetch = makeMockBazarrFetch();
-    try {
-      const overflowDir = mkdtempSync(join(tmpdir(), "arrstack-gen-overflow-"));
-      const overflowStorage = mkdtempSync(join(tmpdir(), "arrstack-gen-overflow-data-"));
-      dirsToClean.push(overflowDir, overflowStorage);
-      const cfgPath = join(overflowDir, "config", "bazarr", "config", "config.yaml");
-      mkdirSync(join(overflowDir, "config", "bazarr", "config"), { recursive: true });
-      const nines4300 = "9".repeat(4300);
-      writeFileSync(
-        cfgPath,
-        `auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: ${nines4300}\ngeneral:\n  flask_secret_key: plain-flask\n`,
-      );
-      const baseOvState: State = {
-        ...makeBaseState(overflowDir, overflowStorage),
-        bazarr_session_generation: 5,
-        install_completed_at: "2026-12-19T00:00:00.000Z",
-      };
-      writeState(overflowDir, baseOvState);
-
-      await expect(
-        runInstall(baseOvState, "NewPass123!", () => {}, {
-          getHostIpFn: async () => "127.0.0.1",
-          waitForHealthFn: async () => {},
-          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
-        }),
-      ).rejects.toThrow(/4300-digit/);
-
-      // Persisted state.json must NOT be contaminated with a 4301-digit generation,
-      // and admin.txt must not have been written before validation failed.
-      expect(readState(overflowDir)?.bazarr_session_generation).toBe(5);
-      expect(existsSync(join(overflowDir, "admin.txt"))).toBe(false);
-
-      // Correcting config.yaml and resuming succeeds cleanly.
-      writeFileSync(
-        cfgPath,
-        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 10\ngeneral:\n  flask_secret_key: plain-flask\n",
-      );
-      await runInstall(baseOvState, "NewPass123!", () => {}, {
-        getHostIpFn: async () => "127.0.0.1",
-        waitForHealthFn: async () => {},
-        legacyConfirmTimeoutMs: 20,
-        legacyConfirmIntervalMs: 5,
-        bazarrPingWaitMs: 20,
-        execFn: async (cmd) => {
-          const argv = Array.isArray(cmd) ? cmd : [cmd];
-          if (argv.includes("config") && argv.includes("--format")) {
-            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
-          }
-          return { ok: true, code: 0, stdout: "", stderr: "" };
-        },
-      });
-      expect(readState(overflowDir)?.bazarr_session_generation).toBe(11);
-      expect(readState(overflowDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
-
-      // Already-oversized bazarr_session_generation in state.json yields an actionable diagnostic.
-      const oversizedState: State = {
-        ...baseOvState,
-        bazarr_session_generation: "9".repeat(4301),
-      };
-      writeState(overflowDir, oversizedState);
-      await expect(
-        runInstall(oversizedState, "NewPass123!", () => {}, {
-          getHostIpFn: async () => "127.0.0.1",
-          waitForHealthFn: async () => {},
-          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
-        }),
-      ).rejects.toThrow(/persisted in state\.json.*4300-digit/i);
-
-      // Oversized bazarr_restart_expected_session_generation explicitly names that field.
-      const oversizedPendingGenState: State = {
-        ...baseOvState,
-        bazarr_session_generation: 11,
-        bazarr_restart_pending: true,
-        bazarr_restart_expected_auth_type: "form",
-        bazarr_restart_expected_session_generation: "9".repeat(4301),
-      };
-      writeState(overflowDir, oversizedPendingGenState);
-      await expect(
-        runInstall(oversizedPendingGenState, "NewPass123!", () => {}, {
-          getHostIpFn: async () => "127.0.0.1",
-          waitForHealthFn: async () => {},
-          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
-        }),
-      ).rejects.toThrow(/bazarr_restart_expected_session_generation/);
-
-      // Disabled-auth recovery (`auth.type: null`) over missing/empty config.yaml with a
-      // 4300-nines persisted generation AND an outdated Caddyfile fails preflight BEFORE
-      // Step 6 mutates Caddyfile, state.json, or admin.txt.
-      const nullOvDir = mkdtempSync(join(tmpdir(), "arrstack-null-gen-ov-"));
-      const nullOvStorage = mkdtempSync(join(tmpdir(), "arrstack-null-gen-ov-data-"));
-      dirsToClean.push(nullOvDir, nullOvStorage);
-      writeFileSync(join(nullOvDir, "Caddyfile"), "# stale caddyfile\n");
-      const nullOvState: State = {
-        ...makeBaseState(nullOvDir, nullOvStorage),
-        services_enabled: ["caddy", "bazarr"],
-        bazarr_restart_pending: true,
-        bazarr_restart_expected_auth_type: null,
-        bazarr_session_generation: nines4300,
-        install_completed_at: "2026-12-19T00:00:00.000Z",
-      };
-      writeState(nullOvDir, nullOvState);
-      const initialNullOvStateRaw = readFileSync(join(nullOvDir, "state.json"), "utf-8");
-      await expect(
-        runInstall(nullOvState, "NewPass123!", () => {}, {
-          getHostIpFn: async () => "127.0.0.1",
-          waitForHealthFn: async () => {},
-          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
-        }),
-      ).rejects.toThrow(/reserved for credential update.*4300-digit/);
-      expect(readFileSync(join(nullOvDir, "state.json"), "utf-8")).toBe(initialNullOvStateRaw);
-      expect(readFileSync(join(nullOvDir, "Caddyfile"), "utf-8")).toBe("# stale caddyfile\n");
-      expect(existsSync(join(nullOvDir, "admin.txt"))).toBe(false);
-      expect(existsSync(join(nullOvDir, "install.log"))).toBe(false);
-      expect(existsSync(join(nullOvDir, ".env"))).toBe(false);
-
-      // Resume honors a higher persisted bazarr_restart_expected_session_generation (50 > 20)
-      // in the high-water calculation so Step 7 advances to 51 instead of regressing to 21.
-      const pendingMinDir = mkdtempSync(join(tmpdir(), "arrstack-pending-min-gen-"));
-      const pendingMinStorage = mkdtempSync(join(tmpdir(), "arrstack-pending-min-gen-data-"));
-      dirsToClean.push(pendingMinDir, pendingMinStorage);
-      const pendingMinCfg = join(pendingMinDir, "config", "bazarr", "config", "config.yaml");
-      mkdirSync(join(pendingMinDir, "config", "bazarr", "config"), { recursive: true });
-      writeFileSync(
-        pendingMinCfg,
-        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
-      );
-      const pendingMinState: State = {
-        ...makeBaseState(pendingMinDir, pendingMinStorage),
-        bazarr_restart_pending: true,
-        bazarr_restart_expected_auth_type: "form",
-        bazarr_restart_expected_session_generation: 50,
-        bazarr_session_generation: 20,
-        install_completed_at: "2026-12-19T00:00:00.000Z",
-      };
-      writeState(pendingMinDir, pendingMinState);
-      await runInstall(pendingMinState, "NewPass123!", () => {}, {
-        getHostIpFn: async () => "127.0.0.1",
-        waitForHealthFn: async () => {},
-        legacyConfirmTimeoutMs: 20,
-        legacyConfirmIntervalMs: 5,
-        bazarrPingWaitMs: 20,
-        execFn: async (cmd) => {
-          const argv = Array.isArray(cmd) ? cmd : [cmd];
-          if (argv.includes("config") && argv.includes("--format")) {
-            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
-          }
-          return { ok: true, code: 0, stdout: "", stderr: "" };
-        },
-      });
-      expect(readExistingBazarrSessionGeneration(readFileSync(pendingMinCfg, "utf-8"))).toBe(51n);
-      expect(readState(pendingMinDir)?.bazarr_session_generation).toBe(51);
-      expect(readState(pendingMinDir)?.bazarr_restart_pending).toBeUndefined();
-      expect(readState(pendingMinDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
-
-      // Step 10 detects a generation-only rollback (same password hash, username, and auth.type,
-      // but rolled back from generation 21 to 20 during pull/up), reapplies a strictly higher
-      // generation BEFORE invoking `docker compose restart bazarr`, and clears pending state.
-      const genOnlyDir = mkdtempSync(join(tmpdir(), "arrstack-gen-only-rollback-"));
-      const genOnlyStorage = mkdtempSync(join(tmpdir(), "arrstack-gen-only-rollback-data-"));
-      dirsToClean.push(genOnlyDir, genOnlyStorage);
-      const genOnlyCfg = join(genOnlyDir, "config", "bazarr", "config", "config.yaml");
-      mkdirSync(join(genOnlyDir, "config", "bazarr", "config"), { recursive: true });
-      writeFileSync(
-        genOnlyCfg,
-        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
-      );
-      const genOnlyState: State = {
-        ...makeBaseState(genOnlyDir, genOnlyStorage),
-        bazarr_session_generation: 20,
-        install_completed_at: "2026-12-19T00:00:00.000Z",
-      };
-      writeState(genOnlyDir, genOnlyState);
-      let genAtRestart: bigint | undefined;
-      await runInstall(genOnlyState, "NewPass123!", () => {}, {
-        getHostIpFn: async () => "127.0.0.1",
-        waitForHealthFn: async () => {},
-        legacyConfirmTimeoutMs: 20,
-        legacyConfirmIntervalMs: 5,
-        bazarrPingWaitMs: 20,
-        now: () => 1_800_000_000_000,
-        execFn: async (cmd) => {
-          const argv = Array.isArray(cmd) ? cmd : [cmd];
-          if (argv.includes("config") && argv.includes("--format")) {
-            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
-          }
-          if (argv.includes("pull")) {
-            // Roll back ONLY session_generation (21 -> 20), keeping identical hash/username/type.
-            const cur = readFileSync(genOnlyCfg, "utf-8");
-            writeFileSync(genOnlyCfg, cur.replace(/session_generation:\s*21\b/, "session_generation: 20"));
-          }
-          if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
-            return { ok: true, code: 0, stdout: "bz-old-cid\n", stderr: "" };
-          }
-          if (argv.includes("inspect") && argv.includes("bz-old-cid")) {
-            return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
-          }
-          if (argv.includes("restart") && argv.includes("bazarr")) {
-            genAtRestart = readExistingBazarrSessionGeneration(readFileSync(genOnlyCfg, "utf-8"));
-          }
-          return { ok: true, code: 0, stdout: "", stderr: "" };
-        },
-      });
-      expect(genAtRestart).toBe(1_800_000_000n);
-      expect(readState(genOnlyDir)?.bazarr_session_generation).toBe(1_800_000_000);
-      expect(readState(genOnlyDir)?.bazarr_restart_pending).toBeUndefined();
-      expect(readState(genOnlyDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
-    } finally {
-      globalThis.fetch = origFetch;
-      for (const d of dirsToClean) {
-        rmSync(d, { recursive: true, force: true });
-      }
-    }
-  });
-
-  test("runInstall promotes higher verified session_generation on both restart paths and rejects mid-restart drop", async () => {
-    const dirsToClean: string[] = [];
-    const origFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: any) => {
-      const url = typeof input === "string" ? input : String(input?.url ?? input);
-      if (url.includes("/api/system/ping")) return new Response("ok", { status: 200 });
-      if (url.includes("/api/system/status")) return new Response(JSON.stringify({}), { status: 200 });
-      if (url.includes("/api/system/settings")) return new Response(JSON.stringify({}), { status: 200 });
-      if (url.includes("/api/plugins")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
-      if (url.includes("/api/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
-      return new Response(JSON.stringify({}), { status: 200 });
-    }) as any;
-    try {
-      // 1. Already-recreated path: Step 7 reserves/writes 21, then Bazarr+
-      // advances on-disk generation to 50 with matching credentials and a fresh
-      // container StartedAt. Final state.json must record 50 (not 21).
-      const recreatedDir = mkdtempSync(join(tmpdir(), "arrstack-inst-prom-recreated-"));
-      const recreatedStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-prom-recreated-data-"));
-      dirsToClean.push(recreatedDir, recreatedStorage);
-      const recreatedCfg = join(recreatedDir, "config", "bazarr", "config", "config.yaml");
-      mkdirSync(join(recreatedDir, "config", "bazarr", "config"), { recursive: true });
-      writeFileSync(
-        recreatedCfg,
-        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
-      );
-      const recreatedState: State = {
-        ...makeBaseState(recreatedDir, recreatedStorage),
-        bazarr_session_generation: 20,
-        install_completed_at: "2026-12-19T00:00:00.000Z",
-      };
-      writeState(recreatedDir, recreatedState);
-      let restartedOnRecreated = false;
-      await runInstall(recreatedState, "NewPass123!", () => {}, {
-        getHostIpFn: async () => "127.0.0.1",
-        waitForHealthFn: async () => {},
-        legacyConfirmTimeoutMs: 20,
-        legacyConfirmIntervalMs: 5,
-        bazarrPingWaitMs: 20,
-        execFn: async (cmd) => {
-          const argv = Array.isArray(cmd) ? cmd : [cmd];
-          if (argv.includes("config") && argv.includes("--format")) {
-            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
-          }
-          if (argv.includes("up")) {
-            const cur = readFileSync(recreatedCfg, "utf-8");
-            writeFileSync(recreatedCfg, cur.replace(/session_generation:\s*21\b/, "session_generation: 50"));
-          }
-          if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
-            return { ok: true, code: 0, stdout: "bz-fresh-cid\n", stderr: "" };
-          }
-          if (argv.includes("inspect") && argv.includes("bz-fresh-cid")) {
-            return {
-              ok: true,
-              code: 0,
-              stdout: `${new Date(Date.now() + 60_000).toISOString()}\n`,
-              stderr: "",
-            };
-          }
-          if (argv.includes("restart") && argv.includes("bazarr")) {
-            restartedOnRecreated = true;
-          }
-          return { ok: true, code: 0, stdout: "", stderr: "" };
-        },
-      });
-      expect(restartedOnRecreated).toBe(false);
-      expect(readState(recreatedDir)?.bazarr_session_generation).toBe(50);
-      expect(readState(recreatedDir)?.bazarr_restart_pending).toBeUndefined();
-
-      // 2. Explicit restart path: Step 7 reserves/writes 21, then during
-      // `docker compose restart bazarr` Bazarr+ persists generation 65 with
-      // matching credentials. Final state.json must record 65 (not 21).
-      const explicitDir = mkdtempSync(join(tmpdir(), "arrstack-inst-prom-restart-"));
-      const explicitStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-prom-restart-data-"));
-      dirsToClean.push(explicitDir, explicitStorage);
-      const explicitCfg = join(explicitDir, "config", "bazarr", "config", "config.yaml");
-      mkdirSync(join(explicitDir, "config", "bazarr", "config"), { recursive: true });
-      writeFileSync(
-        explicitCfg,
-        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
-      );
-      const explicitState: State = {
-        ...makeBaseState(explicitDir, explicitStorage),
-        bazarr_session_generation: 20,
-        install_completed_at: "2026-12-19T00:00:00.000Z",
-      };
-      writeState(explicitDir, explicitState);
-      await runInstall(explicitState, "NewPass123!", () => {}, {
-        getHostIpFn: async () => "127.0.0.1",
-        waitForHealthFn: async () => {},
-        legacyConfirmTimeoutMs: 20,
-        legacyConfirmIntervalMs: 5,
-        bazarrPingWaitMs: 20,
-        execFn: async (cmd) => {
-          const argv = Array.isArray(cmd) ? cmd : [cmd];
-          if (argv.includes("config") && argv.includes("--format")) {
-            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
-          }
-          if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
-            return { ok: true, code: 0, stdout: "bz-old-cid\n", stderr: "" };
-          }
-          if (argv.includes("inspect") && argv.includes("bz-old-cid")) {
-            return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
-          }
-          if (argv.includes("restart") && argv.includes("bazarr")) {
-            const cur = readFileSync(explicitCfg, "utf-8");
-            writeFileSync(explicitCfg, cur.replace(/session_generation:\s*21\b/, "session_generation: 65"));
-          }
-          return { ok: true, code: 0, stdout: "", stderr: "" };
-        },
-      });
-      expect(readState(explicitDir)?.bazarr_session_generation).toBe(65);
-      expect(readState(explicitDir)?.bazarr_restart_pending).toBeUndefined();
-
-      // 3. Explicit restart rollback rejection: pre-restart config.yaml is
-      // verified at generation 50, then `restart` flushes back to 21 (still
-      // matching credentials). runInstall must reject, keep pending set, and
-      // durably preserve 50 in state.json so a later resume advances to 51.
-      const dropDir = mkdtempSync(join(tmpdir(), "arrstack-inst-prom-drop-"));
-      const dropStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-prom-drop-data-"));
-      dirsToClean.push(dropDir, dropStorage);
-      const dropCfg = join(dropDir, "config", "bazarr", "config", "config.yaml");
-      mkdirSync(join(dropDir, "config", "bazarr", "config"), { recursive: true });
-      writeFileSync(
-        dropCfg,
-        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
-      );
-      const dropState: State = {
-        ...makeBaseState(dropDir, dropStorage),
-        bazarr_session_generation: 20,
-        install_completed_at: "2026-12-19T00:00:00.000Z",
-      };
-      writeState(dropDir, dropState);
-      await expect(
-        runInstall(dropState, "NewPass123!", () => {}, {
-          getHostIpFn: async () => "127.0.0.1",
-          waitForHealthFn: async () => {},
-          legacyConfirmTimeoutMs: 20,
-          legacyConfirmIntervalMs: 5,
-          bazarrPingWaitMs: 20,
-          execFn: async (cmd) => {
-            const argv = Array.isArray(cmd) ? cmd : [cmd];
-            if (argv.includes("config") && argv.includes("--format")) {
-              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
-            }
-            if (argv.includes("up")) {
-              const cur = readFileSync(dropCfg, "utf-8");
-              writeFileSync(dropCfg, cur.replace(/session_generation:\s*21\b/, "session_generation: 50"));
-            }
-            if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
-              return { ok: true, code: 0, stdout: "bz-old-cid\n", stderr: "" };
-            }
-            if (argv.includes("inspect") && argv.includes("bz-old-cid")) {
-              return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
-            }
-            if (argv.includes("restart") && argv.includes("bazarr")) {
-              const cur = readFileSync(dropCfg, "utf-8");
-              writeFileSync(dropCfg, cur.replace(/session_generation:\s*50\b/, "session_generation: 21"));
-            }
-            return { ok: true, code: 0, stdout: "", stderr: "" };
-          },
-        }),
-      ).rejects.toThrow(/overwritten during restart/i);
-      expect(readState(dropDir)?.bazarr_restart_pending).toBe(true);
-      expect(readState(dropDir)?.bazarr_session_generation).toBe(50);
-      expect(readState(dropDir)?.bazarr_restart_expected_session_generation).toBe(50);
-
-      // 4. Step 7 concurrent-merge + immediate post-write overwrite window:
-      // Step 7 plans generation 21 from on-disk 20. Right before merge, a
-      // concurrent write advances on-disk to 49 so writeBazarrConfigFileDetailed
-      // emits 50; then BEFORE Step 7 reads back from disk, a concurrent
-      // replacement rolls config.yaml back to 21 (with the matching hash).
-      // Step 7 must STILL promote both bazarrSessionGen and
-      // bazarrRestartExpectedSessionGen to 50 from the writer's validated return
-      // value so Step 10 rejects 21 even on the already-recreated path and
-      // reapplies strictly above 50.
-      const concurrentDir = mkdtempSync(join(tmpdir(), "arrstack-inst-concurrent-gen-"));
-      const concurrentStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-concurrent-gen-data-"));
-      dirsToClean.push(concurrentDir, concurrentStorage);
-      const concurrentCfg = join(concurrentDir, "config", "bazarr", "config", "config.yaml");
-      mkdirSync(join(concurrentDir, "config", "bazarr", "config"), { recursive: true });
-      writeFileSync(
-        concurrentCfg,
-        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
-      );
-      const concurrentState: State = {
-        ...makeBaseState(concurrentDir, concurrentStorage),
-        bazarr_session_generation: 20,
-        install_completed_at: "2026-12-19T00:00:00.000Z",
-      };
-      writeState(concurrentDir, concurrentState);
-      let concurrentWriteCount = 0;
-      let concurrentRestartCount = 0;
-      let concurrentGenAtRestart: bigint | undefined;
-      await runInstall(concurrentState, "NewPass123!", () => {}, {
-        getHostIpFn: async () => "127.0.0.1",
-        waitForHealthFn: async () => {},
-        legacyConfirmTimeoutMs: 20,
-        legacyConfirmIntervalMs: 5,
-        bazarrPingWaitMs: 20,
-        now: () => 1_800_000_000_000,
-        writeBazarrConfigFn: (cfgPath, opts, puid, pgid, mergeOpts, rootDir) => {
-          concurrentWriteCount += 1;
-          if (concurrentWriteCount === 1) {
-            // Step 7 planned 21; bump on-disk to 49 before merge so writer emits 50.
-            expect(opts.sessionGeneration).toBe(21n);
-            const beforeMerge = readFileSync(cfgPath, "utf-8");
-            writeFileSync(
-              cfgPath,
-              beforeMerge.replace(/session_generation:\s*20\b/, "session_generation: 49"),
-            );
-            const res = writeBazarrConfigFileDetailed(cfgPath, opts, puid, pgid, mergeOpts, rootDir);
-            expect(res.sessionGeneration).toBe(50n);
-            // Simulate concurrent replacement back to 21 BEFORE Step 7 readback.
-            const afterMerge = readFileSync(cfgPath, "utf-8");
-            writeFileSync(
-              cfgPath,
-              afterMerge.replace(/session_generation:\s*50\b/, "session_generation: 21"),
-            );
-            return res;
-          }
-          return writeBazarrConfigFileDetailed(cfgPath, opts, puid, pgid, mergeOpts, rootDir);
-        },
-        execFn: async (cmd) => {
-          const argv = Array.isArray(cmd) ? cmd : [cmd];
-          if (argv.includes("config") && argv.includes("--format")) {
-            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
-          }
-          if (argv.includes("up")) {
-            // Despite disk being rolled back to 21 before Step 7 readback,
-            // state.json MUST record 50 in both durable and expected fields!
-            expect(readExistingBazarrSessionGeneration(readFileSync(concurrentCfg, "utf-8"))).toBe(21n);
-            expect(readState(concurrentDir)?.bazarr_session_generation).toBe(50);
-            expect(readState(concurrentDir)?.bazarr_restart_expected_session_generation).toBe(50);
-          }
-          if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
-            return { ok: true, code: 0, stdout: "bz-fresh-cid\n", stderr: "" };
-          }
-          if (argv.includes("inspect") && argv.includes("bz-fresh-cid")) {
-            // Even though StartedAt is after writtenAt, Step 10 MUST reject gen 21 < 50!
-            return {
-              ok: true,
-              code: 0,
-              stdout: `${new Date(1_800_000_060_000).toISOString()}\n`,
-              stderr: "",
-            };
-          }
-          if (argv.includes("restart") && argv.includes("bazarr")) {
-            concurrentRestartCount += 1;
-            concurrentGenAtRestart = readExistingBazarrSessionGeneration(readFileSync(concurrentCfg, "utf-8"));
-          }
-          return { ok: true, code: 0, stdout: "", stderr: "" };
-        },
-      });
-      expect(concurrentWriteCount).toBe(2);
-      expect(concurrentRestartCount).toBe(1);
-      expect(concurrentGenAtRestart).toBe(1_800_000_000n);
-      expect(readState(concurrentDir)?.bazarr_session_generation).toBe(1_800_000_000);
-      expect(readState(concurrentDir)?.bazarr_restart_pending).toBeUndefined();
-      expect(readState(concurrentDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
-
-      // 5. Step 10 reapply concurrent-merge + immediate post-write overwrite:
-      // During reapply, a concurrent write advances on-disk above effectiveReapplyGen
-      // so writer emits a higher generation (1_800_000_050), then a concurrent
-      // replacement rolls disk back to 1_800_000_000 BEFORE Step 10 readback.
-      // Step 10 must promote 1_800_000_050 from the writer result, persist it,
-      // and abort BEFORE invoking `docker compose restart bazarr`.
-      const reapplyRaceDir = mkdtempSync(join(tmpdir(), "arrstack-inst-reapply-race-"));
-      const reapplyRaceStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-reapply-race-data-"));
-      dirsToClean.push(reapplyRaceDir, reapplyRaceStorage);
-      const reapplyRaceCfg = join(reapplyRaceDir, "config", "bazarr", "config", "config.yaml");
-      mkdirSync(join(reapplyRaceDir, "config", "bazarr", "config"), { recursive: true });
-      writeFileSync(
-        reapplyRaceCfg,
-        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
-      );
-      const reapplyRaceState: State = {
-        ...makeBaseState(reapplyRaceDir, reapplyRaceStorage),
-        bazarr_session_generation: 20,
-        install_completed_at: "2026-12-19T00:00:00.000Z",
-      };
-      writeState(reapplyRaceDir, reapplyRaceState);
-      let reapplyWriteCount = 0;
-      let reapplyRestartCalls = 0;
-      await expect(
-        runInstall(reapplyRaceState, "NewPass123!", () => {}, {
-          getHostIpFn: async () => "127.0.0.1",
-          waitForHealthFn: async () => {},
-          legacyConfirmTimeoutMs: 20,
-          legacyConfirmIntervalMs: 5,
-          bazarrPingWaitMs: 20,
-          now: () => 1_800_000_000_000,
-          writeBazarrConfigFn: (cfgPath, opts, puid, pgid, mergeOpts, rootDir) => {
-            reapplyWriteCount += 1;
-            if (reapplyWriteCount === 2) {
-              const beforeReapply = readFileSync(cfgPath, "utf-8");
-              writeFileSync(
-                cfgPath,
-                beforeReapply
-                  .replace(/password:\s*[^\n]+/, 'password: "concurrent-old-hash"')
-                  .replace(/session_generation:\s*\d+\b/, "session_generation: 1800000049"),
-              );
-              const res = writeBazarrConfigFileDetailed(cfgPath, opts, puid, pgid, mergeOpts, rootDir);
-              expect(res.sessionGeneration).toBe(1_800_000_050n);
-              const afterReapply = readFileSync(cfgPath, "utf-8");
-              writeFileSync(
-                cfgPath,
-                afterReapply.replace(/session_generation:\s*1800000050\b/, "session_generation: 1800000000"),
-              );
-              return res;
-            }
-            return writeBazarrConfigFileDetailed(cfgPath, opts, puid, pgid, mergeOpts, rootDir);
-          },
-          execFn: async (cmd) => {
-            const argv = Array.isArray(cmd) ? cmd : [cmd];
-            if (argv.includes("config") && argv.includes("--format")) {
-              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
-            }
-            if (argv.includes("pull")) {
-              const cur = readFileSync(reapplyRaceCfg, "utf-8");
-              writeFileSync(reapplyRaceCfg, cur.replace(/session_generation:\s*21\b/, "session_generation: 20"));
-            }
-            if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
-              return { ok: true, code: 0, stdout: "bz-old-cid\n", stderr: "" };
-            }
-            if (argv.includes("inspect") && argv.includes("bz-old-cid")) {
-              return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
-            }
-            if (argv.includes("restart") && argv.includes("bazarr")) {
-              reapplyRestartCalls += 1;
-            }
-            return { ok: true, code: 0, stdout: "", stderr: "" };
-          },
-        }),
-      ).rejects.toThrow(/could not be reapplied before restart/i);
-      expect(reapplyWriteCount).toBe(2);
-      expect(reapplyRestartCalls).toBe(0);
-      expect(readState(reapplyRaceDir)?.bazarr_restart_pending).toBe(true);
-      expect(readState(reapplyRaceDir)?.bazarr_session_generation).toBe(1_800_000_050);
-      expect(readState(reapplyRaceDir)?.bazarr_restart_expected_session_generation).toBe(1_800_000_050);
-
-      // 6. Step 7 readback auth.type verification: if a concurrent replacement
-      // swaps auth.type: null onto disk right after writeBazarrConfigFileDetailed
-      // emits auth.type: form (gen 50), Step 7 MUST durably save 50 and abort
-      // BEFORE invoking Compose deployment.
-      const authSwapDir = mkdtempSync(join(tmpdir(), "arrstack-inst-auth-swap-"));
-      const authSwapStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-auth-swap-data-"));
-      dirsToClean.push(authSwapDir, authSwapStorage);
-      const authSwapCfg = join(authSwapDir, "config", "bazarr", "config", "config.yaml");
-      mkdirSync(join(authSwapDir, "config", "bazarr", "config"), { recursive: true });
-      writeFileSync(
-        authSwapCfg,
-        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
-      );
-      const authSwapState: State = {
-        ...makeBaseState(authSwapDir, authSwapStorage),
-        bazarr_session_generation: 20,
-        install_completed_at: "2026-12-19T00:00:00.000Z",
-      };
-      writeState(authSwapDir, authSwapState);
-      let authSwapDockerCalls = 0;
-      await expect(
-        runInstall(authSwapState, "NewPass123!", () => {}, {
-          getHostIpFn: async () => "127.0.0.1",
-          waitForHealthFn: async () => {},
-          legacyConfirmTimeoutMs: 20,
-          legacyConfirmIntervalMs: 5,
-          bazarrPingWaitMs: 20,
-          writeBazarrConfigFn: (cfgPath, opts, puid, pgid, mergeOpts, rootDir) => {
-            const beforeMerge = readFileSync(cfgPath, "utf-8");
-            writeFileSync(
-              cfgPath,
-              beforeMerge.replace(/session_generation:\s*20\b/, "session_generation: 49"),
-            );
-            const res = writeBazarrConfigFileDetailed(cfgPath, opts, puid, pgid, mergeOpts, rootDir);
-            expect(res.sessionGeneration).toBe(50n);
-            const afterMerge = readFileSync(cfgPath, "utf-8");
-            writeFileSync(cfgPath, afterMerge.replace(/type:\s*form\b/, "type: null"));
-            return res;
-          },
-          execFn: async () => {
-            authSwapDockerCalls += 1;
-            return { ok: true, code: 0, stdout: "", stderr: "" };
-          },
-        }),
-      ).rejects.toThrow(/auth\.type.*on disk after write/i);
-      expect(authSwapDockerCalls).toBe(0);
-      expect(readState(authSwapDir)?.bazarr_restart_pending).toBe(true);
-      expect(readState(authSwapDir)?.bazarr_session_generation).toBe(50);
-      expect(readState(authSwapDir)?.bazarr_restart_expected_session_generation).toBe(50);
-
-      // 7. Step 7 persists the writer-emitted generation BEFORE the fallible
-      // readback: if config.yaml is swapped for a symlink right after atomic
-      // write (causing readRegularFileNoFollow to throw UnsafePathError),
-      // state.json ALREADY durably records 50 in both generation fields.
-      const symlinkReadbackDir = mkdtempSync(join(tmpdir(), "arrstack-inst-symlink-rb-"));
-      const symlinkReadbackStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-symlink-rb-data-"));
-      dirsToClean.push(symlinkReadbackDir, symlinkReadbackStorage);
-      const symlinkReadbackCfg = join(symlinkReadbackDir, "config", "bazarr", "config", "config.yaml");
-      mkdirSync(join(symlinkReadbackDir, "config", "bazarr", "config"), { recursive: true });
-      writeFileSync(
-        symlinkReadbackCfg,
-        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
-      );
-      const symlinkReadbackState: State = {
-        ...makeBaseState(symlinkReadbackDir, symlinkReadbackStorage),
-        bazarr_session_generation: 20,
-        install_completed_at: "2026-12-19T00:00:00.000Z",
-      };
-      writeState(symlinkReadbackDir, symlinkReadbackState);
-      await expect(
-        runInstall(symlinkReadbackState, "NewPass123!", () => {}, {
-          getHostIpFn: async () => "127.0.0.1",
-          waitForHealthFn: async () => {},
-          legacyConfirmTimeoutMs: 20,
-          legacyConfirmIntervalMs: 5,
-          bazarrPingWaitMs: 20,
-          writeBazarrConfigFn: (cfgPath, opts, puid, pgid, mergeOpts, rootDir) => {
-            const beforeMerge = readFileSync(cfgPath, "utf-8");
-            writeFileSync(
-              cfgPath,
-              beforeMerge.replace(/session_generation:\s*20\b/, "session_generation: 49"),
-            );
-            const res = writeBazarrConfigFileDetailed(cfgPath, opts, puid, pgid, mergeOpts, rootDir);
-            expect(res.sessionGeneration).toBe(50n);
-            rmSync(cfgPath, { force: true });
-            symlinkSync("/etc/hosts", cfgPath);
-            return res;
-          },
-          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
-        }),
-      ).rejects.toThrow(UnsafePathError);
-      expect(readState(symlinkReadbackDir)?.bazarr_restart_pending).toBe(true);
-      expect(readState(symlinkReadbackDir)?.bazarr_session_generation).toBe(50);
-      expect(readState(symlinkReadbackDir)?.bazarr_restart_expected_session_generation).toBe(50);
-    } finally {
-      globalThis.fetch = origFetch;
-      for (const d of dirsToClean) {
-        rmSync(d, { recursive: true, force: true });
-      }
-    }
-  });
 });

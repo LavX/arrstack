@@ -282,6 +282,52 @@ describe("bazarr config.yaml", () => {
     expect(mergedNull).toContain("type: null");
     expect(mergedNull).not.toContain("username: admin");
 
+    // auth.session_generation advances whenever (auth.type, auth.username, auth.password)
+    // changes (revoking prior signed cookies), and stays unchanged when identity does not change.
+    const freshRender = renderBazarrConfig(opts);
+    expect(freshRender).toContain("session_generation: 0");
+
+    const rotatedFromZero = mergeBazarrConfig(
+      "auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: 0\n",
+      opts,
+      { syncCredentials: true },
+    );
+    expect(rotatedFromZero).toContain("session_generation: 1");
+
+    const rotatedFromFour = mergeBazarrConfig(
+      "auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: 4\n",
+      opts,
+      { syncCredentials: true },
+    );
+    expect(rotatedFromFour).toContain("session_generation: 5");
+
+    const unchangedIdentity = mergeBazarrConfig(
+      "auth:\n  type: form\n  username: admin\n  password: pbkdf2:deadbeef:cafef00d\n  session_generation: 3\n",
+      opts,
+      { syncCredentials: false },
+    );
+    expect(unchangedIdentity).toContain("session_generation: 3");
+
+    const unchangedNullAuth = mergeBazarrConfig(
+      "auth:\n  type: null\n  session_generation: 2\n",
+      opts,
+      { syncCredentials: true },
+    );
+    expect(unchangedNullAuth).toContain("session_generation: 2");
+
+    // Fresh renderBazarrConfig preserves tricky plaintext Flask secrets and string credentials
+    // byte-for-byte across YAML parse round-trips (spaces, digits, `#`, `: `, newlines).
+    for (const trickySecret of ["  key  ", "123", "key # suffix", "a: b", "line1\nline2"]) {
+      const rendered = renderBazarrConfig({
+        ...opts,
+        flaskSecretKey: trickySecret,
+        sonarrApiKey: trickySecret,
+        radarrApiKey: trickySecret,
+      });
+      expect(validateBazarrAuthConfig(rendered).ok).toBe(true);
+      expect(readExistingBazarrFlaskSecret(rendered)).toBe(trickySecret);
+    }
+
     // validateBazarrAuthConfig requires a YAML mapping with explicit form, basic, or null auth.type.
     expect(validateBazarrAuthConfig("auth:\n  type: form\n").ok).toBe(true);
     expect(validateBazarrAuthConfig("auth:\n  type: basic\n").ok).toBe(true);

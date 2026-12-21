@@ -32,6 +32,7 @@ import {
 import {
   canClearLegacyConfirmOnNone,
   captureOwnedLegacyTranslatorContainers,
+  getBazarrContainerStartedAtMs,
   isValidIsoTimestamp,
   verifyLegacyTranslatorContainersRemoved,
 } from "../wiring/bazarr-legacy.js";
@@ -221,6 +222,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
 
     let deployed = false;
     let caddyfileWritten = false;
+    let upStartedAtMs = 0;
     let reconciled!: ReturnType<typeof reconcileServices>;
     try {
       const renderStart = d.now();
@@ -279,6 +281,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       }
 
       const upStart = d.now();
+      upStartedAtMs = upStart;
       await assertNoForeignProjectContainers(installDir, d.execFn, "docker compose up");
       logAndEcho("[update] docker compose up -d --remove-orphans");
       const up = await d.runStreaming(
@@ -456,25 +459,37 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
 
     // If a previous install/reconfigure rewrote Bazarr's config.yaml and failed
     // before restarting Bazarr+, satisfy the pending restart now so Bazarr+
-    // cannot keep serving stale runtime credentials. Persist any preceding state
-    // updates BEFORE invoking restart so verified removal/Caddy state is never lost.
+    // cannot keep serving stale runtime credentials. Skip the restart (and still
+    // clear the marker) when `up -d` just created or recreated Bazarr+ after
+    // `upStartedAtMs` so we do not SIGTERM a container mid-migration.
+    // Persist any preceding state updates BEFORE invoking restart so verified
+    // removal/Caddy state is never lost.
     if (activeState.bazarr_restart_pending) {
       if (activeState.services_enabled.includes("bazarr")) {
-        if (stateNeedsWrite) {
-          saveState({
-            ...activeState,
-            last_updated_at: new Date(d.now()).toISOString(),
-          });
-          stateNeedsWrite = false;
-        }
-        const bazarrRestart = await d.execFn(
-          ["docker", "compose", "-f", composeFile, "restart", "bazarr"],
-          { timeoutMs: 60_000 },
-        );
-        if (!bazarrRestart.ok) {
-          throw new Error(
-            `failed to restart bazarr for pending config update: ${bazarrRestart.stderr}`,
+        const bazarrStartedAtMs = await getBazarrContainerStartedAtMs(installDir, d.execFn);
+        const recreatedDuringUp =
+          bazarrStartedAtMs !== null && bazarrStartedAtMs >= upStartedAtMs;
+        if (recreatedDuringUp) {
+          logAndEcho(
+            "[update]   bazarr container started during update; clearing pending restart without redundant restart",
           );
+        } else {
+          if (stateNeedsWrite) {
+            saveState({
+              ...activeState,
+              last_updated_at: new Date(d.now()).toISOString(),
+            });
+            stateNeedsWrite = false;
+          }
+          const bazarrRestart = await d.execFn(
+            ["docker", "compose", "-f", composeFile, "restart", "bazarr"],
+            { timeoutMs: 60_000 },
+          );
+          if (!bazarrRestart.ok) {
+            throw new Error(
+              `failed to restart bazarr for pending config update: ${bazarrRestart.stderr}`,
+            );
+          }
         }
       }
       const { bazarr_restart_pending: _clearedBazarrRestart, ...rest } = activeState;

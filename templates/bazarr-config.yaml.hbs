@@ -1,9 +1,10 @@
 ---
 auth:
-  apikey: {{bazarrApiKey}}
+  apikey: {{{bazarrApiKey}}}
   type: form
-  username: {{username}}
-  password: {{passwordHash}}
+  username: {{{username}}}
+  password: {{{passwordHash}}}
+  session_generation: 0
 general:
   auto_update: false
   # The installer pre-wires Sonarr/Radarr, providers, and a language profile via
@@ -29,7 +30,7 @@ general:
   - addic7ed
   - yifysubtitles
 {{/if}}
-  flask_secret_key: {{flaskSecretKey}}
+  flask_secret_key: {{{flaskSecretKey}}}
   hi_extension: hi
   ip: '*'
   minimum_score: 75
@@ -65,7 +66,7 @@ general:
   wanted_search_frequency: 6
   wanted_search_frequency_movie: 6
 sonarr:
-  apikey: '{{sonarrApiKey}}'
+  apikey: {{{sonarrApiKey}}}
   base_url: '/'
   full_update: Daily
   http_timeout: 60
@@ -77,7 +78,7 @@ sonarr:
   ssl: false
   use_ffprobe_cache: true
 radarr:
-  apikey: '{{radarrApiKey}}'
+  apikey: {{{radarrApiKey}}}
   base_url: '/'
   full_update: Daily
   http_timeout: 60

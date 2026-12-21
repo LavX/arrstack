@@ -194,6 +194,25 @@ test("runUninstall cleans Bazarr+ managed OCI resources before purging config/ a
     secrets: {},
   });
 
+  // Case 2a: Ordinary (non-purge) uninstall ALSO throws on incomplete OCI cleanup so recovery
+  // scripts using `set -e` abort before moving config/ or restoring backups.
+  await expect(
+    runUninstall(failDir, false, {
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
+        if (argv[1] === "ps" && argv.includes("label=bazarr-plus.managed=true")) {
+          return { ok: false, code: 1, stdout: "", stderr: "daemon offline" };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    }),
+  ).rejects.toThrow(/OCI cleanup was incomplete/i);
+  expect(existsSync(join(failDir, "config", "bazarr", "other.txt"))).toBe(true);
+
+  // Case 2b: Purge uninstall purges other files, preserves oci_owner_id, and throws nonzero.
   await expect(
     runUninstall(failDir, true, {
       execFn: async (cmd) => {

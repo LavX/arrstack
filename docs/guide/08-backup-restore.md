@@ -401,7 +401,8 @@ Preserve `~/arrstack/data` (the default `storage_root`) in place while replacing
 
   # 3. Guarded stop:
   #    - Normal path (MANUAL_SHUTDOWN=0): `arrstack uninstall` verifies Compose project ownership,
-  #      stops containers, confirms zero remain, and cleans Bazarr+ OCI workers.
+  #      stops containers, confirms zero remain, and cleans Bazarr+ OCI workers (exiting nonzero
+  #      if OCI cleanup is incomplete so `set -e` aborts before moving config aside).
   #    - Missing/corrupted state.json path (MANUAL_SHUTDOWN=1): verifies zero containers remain
   #      for ~/arrstack after manual shutdown.
   if [[ "$MANUAL_SHUTDOWN" = "1" ]]; then

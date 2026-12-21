@@ -92,8 +92,37 @@ export function decryptBazarrFernetSecret(
   }
 }
 
+const SAFE_PLAIN_YAML_SCALAR_RE = /^[A-Za-z0-9._:@/+=-]+$/;
+
+// Serialize a string as a single-line YAML 1.2 scalar that round-trips back to
+// the exact same string byte-for-byte. Plain alphanumeric/PBKDF2 tokens stay
+// unquoted when YAML.parse confirms string round-trip equality; strings with
+// leading/trailing spaces, digits-only, booleans, null, `#`, `: `, quotes, or
+// newlines are emitted as JSON double-quoted strings (valid YAML 1.2).
+export function formatYamlStringScalar(value: string): string {
+  if (SAFE_PLAIN_YAML_SCALAR_RE.test(value)) {
+    try {
+      const parsed = YAML.parse(`v: ${value}`) as { v?: unknown };
+      if (typeof parsed?.v === "string" && parsed.v === value) {
+        return value;
+      }
+    } catch {
+      // Fall through to double-quoted JSON string
+    }
+  }
+  return JSON.stringify(value);
+}
+
 export function renderBazarrConfig(opts: BazarrConfigOptions): string {
-  return renderFile("bazarr-config.yaml.hbs", { ...opts });
+  return renderFile("bazarr-config.yaml.hbs", {
+    ...opts,
+    username: formatYamlStringScalar(opts.username),
+    passwordHash: formatYamlStringScalar(opts.passwordHash),
+    bazarrApiKey: formatYamlStringScalar(opts.bazarrApiKey),
+    flaskSecretKey: formatYamlStringScalar(opts.flaskSecretKey),
+    sonarrApiKey: formatYamlStringScalar(opts.sonarrApiKey),
+    radarrApiKey: formatYamlStringScalar(opts.radarrApiKey),
+  });
 }
 
 /**
@@ -251,6 +280,13 @@ export function mergeBazarrConfig(
   // Preserve valid explicit auth.type ("form", "basic", or deliberate null).
   // Normalize missing or invalid values (e.g. "", "Form", "bogus", booleans)
   // to "form" so Bazarr+ does not reset invalid validators to None at boot.
+  // Match Bazarr+'s _auth_identity() = (type, username, password) contract
+  // (bazarr/app/config.py:882-894, 4486-4488, 5135-5154): whenever login
+  // identity changes, advance auth.session_generation so previously signed
+  // Flask session cookies are revoked on reload.
+  const prevAuthType = auth.type;
+  const prevAuthUsername = auth.username;
+  const prevAuthPassword = auth.password;
   const isValidAuthType =
     auth.type === "form" || auth.type === "basic" || auth.type === null;
   if (!isValidAuthType) {
@@ -264,6 +300,18 @@ export function mergeBazarrConfig(
     if (mergeOpts.syncCredentials || !auth.password) {
       auth.password = opts.passwordHash;
     }
+  }
+  const loginChanged =
+    prevAuthType !== auth.type ||
+    prevAuthUsername !== auth.username ||
+    prevAuthPassword !== auth.password;
+  if (loginChanged) {
+    const rawGen = auth.session_generation;
+    const prevGen =
+      typeof rawGen === "number" && Number.isInteger(rawGen) && rawGen >= 0
+        ? rawGen
+        : 0;
+    auth.session_generation = prevGen + 1;
   }
   doc.auth = auth;
 

@@ -2530,6 +2530,93 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         });
         expect(readFileSync(join(badAuthCfgDir, "config.yaml"), "utf-8")).toContain("type: form");
         await runUpdate(badAuthDir, makeUpdateDepsForRestart());
+
+        // Case E: Completed install reconfigures Bazarr credentials, `pull` fails BEFORE `up` ->
+        // bazarr_restart_pending: true is ALREADY persisted during Step 7 (and session_generation
+        // advances in config.yaml), so a subsequent `runUpdate` restarts Bazarr once and clears it.
+        const pullFailDir = mkdtempSync(join(tmpdir(), "arrstack-pull-fail-restart-"));
+        const pullFailStorage = mkdtempSync(join(tmpdir(), "arrstack-pull-fail-data-"));
+        dirsToClean.push(pullFailDir, pullFailStorage);
+        const pfCfgDir = join(pullFailDir, "config", "bazarr", "config");
+        mkdirSync(pfCfgDir, { recursive: true });
+        writeFileSync(
+          join(pfCfgDir, "config.yaml"),
+          [
+            "auth:",
+            "  type: form",
+            "  username: admin",
+            "  password: pbkdf2:old:hash",
+            "  apikey: pull-fail-key",
+            "  session_generation: 2",
+            "general:",
+            "  flask_secret_key: plain-flask",
+            "",
+          ].join("\n"),
+        );
+        const pfState: State = {
+          ...baseState,
+          install_dir: pullFailDir,
+          storage_root: pullFailStorage,
+          services_enabled: ["bazarr"],
+          api_keys: { bazarr: "pull-fail-key" },
+          install_completed_at: "2026-12-19T00:00:00.000Z",
+        };
+        writeState(pullFailDir, pfState);
+        let pendingRightAfterStep7: boolean | undefined;
+        await expect(
+          runInstall(
+            pfState,
+            "RotatedPass999!",
+            (update) => {
+              if (update.step === "Pre-write service configs" && update.status === "done") {
+                pendingRightAfterStep7 = readState(pullFailDir)?.bazarr_restart_pending;
+              }
+            },
+            {
+              getHostIpFn: async () => "127.0.0.1",
+              waitForHealthFn: async () => {},
+              execFn: async (cmd) => {
+                const argv = Array.isArray(cmd) ? cmd : [cmd];
+                if (argv.includes("pull")) {
+                  return { ok: false, code: 1, stdout: "", stderr: "registry unreachable" };
+                }
+                return { ok: true, code: 0, stdout: "", stderr: "" };
+              },
+            },
+          ),
+        ).rejects.toThrow(/pull/i);
+        expect(pendingRightAfterStep7).toBe(true);
+        expect(readState(pullFailDir)?.bazarr_restart_pending).toBe(true);
+        expect(readFileSync(join(pfCfgDir, "config.yaml"), "utf-8")).toContain(
+          "session_generation: 3",
+        );
+
+        let pfUpdateRestarts = 0;
+        await runUpdate(pullFailDir, {
+          captureImages: async () => new Map(),
+          runStreaming: async () => ({ ok: true, code: 0 }),
+          pruneImages: async () => ({ ok: true, message: "" }),
+          checkHealth: async () => true,
+          seedArrAdmin: async () => ({ status: "already-configured" as const }),
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+              return { ok: true, code: 0, stdout: "bz-old-cid\n", stderr: "" };
+            }
+            if (argv.includes("inspect") && argv.includes("bz-old-cid")) {
+              return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
+            }
+            if (argv.includes("restart") && argv.includes("bazarr")) {
+              pfUpdateRestarts += 1;
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        });
+        expect(pfUpdateRestarts).toBe(1);
+        expect(readState(pullFailDir)?.bazarr_restart_pending).toBeUndefined();
       } finally {
         globalThis.fetch = origFetch;
       }

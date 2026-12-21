@@ -1626,3 +1626,128 @@ test("runUpdate rejects missing, incomplete, invalid, or unreadable Bazarr confi
     globalThis.fetch = origFetch;
   }
 });
+
+test("runUpdate handles bazarr_restart_pending across disabled bazarr, up recreation, and failed up or caddy recreate", async () => {
+  // 1. Disabled bazarr clears bazarr_restart_pending without invoking restart.
+  const disabledDir = makeInstallDir(true, false);
+  writeState(disabledDir, {
+    ...VALID_STATE,
+    install_dir: disabledDir,
+    services_enabled: ["sonarr"],
+    bazarr_restart_pending: true,
+    install_completed_at: "2026-12-19T00:00:00.000Z",
+  });
+  let disabledRestarts = 0;
+  const { deps: disabledDeps } = makeDeps({
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      if (argv.includes("restart") && argv.includes("bazarr")) {
+        disabledRestarts += 1;
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await silently(() => runUpdate(disabledDir, disabledDeps));
+  expect(disabledRestarts).toBe(0);
+  expect(readState(disabledDir)?.bazarr_restart_pending).toBeUndefined();
+
+  // 2. When `up -d` recreated Bazarr+ after upStartedAtMs, skip redundant restart and clear marker.
+  const recreatedDir = makeInstallDir(true, false);
+  seedBazarrConfig(recreatedDir, "auth:\n  type: form\n  apikey: BZKEY\n");
+  writeState(recreatedDir, {
+    ...VALID_STATE,
+    install_dir: recreatedDir,
+    services_enabled: ["bazarr", "flaresolverr"],
+    api_keys: { bazarr: "BZKEY" },
+    bazarr_restart_pending: true,
+    install_completed_at: "2026-12-19T00:00:00.000Z",
+  });
+  let recreatedRestarts = 0;
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: any) => {
+    const u = String(url);
+    if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+    if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  }) as any;
+  try {
+    const fixedUpMs = Date.parse("2026-12-20T12:00:00.000Z");
+    const { deps: recreatedDeps } = makeDeps({
+      now: () => fixedUpMs,
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
+        if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+          return { ok: true, code: 0, stdout: "bz-fresh-cid\n", stderr: "" };
+        }
+        if (argv.includes("inspect") && argv.includes("bz-fresh-cid")) {
+          return { ok: true, code: 0, stdout: "2026-12-20T12:00:05.000Z\n", stderr: "" };
+        }
+        if (argv.includes("restart") && argv.includes("bazarr")) {
+          recreatedRestarts += 1;
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await silently(() => runUpdate(recreatedDir, recreatedDeps));
+    expect(recreatedRestarts).toBe(0);
+    expect(readState(recreatedDir)?.bazarr_restart_pending).toBeUndefined();
+
+    // 3. bazarr_restart_pending survives when `up` fails OR when Caddy recreate fails.
+    const upFailDir = makeInstallDir(true, false);
+    seedBazarrConfig(upFailDir, "auth:\n  type: form\n  apikey: BZKEY\n");
+    writeState(upFailDir, {
+      ...VALID_STATE,
+      install_dir: upFailDir,
+      services_enabled: ["caddy", "bazarr", "flaresolverr"],
+      api_keys: { bazarr: "BZKEY" },
+      bazarr_restart_pending: true,
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    writeFileSync(join(upFailDir, "Caddyfile"), "# old caddy\n");
+    const { deps: upFailDeps } = makeDeps({
+      runStreaming: async (argv) => (argv.includes("up") ? { ok: false, code: 1 } : { ok: true, code: 0 }),
+    });
+    await expect(silently(() => runUpdate(upFailDir, upFailDeps))).rejects.toThrow(
+      /docker compose up failed/,
+    );
+    expect(readState(upFailDir)?.bazarr_restart_pending).toBe(true);
+
+    const caddyFailDir = makeInstallDir(true, false);
+    seedBazarrConfig(caddyFailDir, "auth:\n  type: form\n  apikey: BZKEY\n");
+    writeState(caddyFailDir, {
+      ...VALID_STATE,
+      install_dir: caddyFailDir,
+      services_enabled: ["caddy", "bazarr", "flaresolverr"],
+      api_keys: { bazarr: "BZKEY" },
+      bazarr_restart_pending: true,
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    writeFileSync(join(caddyFailDir, "Caddyfile"), "# old caddy\n");
+    const { deps: caddyFailDeps } = makeDeps({
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
+        if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+          return { ok: false, code: 1, stdout: "", stderr: "caddy recreate failed" };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await expect(silently(() => runUpdate(caddyFailDir, caddyFailDeps))).rejects.toThrow(
+      /failed to recreate caddy/,
+    );
+    expect(readState(caddyFailDir)?.bazarr_restart_pending).toBe(true);
+    expect(readState(caddyFailDir)?.caddy_recreate_pending).toBe(true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});

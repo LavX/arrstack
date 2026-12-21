@@ -239,6 +239,14 @@ export function writeBazarrConfigFile(
   if (!authCheck.ok) {
     throw new Error(`refusing to write invalid Bazarr config.yaml (${authCheck.reason})`);
   }
+  if (outcome === "created" && isValidBazarrFlaskSecret(opts.flaskSecretKey)) {
+    const roundTrippedSecret = readExistingBazarrFlaskSecret(content);
+    if (roundTrippedSecret !== opts.flaskSecretKey) {
+      throw new Error(
+        "refusing to write Bazarr config.yaml: flask_secret_key failed YAML round-trip check",
+      );
+    }
+  }
   atomicWriteFileExclusive(configPath, content, {
     mode: 0o600,
     uid: puid,
@@ -838,6 +846,25 @@ export async function runInstall(
         (!hadExplicitProviderHistory ||
           Boolean(effectiveState.install_completed_at) ||
           (bazarrProvidersProvisioned !== undefined && bazarrProvidersProvisioned.length > 0));
+      // Persist bazarr_restart_pending BEFORE rewriting an existing Bazarr
+      // config.yaml so a failure during pull, up, or Caddy recreate still
+      // requires restarting Bazarr+ to load the new credentials and session_generation.
+      const existingBazarrLikelyRunning =
+        existingBazarrYaml !== undefined ||
+        hadExistingBazarrDb ||
+        Boolean(diskState?.install_completed_at);
+      if (existingBazarrLikelyRunning && !bazarrRestartPending) {
+        bazarrRestartPending = true;
+        if (diskState !== null) {
+          writeState(installDir, {
+            ...diskState,
+            ...(caddyRecreatePending ? { caddy_recreate_pending: true } : {}),
+            install_started_at: installStartedAt,
+            install_in_progress: true,
+            bazarr_restart_pending: true,
+          });
+        }
+      }
       const outcome = writeBazarrConfigFile(
         bazarrConfigPath,
         {

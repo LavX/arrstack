@@ -2037,4 +2037,41 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
     /overwritten during restart/i,
   );
   expect(readState(clobberDir)?.bazarr_restart_pending).toBe(true);
+
+  // 5. Padded HTTP-header-incompatible auth.apikey in config.yaml aborts BEFORE any Docker calls
+  // with an actionable rotation diagnostic, leaving config.yaml untouched.
+  const paddedKeyDir = makeInstallDir(true, false);
+  seedBazarrConfig(
+    paddedKeyDir,
+    'auth:\n  type: form\n  apikey: "  padded-key  "\n',
+  );
+  writeState(paddedKeyDir, {
+    ...VALID_STATE,
+    install_dir: paddedKeyDir,
+    services_enabled: ["bazarr", "flaresolverr"],
+    api_keys: { bazarr: "  padded-key  " },
+    install_completed_at: "2026-12-19T00:00:00.000Z",
+  });
+  let paddedKeyDockerCalls = 0;
+  const { deps: paddedKeyDeps } = makeDeps({
+    captureImages: async () => {
+      paddedKeyDockerCalls += 1;
+      return new Map();
+    },
+    runStreaming: async () => {
+      paddedKeyDockerCalls += 1;
+      return { ok: true, code: 0 };
+    },
+    execFn: async () => {
+      paddedKeyDockerCalls += 1;
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await expect(silently(() => runUpdate(paddedKeyDir, paddedKeyDeps))).rejects.toThrow(
+    /leading\/trailing whitespace.*Rotate the API key/i,
+  );
+  expect(paddedKeyDockerCalls).toBe(0);
+  expect(
+    readFileSync(join(paddedKeyDir, "config", "bazarr", "config", "config.yaml"), "utf-8"),
+  ).toContain('"  padded-key  "');
 });

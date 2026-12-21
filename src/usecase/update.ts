@@ -30,6 +30,7 @@ import { renderCaddyfile } from "../renderer/caddy.js";
 import { renderCompose } from "../renderer/compose.js";
 import {
   bazarrConfigMatchesAdminPassword,
+  isHttpHeaderSafeBazarrApiKey,
   readExistingBazarrApiKey,
   readExistingBazarrAuthType,
   validateBazarrAuthConfig,
@@ -237,6 +238,12 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
         }
       }
       preDeployBazarrApiKey = readExistingBazarrApiKey(bazarrYaml);
+      if (preDeployBazarrApiKey && !isHttpHeaderSafeBazarrApiKey(preDeployBazarrApiKey)) {
+        throw new Error(
+          `Bazarr+ auth.apikey in ${bazarrConfigPath} contains leading/trailing whitespace or control characters that HTTP headers strip or reject. ` +
+            `Rotate the API key in Bazarr+ (Settings -> General -> Security) or remove the surrounding whitespace while Bazarr+ is stopped, then re-run.`,
+        );
+      }
     }
 
     const prevCompose = readRegularFileNoFollow(installDir, composeFile);

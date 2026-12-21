@@ -6,6 +6,7 @@ import { renderServarrConfig } from "../../src/renderer/servarr-config";
 import {
   renderBazarrConfig,
   mergeBazarrConfig,
+  isHttpHeaderSafeBazarrApiKey,
   readExistingBazarrApiKey,
   readExistingBazarrFlaskSecret,
   readExistingBazarrSessionGeneration,
@@ -726,6 +727,80 @@ describe("bazarr config.yaml", () => {
       syncCredentials: true,
     });
     expect(YAML.parse(mergedNestedInline).general.x).toBe("form");
+
+    // Intra-pair aliases inside a removed root/section merge pair, anchored sections merged by
+    // sibling sections (`sonarr: &arr` -> `radarr: { <<: *arr }`), and reused anchor names
+    // (`other: &arr` / `other2: *arr`) all resolve by exact node identity without data loss.
+    const intraRootMergeYaml = [
+      "<<:",
+      "  sonarr: &arr {ip: remote, port: 9999, ssl: true}",
+      "  radarr: {<<: *arr, port: 8888}",
+      "auth: {type: form, apikey: intra-key}",
+      "",
+    ].join("\n");
+    const parsedIntraRoot = YAML.parse(
+      mergeBazarrConfig(intraRootMergeYaml, opts, { syncCredentials: true }),
+      { merge: true },
+    );
+    expect(parsedIntraRoot.sonarr.ip).toBe("remote");
+    expect(parsedIntraRoot.sonarr.port).toBe(9999);
+    expect(parsedIntraRoot.sonarr.ssl).toBe(true);
+    expect(parsedIntraRoot.radarr.ip).toBe("remote");
+    expect(parsedIntraRoot.radarr.port).toBe(8888);
+    expect(parsedIntraRoot.radarr.ssl).toBe(true);
+    expect(parsedIntraRoot.radarr.apikey).toBe(opts.radarrApiKey);
+
+    const intraScalarAliasYaml =
+      "auth: {<<: {type: form, apikey: intra-k, username: &u old, other: *u}}\n";
+    expect(
+      YAML.parse(mergeBazarrConfig(intraScalarAliasYaml, opts, { syncCredentials: true })).auth
+        .other,
+    ).toBe("old");
+
+    const seqIntraMergeYaml =
+      "auth: {type: form, apikey: seq-k}\nsonarr: {<<: [&b {ip: remote}, {port: 8989, extra: *b}]}\n";
+    expect(
+      YAML.parse(mergeBazarrConfig(seqIntraMergeYaml, opts, { syncCredentials: true })).sonarr
+        .extra,
+    ).toEqual({ ip: "remote" });
+
+    const anchoredSectionSiblingYaml = [
+      "auth: {type: form, apikey: sib-k}",
+      "sonarr: &arr {base_url: /, ssl: false}",
+      "radarr: {<<: *arr}",
+      "",
+    ].join("\n");
+    const parsedAnchoredSibling = YAML.parse(
+      mergeBazarrConfig(anchoredSectionSiblingYaml, opts, { syncCredentials: true }),
+      { merge: true },
+    );
+    expect(parsedAnchoredSibling.sonarr.apikey).toBe(opts.sonarrApiKey);
+    expect(parsedAnchoredSibling.sonarr.ip).toBe("sonarr");
+    expect(parsedAnchoredSibling.sonarr.port).toBe(8989);
+    expect(parsedAnchoredSibling.radarr.apikey).toBe(opts.radarrApiKey);
+    expect(parsedAnchoredSibling.radarr.ip).toBe("radarr");
+    expect(parsedAnchoredSibling.radarr.port).toBe(7878);
+    expect(parsedAnchoredSibling.radarr.base_url).toBe("/");
+    expect(parsedAnchoredSibling.radarr.ssl).toBe(false);
+
+    const reusedAnchorNameYaml = [
+      "auth: {type: form, apikey: reuse-k}",
+      "sonarr: {<<: &arr {ip: remote}}",
+      "other: &arr {ip: OTHER}",
+      "other2: *arr",
+      "",
+    ].join("\n");
+    const parsedReusedAnchor = YAML.parse(
+      mergeBazarrConfig(reusedAnchorNameYaml, opts, { syncCredentials: true }),
+      { merge: true },
+    );
+    expect(parsedReusedAnchor.sonarr.ip).toBe("remote");
+    expect(parsedReusedAnchor.other2).toEqual({ ip: "OTHER" });
+
+    // HTTP-header safety check catches padded or control-character API keys.
+    expect(isHttpHeaderSafeBazarrApiKey("valid-key-123")).toBe(true);
+    expect(isHttpHeaderSafeBazarrApiKey("  padded  ")).toBe(false);
+    expect(isHttpHeaderSafeBazarrApiKey("bad\nkey")).toBe(false);
 
     // Port validation enforces Bazarr+'s 1..65535 integer range (preserving `9_999`, replacing `65536`),
     // and whitespace-only credentials are replaced even when syncCredentials is false.

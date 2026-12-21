@@ -239,6 +239,13 @@ export function readExistingBazarrApiKey(existingYaml: string): string | undefin
   }
 }
 
+// HTTP/1.1 Fetch/Bun Headers normalize leading/trailing ASCII whitespace and
+// reject CR/LF/NUL bytes, while Bazarr+'s _safe_apikey_compare checks X-API-KEY
+// byte-for-byte. Reject keys that cannot survive HTTP header transport cleanly.
+export function isHttpHeaderSafeBazarrApiKey(value: string): boolean {
+  return value.length > 0 && value === value.trim() && !/[\r\n\0]/.test(value);
+}
+
 export function hasEncryptedBazarrApiKey(existingYaml: string): boolean {
   try {
     const parsed = YAML.parse(existingYaml, { merge: true }) as { auth?: { apikey?: unknown } } | null;
@@ -343,48 +350,61 @@ function getMapEntryWithMerge(
   return undefined;
 }
 
-// Before removing a `<<` merge pair from `doc`, materialize any `Alias`
-// elsewhere in `doc` that points to an anchor defined inline inside the
-// removed pair (e.g. `sonarr: { <<: &arr { ... } }` referenced by `radarr: { <<: *arr }`
-// or an untouched section) so removing the merge pair never orphans aliases or
-// silently drops keys from sibling sections.
-function rescueInlineAnchorsBeforeRemoving(doc: YAML.Document, removedPair: Pair): void {
-  const removedAnchors = new Map<string, any>();
-  visit(removedPair.value as any, {
-    Node(_key, n) {
-      if (n && typeof n === "object" && "anchor" in n) {
-        const anchorName = (n as { anchor?: string }).anchor;
-        if (typeof anchorName === "string" && anchorName.length > 0) {
-          removedAnchors.set(anchorName, n);
-        }
-      }
-    },
-  });
-  if (removedAnchors.size === 0) return;
-
+// Materialize any `Alias` anywhere in `doc` (outside `skipNode`) whose
+// nearest-preceding resolved target (`alias.resolve(doc)`) is one of the exact
+// AST nodes in `targetNodes` (matched by object identity, NOT by anchor name,
+// so reused YAML anchor names elsewhere in the document are never mis-bound).
+function rescueAliasesToNodes(
+  doc: YAML.Document,
+  targetNodes: Set<any>,
+  skipNode?: unknown,
+): void {
+  if (targetNodes.size === 0) return;
   for (let pass = 0; pass < 8; pass += 1) {
     let replacedAny = false;
     visit(doc, {
       Pair(_key, pair) {
-        if (pair === removedPair) return visit.SKIP;
+        if (skipNode !== undefined && pair === skipNode) return visit.SKIP;
+        return undefined;
+      },
+      Node(_key, node) {
+        if (skipNode !== undefined && node === skipNode) return visit.SKIP;
         return undefined;
       },
       Alias(_key, alias) {
-        const target = removedAnchors.get(alias.source);
-        if (!target || typeof target.clone !== "function") return undefined;
-        const cloned = target.clone();
+        const resolved = alias.resolve(doc);
+        if (!resolved || !targetNodes.has(resolved) || typeof resolved.clone !== "function") {
+          return undefined;
+        }
+        const cloned = resolved.clone();
         stripAnchorsRecursive(cloned);
         replacedAny = true;
-        return cloned;
+        return cloned as any;
       },
     });
     if (!replacedAny) break;
   }
 }
 
+function collectAnchoredNodes(root: unknown): Set<any> {
+  const anchored = new Set<any>();
+  if (!root || typeof root !== "object") return anchored;
+  visit(root as any, {
+    Node(_key, n) {
+      if (n && typeof n === "object" && "anchor" in n) {
+        const anchorName = (n as { anchor?: string }).anchor;
+        if (typeof anchorName === "string" && anchorName.length > 0) {
+          anchored.add(n);
+        }
+      }
+    },
+  });
+  return anchored;
+}
+
 // Expand any `<<` merge keys on a YAMLMap directly onto the map (cloning merged
-// pairs without duplicating YAML anchors, and rescuing any inline anchors
-// referenced elsewhere in `doc` before removing the `<<` pair) so AST edits
+// pairs without duplicating YAML anchors, attaching them before rescuing
+// aliases to removed inline anchors by exact node identity) so AST edits
 // preserve inherited keys and match `YAML.parse(..., { merge: true })` / ruamel.
 function expandMergeKeysInMap(
   doc: YAML.Document,
@@ -442,13 +462,18 @@ function expandMergeKeysInMap(
       }
     }
   }
-  for (const mergePair of mergePairs) {
-    rescueInlineAnchorsBeforeRemoving(doc, mergePair);
-  }
-  map.items = map.items.filter((pair) => !isYamlMergeKey(pair.key));
+  // Attach cloned pairs BEFORE rescuing inline anchors so intra-pair aliases
+  // inside `toAdd` (e.g. `radarr: { <<: *arr }` or `extra: *b` referencing an
+  // anchor defined inside the same removed `<<` pair) resolve and materialize
+  // before `mergePairs` are deleted.
   for (const pair of toAdd) {
     map.items.push(pair);
   }
+  for (const mergePair of mergePairs) {
+    const removedAnchors = collectAnchoredNodes(mergePair.value);
+    rescueAliasesToNodes(doc, removedAnchors, mergePair);
+  }
+  map.items = map.items.filter((pair) => !isYamlMergeKey(pair.key));
 }
 
 function parseBazarrNonNegativeIntNode(node: unknown, doc?: YAML.Document): bigint | undefined {
@@ -694,11 +719,29 @@ export function mergeBazarrConfig(
       }
     }
     if (isMap(existing)) {
+      // If this section itself carries an anchor (e.g. `sonarr: &arr { ... }`)
+      // referenced by another section (`radarr: { <<: *arr }`) or untouched key,
+      // materialize those aliases against the ORIGINAL unedited map BEFORE
+      // mutating this section so edits to one section never bleed into another.
+      if (existing.anchor) {
+        rescueAliasesToNodes(outDoc, new Set([existing]), existing);
+      }
       expandMergeKeysInMap(outDoc, existing);
       return;
     }
     outDoc.set(name, outDoc.createNode({}));
   };
+  // Materialize all installer-managed sections upfront before editing any keys
+  // so cross-section aliases/merges always read pre-edit state cleanly.
+  const targetSections = [
+    "auth",
+    "general",
+    ...(opts.sonarrApiKey ? ["sonarr"] : []),
+    ...(opts.radarrApiKey ? ["radarr"] : []),
+  ];
+  for (const sec of targetSections) {
+    ensureSection(sec);
+  }
   const isNonEmptyString = (val: unknown): val is string =>
     typeof val === "string" && val.trim().length > 0;
   // Bazarr+ validates Sonarr/Radarr ports as integers in 1..65535

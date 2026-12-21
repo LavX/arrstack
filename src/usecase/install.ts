@@ -33,6 +33,7 @@ import {
   mergeBazarrConfig,
   bazarrConfigMatchesPasswordHash,
   isEmptyBazarrYaml,
+  isHttpHeaderSafeBazarrApiKey,
   isValidBazarrFlaskSecret,
   readExistingBazarrApiKey,
   readExistingBazarrAuthType,
@@ -855,6 +856,12 @@ export async function runInstall(
         existingBazarrYaml !== undefined && hasEncryptedBazarrApiKey(existingBazarrYaml);
       let forceApiKey = false;
       if (existingBazarrApiKey) {
+        if (!isHttpHeaderSafeBazarrApiKey(existingBazarrApiKey)) {
+          throw new Error(
+            `Bazarr+ auth.apikey in ${bazarrConfigPath} contains leading/trailing whitespace or control characters that HTTP headers strip or reject. ` +
+              `Rotate the API key in Bazarr+ (Settings -> General -> Security) or remove the surrounding whitespace while Bazarr+ is stopped, then re-run.`,
+          );
+        }
         // Prefer the live key from config.yaml (plaintext or decrypted Fernet
         // enc:v1:...) over a potentially stale key in state.json so a key
         // rotated in the Bazarr+ UI is adopted, never overwritten.

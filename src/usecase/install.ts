@@ -35,6 +35,7 @@ import {
   findConflictingBazarrSections,
   isDynaconfConverterDirective,
   isEmptyBazarrYaml,
+  isEncryptedBazarrSecret,
   isHttpHeaderSafeBazarrApiKey,
   isValidBazarrFlaskSecret,
   readExistingBazarrApiKey,
@@ -253,11 +254,14 @@ export function writeBazarrConfigFile(
     );
   }
   const writtenApiKey = readExistingBazarrApiKey(content);
-  if (
-    !hasEncryptedBazarrApiKey(content) &&
-    (!writtenApiKey ||
-      ((outcome === "created" || mergeOpts.forceApiKey) && writtenApiKey !== opts.bazarrApiKey))
-  ) {
+  const writtenApiKeyEncrypted = hasEncryptedBazarrApiKey(content);
+  if (outcome === "created" || mergeOpts.forceApiKey) {
+    if (writtenApiKeyEncrypted || !writtenApiKey || writtenApiKey !== opts.bazarrApiKey) {
+      throw new Error(
+        "refusing to write Bazarr config.yaml: auth.apikey failed YAML round-trip check",
+      );
+    }
+  } else if (!writtenApiKeyEncrypted && !writtenApiKey) {
     throw new Error(
       "refusing to write Bazarr config.yaml: auth.apikey failed YAML round-trip check",
     );
@@ -288,13 +292,16 @@ export function writeBazarrConfigFile(
       );
     }
   }
-  if (outcome === "created" && isValidBazarrFlaskSecret(opts.flaskSecretKey)) {
-    const roundTrippedSecret = readExistingBazarrFlaskSecret(content);
-    if (roundTrippedSecret !== opts.flaskSecretKey) {
-      throw new Error(
-        "refusing to write Bazarr config.yaml: flask_secret_key failed YAML round-trip check",
-      );
-    }
+  const roundTrippedSecret = readExistingBazarrFlaskSecret(content);
+  if (
+    !isValidBazarrFlaskSecret(roundTrippedSecret) ||
+    (outcome === "created" &&
+      isValidBazarrFlaskSecret(opts.flaskSecretKey) &&
+      roundTrippedSecret !== opts.flaskSecretKey)
+  ) {
+    throw new Error(
+      "refusing to write Bazarr config.yaml: flask_secret_key failed YAML round-trip check",
+    );
   }
   atomicWriteFileExclusive(configPath, content, {
     mode: 0o600,
@@ -927,6 +934,7 @@ export async function runInstall(
         existingBazarrYaml !== undefined && hasEncryptedBazarrApiKey(existingBazarrYaml);
       const hasUsableStoredBazarrKey =
         typeof apiKeys["bazarr"] === "string" &&
+        !isEncryptedBazarrSecret(apiKeys["bazarr"]) &&
         isHttpHeaderSafeBazarrApiKey(apiKeys["bazarr"]) &&
         !isDynaconfConverterDirective(apiKeys["bazarr"]);
       let forceApiKey = false;

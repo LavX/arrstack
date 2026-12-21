@@ -985,6 +985,27 @@ describe("bazarr config.yaml", () => {
     expect(ADMIN_USERNAME_RE.test("admin@example.com")).toBe(true);
     expect(isDynaconfConverterDirective("admin@example.com")).toBe(false);
 
+    // validateBazarrAuthConfig rejects unresolved aliases (`*missing`), invalid merge
+    // sources (`<<: 123`), and numeric auth.type (`123`) cleanly without throwing on BigInt.
+    expect(
+      validateBazarrAuthConfig("auth:\n  type: form\n  username: *missing\n  apikey: abc\n").ok,
+    ).toBe(false);
+    expect(validateBazarrAuthConfig("auth:\n  type: form\n  <<: 123\n").ok).toBe(false);
+    const numTypeCheck = validateBazarrAuthConfig("auth:\n  type: 123\n  apikey: abc\n");
+    expect(numTypeCheck.ok).toBe(false);
+    if (!numTypeCheck.ok) {
+      expect(numTypeCheck.reason).toContain("123");
+    }
+
+    // readExistingBazarrFlaskSecret rejects converter-prefixed Flask secrets (`@integer`),
+    // and mergeBazarrConfig replaces them with opts.flaskSecretKey.
+    const badFlaskYaml =
+      'auth:\n  type: form\n  apikey: abc\ngeneral:\n  flask_secret_key: "@integer"\n';
+    expect(readExistingBazarrFlaskSecret(badFlaskYaml)).toBeUndefined();
+    const repairedFlaskYaml = mergeBazarrConfig(badFlaskYaml, opts, { syncCredentials: true });
+    expect(repairedFlaskYaml).not.toContain("@integer");
+    expect(readExistingBazarrFlaskSecret(repairedFlaskYaml)).toBe(opts.flaskSecretKey);
+
     // Plaintext directive usernames in existing config.yaml fail validateBazarrAuthConfig
     // and never verify as matching credentials.
     const directiveUsernameYaml = `auth:\n  type: form\n  username: "@int"\n  password: "${opts.passwordHash}"\n  apikey: abc\n`;

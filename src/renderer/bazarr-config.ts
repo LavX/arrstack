@@ -264,6 +264,11 @@ export function findConflictingBazarrSections(existingYaml: string): string[] {
   }
 }
 
+function formatDiagnosticValue(value: unknown): string {
+  if (typeof value === "bigint") return value.toString();
+  return JSON.stringify(value);
+}
+
 /**
  * Validate that an existing Bazarr+ config.yaml is a readable YAML mapping with
  * an explicit `auth.type` (`"form"`, `"basic"`, or deliberate `null`), no
@@ -293,6 +298,14 @@ export function validateBazarrAuthConfig(
   if (!isMap(doc.contents)) {
     return { ok: false, reason: "config.yaml is not a YAML mapping" };
   }
+  // Validate full YAML construction (catching unresolved aliases like `*missing`
+  // and invalid merge sources like `<<: 123` that `parseDocument` defers until
+  // `toJS()`).
+  try {
+    doc.toJS();
+  } catch {
+    return { ok: false, reason: "config.yaml is not valid YAML" };
+  }
   const authSection = getSectionNode(doc, "auth");
   if (!authSection) {
     return { ok: false, reason: "config.yaml is missing the auth section" };
@@ -306,7 +319,7 @@ export function validateBazarrAuthConfig(
   if (authType !== "form" && authType !== "basic" && authType !== null) {
     return {
       ok: false,
-      reason: `config.yaml has invalid auth.type (${JSON.stringify(authType)})`,
+      reason: `config.yaml has invalid auth.type (${formatDiagnosticValue(authType)})`,
     };
   }
   for (const field of ["username", "password"] as const) {
@@ -583,7 +596,7 @@ export function readExistingBazarrFlaskSecret(existingYaml: string): string | un
     if (secretRes.kind !== "string" || secretRes.value.trim().length === 0) return undefined;
     const rawSecret = secretRes.value;
     if (!isEncryptedBazarrSecret(rawSecret)) {
-      return rawSecret;
+      return isValidBazarrFlaskSecret(rawSecret) ? rawSecret : undefined;
     }
     const masterRes = resolveDynaconfStringScalar(
       doc,
@@ -593,7 +606,7 @@ export function readExistingBazarrFlaskSecret(existingYaml: string): string | un
       return undefined;
     }
     const decrypted = decryptBazarrFernetSecret(rawSecret, masterRes.value);
-    return decrypted !== undefined && decrypted.trim().length > 0 ? decrypted : undefined;
+    return isValidBazarrFlaskSecret(decrypted) ? decrypted : undefined;
   } catch {
     return undefined;
   }
@@ -1306,7 +1319,11 @@ export function mergeBazarrConfig(
   }
 
   ensureSection("general");
-  if (!isValidBazarrFlaskSecret(getVal("general", "flask_secret_key"))) {
+  const existingFlaskRes = resolveDynaconfStringScalar(
+    outDoc,
+    outDoc.getIn(["general", "flask_secret_key"], true),
+  );
+  if (existingFlaskRes.kind !== "string" || !isValidBazarrFlaskSecret(existingFlaskRes.value)) {
     replaceScalarClean(["general", "flask_secret_key"], opts.flaskSecretKey);
   }
   if (!hasKey("general", "setup_complete") || getVal("general", "setup_complete") === undefined) {

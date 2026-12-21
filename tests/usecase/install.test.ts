@@ -3020,19 +3020,61 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         }
 
         // Recovery over missing config.yaml with an invalid persisted state.api_keys.bazarr
-        // (`"@int"`) mints a fresh 32-hex API key instead of writing the directive into YAML.
-        const badStoredKeyDir = mkdtempSync(join(tmpdir(), "arrstack-bad-stored-key-"));
-        const badStoredKeyStorage = mkdtempSync(join(tmpdir(), "arrstack-bad-stored-storage-"));
-        dirsToClean.push(badStoredKeyDir, badStoredKeyStorage);
-        const badStoredState: State = {
+        // (`"@int"` or ciphertext `"enc:v1:stale"`) or directive Flask secret (`"@integer"`)
+        // mints fresh valid 32-hex values instead of writing unusable values into YAML.
+        for (const badStoredKey of ["@int", "enc:v1:stale"]) {
+          const badStoredKeyDir = mkdtempSync(join(tmpdir(), "arrstack-bad-stored-key-"));
+          const badStoredKeyStorage = mkdtempSync(join(tmpdir(), "arrstack-bad-stored-storage-"));
+          dirsToClean.push(badStoredKeyDir, badStoredKeyStorage);
+          const badStoredState: State = {
+            ...baseState,
+            install_dir: badStoredKeyDir,
+            storage_root: badStoredKeyStorage,
+            services_enabled: ["bazarr"],
+            api_keys: { bazarr: badStoredKey },
+          };
+          writeState(badStoredKeyDir, badStoredState);
+          await runInstall(badStoredState, "AdminPass123!", () => {}, {
+            getHostIpFn: async () => "127.0.0.1",
+            waitForHealthFn: async () => {},
+            legacyConfirmTimeoutMs: 20,
+            legacyConfirmIntervalMs: 5,
+            bazarrPingWaitMs: 20,
+            execFn: async (cmd) => {
+              const argv = Array.isArray(cmd) ? cmd : [cmd];
+              if (argv.includes("config") && argv.includes("--format")) {
+                return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+              }
+              return { ok: true, code: 0, stdout: "", stderr: "" };
+            },
+          });
+          const recoveredYaml = readFileSync(
+            join(badStoredKeyDir, "config", "bazarr", "config", "config.yaml"),
+            "utf-8",
+          );
+          expect(recoveredYaml).not.toContain(badStoredKey);
+          expect(readState(badStoredKeyDir)?.api_keys.bazarr).toMatch(/^[0-9a-f]{32}$/);
+        }
+
+        // Existing config.yaml with converter-prefixed flask_secret_key (`"@integer"`) is
+        // replaced during install recovery instead of being echoed back unchanged.
+        const badFlaskDir = mkdtempSync(join(tmpdir(), "arrstack-bad-flask-dir-"));
+        const badFlaskStorage = mkdtempSync(join(tmpdir(), "arrstack-bad-flask-storage-"));
+        dirsToClean.push(badFlaskDir, badFlaskStorage);
+        const bfCfgDir = join(badFlaskDir, "config", "bazarr", "config");
+        mkdirSync(bfCfgDir, { recursive: true });
+        writeFileSync(
+          join(bfCfgDir, "config.yaml"),
+          'auth:\n  type: form\n  apikey: valid-flask-test-key\ngeneral:\n  flask_secret_key: "@integer"\n',
+        );
+        const bfState: State = {
           ...baseState,
-          install_dir: badStoredKeyDir,
-          storage_root: badStoredKeyStorage,
+          install_dir: badFlaskDir,
+          storage_root: badFlaskStorage,
           services_enabled: ["bazarr"],
-          api_keys: { bazarr: "@int" },
         };
-        writeState(badStoredKeyDir, badStoredState);
-        await runInstall(badStoredState, "AdminPass123!", () => {}, {
+        writeState(badFlaskDir, bfState);
+        await runInstall(bfState, "AdminPass123!", () => {}, {
           getHostIpFn: async () => "127.0.0.1",
           waitForHealthFn: async () => {},
           legacyConfirmTimeoutMs: 20,
@@ -3046,12 +3088,9 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
             return { ok: true, code: 0, stdout: "", stderr: "" };
           },
         });
-        const recoveredYaml = readFileSync(
-          join(badStoredKeyDir, "config", "bazarr", "config", "config.yaml"),
-          "utf-8",
-        );
-        expect(recoveredYaml).not.toContain("@int");
-        expect(readState(badStoredKeyDir)?.api_keys.bazarr).toMatch(/^[0-9a-f]{32}$/);
+        const repairedFlaskDisk = readFileSync(join(bfCfgDir, "config.yaml"), "utf-8");
+        expect(repairedFlaskDisk).not.toContain("@integer");
+        expect(readState(badFlaskDir)?.secrets.bazarr_flask_secret).toMatch(/^[0-9a-f]{32}$/);
 
         // Unreadable existing Bazarr config.yaml (EACCES) also aborts runInstall in preflight
         // BEFORE creating install.log, mutating .env/compose/state, or invoking Docker.

@@ -281,36 +281,146 @@ const DYNACONF_SUPPORTED_YAML_TAGS = new Set([
   "tag:yaml.org,2002:timestamp",
 ]);
 
-function isValidDynaconfTaggedInt(node: Scalar): boolean {
-  if (typeof node.value === "bigint") return true;
-  if (typeof node.value !== "string") return false;
-  const raw = node.value;
-  const first = raw[0] ?? "";
-  if (!DYNACONF_INT_FIRST_CHARS.includes(first) || !DYNACONF_PLAIN_INT_RE.test(raw)) {
+// Exact `SafeConstructor.bool_values` in Dynaconf 3.2.13.
+const DYNACONF_BOOL_VALUES = new Set([
+  "false",
+  "n",
+  "no",
+  "off",
+  "on",
+  "true",
+  "y",
+  "yes",
+]);
+
+// Exact `SafeConstructor.timestamp_regexp` in Dynaconf 3.2.13.
+const DYNACONF_CONSTRUCTOR_TIMESTAMP_RE =
+  /^([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})(?:(?:[Tt]|[ \t]+)([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]*))?(?:[ \t]*(?:Z|([-+])([0-9]{1,2})(?::([0-9]{2}))?))?)?$/;
+
+function decodeYamlScalarText(node: Scalar): string | undefined {
+  const rawSrc = (node as { srcToken?: { source?: string } }).srcToken?.source;
+  if (typeof rawSrc === "string") {
+    try {
+      const parsed = YAML.parse(`!!str ${rawSrc}`);
+      if (typeof parsed === "string") return parsed;
+    } catch {
+      // Fall back to scalar value below when srcToken is not standalone-parseable.
+    }
+  }
+  if (typeof node.value === "string") return node.value;
+  if (typeof node.value === "bigint") return node.value.toString();
+  if (typeof node.value === "number") return String(node.value);
+  if (typeof node.value === "boolean") return String(node.value);
+  return undefined;
+}
+
+function isValidDynaconfIntString(raw: string): boolean {
+  let s = raw.replace(/_/g, "");
+  if (s.length === 0) return false;
+  if (s[0] === "+" || s[0] === "-") s = s.slice(1);
+  if (s.length === 0) return false;
+  if (s === "0") return true;
+  if (s.startsWith("0b")) return /^[01]+$/.test(s.slice(2));
+  if (s.startsWith("0x")) return /^[0-9a-fA-F]+$/.test(s.slice(2));
+  if (s.startsWith("0o")) return /^[0-7]+$/.test(s.slice(2));
+  return /^[0-9]+$/.test(s);
+}
+
+function isValidDynaconfFloatString(raw: string): boolean {
+  let s = raw.replace(/_/g, "").toLowerCase();
+  if (s.length === 0) return false;
+  if (s[0] === "+" || s[0] === "-") s = s.slice(1);
+  if (s === ".inf" || s === ".nan") return true;
+  return /^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[-+]?[0-9]+)?$/.test(s);
+}
+
+function isValidDynaconfTimestampString(raw: string): boolean {
+  const m = DYNACONF_CONSTRUCTOR_TIMESTAMP_RE.exec(raw);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
     return false;
   }
-  const unsigned = raw.startsWith("+") || raw.startsWith("-") ? raw.slice(1) : raw;
-  const body =
-    unsigned.startsWith("0b") || unsigned.startsWith("0o") || unsigned.startsWith("0x")
-      ? unsigned.slice(2)
-      : unsigned;
-  return body.replace(/_/g, "").length > 0;
+  if (m[4] !== undefined) {
+    const hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = Number(m[6]);
+    if (hour > 23 || minute > 59 || second > 59) return false;
+    if (m[9] !== undefined) {
+      const tzHour = Number(m[9]);
+      const tzMinute = m[10] !== undefined ? Number(m[10]) : 0;
+      if (tzHour > 23 || tzMinute > 59) return false;
+    }
+  }
+  return true;
+}
+
+function isValidDynaconfBinaryString(raw: string): boolean {
+  if (!/^[\x00-\x7f]*$/.test(raw)) return false;
+  const stripped = raw.replace(/\s+/g, "");
+  if (stripped.length % 4 !== 0) return false;
+  return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(stripped);
+}
+
+function isValidDynaconfTaggedInt(node: Scalar): boolean {
+  if (typeof node.value === "bigint") return true;
+  const decoded = decodeYamlScalarText(node);
+  return decoded !== undefined && isValidDynaconfIntString(decoded);
 }
 
 function isValidDynaconfTaggedFloat(node: Scalar): boolean {
   if (typeof node.value === "number") return true;
-  if (typeof node.value !== "string") return false;
-  const raw = node.value;
-  const first = raw[0] ?? "";
-  return DYNACONF_FLOAT_FIRST_CHARS.includes(first) && DYNACONF_PLAIN_FLOAT_RE.test(raw);
+  const decoded = decodeYamlScalarText(node);
+  return decoded !== undefined && isValidDynaconfFloatString(decoded);
+}
+
+function isValidDynaconfTaggedBool(node: Scalar): boolean {
+  if (typeof node.value === "boolean") return true;
+  const decoded = decodeYamlScalarText(node);
+  return decoded !== undefined && DYNACONF_BOOL_VALUES.has(decoded.toLowerCase());
+}
+
+function isValidDynaconfPairsOrOmapSeq(node: YAMLSeq): boolean {
+  const srcToken = (
+    node as {
+      srcToken?: {
+        type?: string;
+        items?: Array<{
+          key?: unknown;
+          value?: { type?: string; start?: { source?: string } };
+        }>;
+      };
+    }
+  ).srcToken;
+  if (srcToken && Array.isArray(srcToken.items)) {
+    for (const item of srcToken.items) {
+      if (!item) return false;
+      if (item.key !== undefined) continue;
+      const val = item.value;
+      if (!val) return false;
+      const isSingleMapToken =
+        val.type === "block-map" ||
+        (val.type === "flow-collection" && val.start?.source === "{");
+      if (!isSingleMapToken) return false;
+    }
+  }
+  return true;
 }
 
 // Validate that a parsed YAML Document can be constructed by Bazarr+'s pinned
 // Dynaconf 3.2.13 YAML loader: valid syntax, mapping root, constructible via
 // `doc.toJS()` (catching unresolved aliases like `*missing` and invalid merge
-// sources like `<<: 123`), and no unsupported explicit tags (`!custom`) or
-// invalid tagged scalar/collection constructions (`!!int bad`, `!!float bad`,
-// `!!bool bad`, `!!null bad`, `!!map [1]`, `!!seq {k: 1}`).
+// sources like `<<: 123`), exact 12-tag `SafeConstructor` explicit-tag checks,
+// and implicit plain-scalar constructor checks (calendar timestamp validity,
+// malformed int/float literals, and reserved `=` / `<<` scalar values).
 function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
   if (doc.errors.length > 0) {
     return "config.yaml is not valid YAML";
@@ -323,79 +433,143 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
   } catch {
     return "config.yaml is not valid YAML";
   }
-  let tagError: string | null = null;
+  let validationError: string | null = null;
   visit(doc, {
-    Node(_key, node) {
-      if (tagError !== null) return visit.BREAK;
+    Node(key, node) {
+      if (validationError !== null) return visit.BREAK;
       const tag = (node as { tag?: unknown }).tag;
-      if (typeof tag !== "string" || tag.length === 0) return undefined;
-      if (!DYNACONF_SUPPORTED_YAML_TAGS.has(tag)) {
-        tagError = `config.yaml has unsupported YAML tag (${tag})`;
-        return visit.BREAK;
-      }
-      if (tag === "tag:yaml.org,2002:map" || tag === "tag:yaml.org,2002:set") {
-        if (!isMap(node)) {
-          tagError = `config.yaml has invalid ${tag} node`;
+      if (typeof tag === "string" && tag.length > 0) {
+        if (!DYNACONF_SUPPORTED_YAML_TAGS.has(tag)) {
+          validationError = `config.yaml has unsupported YAML tag (${tag})`;
           return visit.BREAK;
+        }
+        if (tag === "tag:yaml.org,2002:map" || tag === "tag:yaml.org,2002:set") {
+          if (!isMap(node)) {
+            validationError = `config.yaml has invalid ${tag} node`;
+            return visit.BREAK;
+          }
+          return undefined;
+        }
+        if (tag === "tag:yaml.org,2002:seq") {
+          if (!isSeq(node)) {
+            validationError = `config.yaml has invalid ${tag} node`;
+            return visit.BREAK;
+          }
+          return undefined;
+        }
+        if (tag === "tag:yaml.org,2002:omap" || tag === "tag:yaml.org,2002:pairs") {
+          if (!isSeq(node) || !isValidDynaconfPairsOrOmapSeq(node)) {
+            validationError = `config.yaml has invalid ${tag} node`;
+            return visit.BREAK;
+          }
+          return undefined;
+        }
+        if (!isScalar(node)) {
+          validationError = `config.yaml has invalid ${tag} scalar`;
+          return visit.BREAK;
+        }
+        if (tag === "tag:yaml.org,2002:int" && !isValidDynaconfTaggedInt(node)) {
+          validationError = "config.yaml has invalid !!int scalar";
+          return visit.BREAK;
+        }
+        if (tag === "tag:yaml.org,2002:float" && !isValidDynaconfTaggedFloat(node)) {
+          validationError = "config.yaml has invalid !!float scalar";
+          return visit.BREAK;
+        }
+        if (tag === "tag:yaml.org,2002:bool" && !isValidDynaconfTaggedBool(node)) {
+          validationError = "config.yaml has invalid !!bool scalar";
+          return visit.BREAK;
+        }
+        if (tag === "tag:yaml.org,2002:timestamp") {
+          const decoded = decodeYamlScalarText(node);
+          if (decoded === undefined || !isValidDynaconfTimestampString(decoded)) {
+            validationError = "config.yaml has invalid !!timestamp scalar";
+            return visit.BREAK;
+          }
+        }
+        if (tag === "tag:yaml.org,2002:binary") {
+          const decoded = decodeYamlScalarText(node);
+          if (decoded === undefined || !isValidDynaconfBinaryString(decoded)) {
+            validationError = "config.yaml has invalid !!binary scalar";
+            return visit.BREAK;
+          }
         }
         return undefined;
       }
+
+      // Check untagged plain scalars against Dynaconf 3.2.13's implicit
+      // constructor rules across the entire document.
       if (
-        tag === "tag:yaml.org,2002:seq" ||
-        tag === "tag:yaml.org,2002:omap" ||
-        tag === "tag:yaml.org,2002:pairs"
+        isScalar(node) &&
+        (node.type === Scalar.PLAIN || node.type === undefined) &&
+        typeof node.value === "string"
       ) {
-        if (!isSeq(node)) {
-          tagError = `config.yaml has invalid ${tag} node`;
+        const raw = node.value;
+        if (raw === "=") {
+          validationError = "config.yaml has unquoted '=' scalar rejected by Dynaconf";
           return visit.BREAK;
         }
-        return undefined;
-      }
-      if (!isScalar(node)) {
-        tagError = `config.yaml has invalid ${tag} scalar`;
-        return visit.BREAK;
-      }
-      if (tag === "tag:yaml.org,2002:int" && !isValidDynaconfTaggedInt(node)) {
-        tagError = "config.yaml has invalid !!int scalar";
-        return visit.BREAK;
-      }
-      if (tag === "tag:yaml.org,2002:float" && !isValidDynaconfTaggedFloat(node)) {
-        tagError = "config.yaml has invalid !!float scalar";
-        return visit.BREAK;
-      }
-      if (tag === "tag:yaml.org,2002:bool" && typeof node.value !== "boolean") {
-        tagError = "config.yaml has invalid !!bool scalar";
-        return visit.BREAK;
-      }
-      if (tag === "tag:yaml.org,2002:null" && node.value !== null) {
-        tagError = "config.yaml has invalid !!null scalar";
-        return visit.BREAK;
-      }
-      if (
-        tag === "tag:yaml.org,2002:timestamp" &&
-        (typeof node.value !== "string" || !DYNACONF_PLAIN_TIMESTAMP_RE.test(node.value))
-      ) {
-        tagError = "config.yaml has invalid !!timestamp scalar";
-        return visit.BREAK;
-      }
-      if (tag === "tag:yaml.org,2002:binary") {
-        const src = (node as { srcToken?: { source?: string } }).srcToken?.source;
-        if (typeof src === "string" && !/^[A-Za-z0-9+/=\s]*$/.test(src)) {
-          tagError = "config.yaml has invalid !!binary scalar";
+        if (raw === "<<" && key !== "key") {
+          validationError = "config.yaml has unquoted '<<' scalar rejected by Dynaconf";
+          return visit.BREAK;
+        }
+        const first = raw[0] ?? "";
+        if (
+          DYNACONF_TIMESTAMP_FIRST_CHARS.includes(first) &&
+          DYNACONF_PLAIN_TIMESTAMP_RE.test(raw) &&
+          !isValidDynaconfTimestampString(raw)
+        ) {
+          validationError = `config.yaml has invalid timestamp (${raw})`;
+          return visit.BREAK;
+        }
+        if (
+          DYNACONF_INT_FIRST_CHARS.includes(first) &&
+          DYNACONF_PLAIN_INT_RE.test(raw) &&
+          !isValidDynaconfIntString(raw)
+        ) {
+          validationError = `config.yaml has invalid integer literal (${raw})`;
+          return visit.BREAK;
+        }
+        if (
+          DYNACONF_FLOAT_FIRST_CHARS.includes(first) &&
+          DYNACONF_PLAIN_FLOAT_RE.test(raw) &&
+          !isValidDynaconfFloatString(raw)
+        ) {
+          validationError = `config.yaml has invalid float literal (${raw})`;
           return visit.BREAK;
         }
       }
       return undefined;
     },
   });
-  return tagError;
+  return validationError;
+}
+
+function validateMasterEncryptionKeyInDoc(doc: YAML.Document): string | null {
+  const generalSection = getSectionNode(doc, "general");
+  if (!generalSection) return null;
+  const res = resolveDynaconfStringScalar(
+    doc,
+    getMapEntryWithMerge(doc, generalSection, "secrets_encryption_key"),
+  );
+  if (res.kind === "non-string") {
+    return `config.yaml has non-string general.secrets_encryption_key (${res.reason}); restore config.yaml from backup before proceeding`;
+  }
+  if (
+    res.kind === "string" &&
+    !isEncryptedBazarrSecret(res.value) &&
+    isDynaconfConverterDirective(res.value)
+  ) {
+    return "config.yaml has general.secrets_encryption_key starting with a Dynaconf conversion directive that Bazarr+ cannot load literally; restore config.yaml from backup before proceeding";
+  }
+  return null;
 }
 
 export function validateBazarrYamlForDynaconf(
   yamlText: string,
 ): { ok: true } | { ok: false; reason: string } {
   const doc = parseBazarrYamlDocument(yamlText);
-  const err = validateYamlDocForDynaconf(doc);
+  const err = validateYamlDocForDynaconf(doc) ?? validateMasterEncryptionKeyInDoc(doc);
   return err ? { ok: false, reason: err } : { ok: true };
 }
 
@@ -462,29 +636,32 @@ export function validateBazarrAuthConfig(
       };
     }
   }
+  const masterKeyError = validateMasterEncryptionKeyInDoc(doc);
+  if (masterKeyError) {
+    return { ok: false, reason: masterKeyError };
+  }
   const generalSection = getSectionNode(doc, "general");
   if (generalSection) {
-    for (const field of ["flask_secret_key", "secrets_encryption_key"] as const) {
-      const res = resolveDynaconfStringScalar(
-        doc,
-        getMapEntryWithMerge(doc, generalSection, field),
-      );
-      if (res.kind === "non-string" && field === "flask_secret_key") {
-        return {
-          ok: false,
-          reason: `config.yaml has non-string general.flask_secret_key (${res.reason})`,
-        };
-      }
-      if (
-        res.kind === "string" &&
-        !isEncryptedBazarrSecret(res.value) &&
-        isDynaconfConverterDirective(res.value)
-      ) {
-        return {
-          ok: false,
-          reason: `config.yaml has general.${field} starting with a Dynaconf conversion directive that Bazarr+ cannot load literally`,
-        };
-      }
+    const res = resolveDynaconfStringScalar(
+      doc,
+      getMapEntryWithMerge(doc, generalSection, "flask_secret_key"),
+    );
+    if (res.kind === "non-string") {
+      return {
+        ok: false,
+        reason: `config.yaml has non-string general.flask_secret_key (${res.reason})`,
+      };
+    }
+    if (
+      res.kind === "string" &&
+      !isEncryptedBazarrSecret(res.value) &&
+      isDynaconfConverterDirective(res.value)
+    ) {
+      return {
+        ok: false,
+        reason:
+          "config.yaml has general.flask_secret_key starting with a Dynaconf conversion directive that Bazarr+ cannot load literally",
+      };
     }
   }
   return { ok: true };
@@ -1209,6 +1386,12 @@ export function bazarrConfigMatchesAdminPassword(
 // large integers, and emits YAML 1.1/1.2-compatible scientific notation (`1.0e-7`).
 function stringifyYamlNumberSafe({ format, minFractionDigits, value }: Scalar): string {
   if (typeof value === "bigint") return String(value);
+  if (typeof value === "string") {
+    // Preserve valid Dynaconf tagged underscore/prefix numeric scalars
+    // (e.g. `!!int 1_000`, `!!float 1_000.5`) verbatim instead of coercing
+    // through Number() to `.nan`.
+    return value;
+  }
   const num = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(num)) return Number.isNaN(num) ? ".nan" : num < 0 ? "-.inf" : ".inf";
   let n = Object.is(num, -0) ? "-0" : JSON.stringify(num);
@@ -1258,7 +1441,7 @@ const DYNACONF_FLOAT_EXP_RE =
   /^[-+]?(?:[0-9]+(?:\.[0-9]*)?[eE][-+]?[0-9]+|\.[0-9]+[eE][-+][0-9]+)$/;
 
 function parseBazarrYamlDocument(yamlText: string): YAML.Document {
-  return YAML.parseDocument(yamlText, {
+  const doc = YAML.parseDocument(yamlText, {
     keepSourceTokens: true,
     intAsBigInt: true,
     merge: true,
@@ -1266,6 +1449,24 @@ function parseBazarrYamlDocument(yamlText: string): YAML.Document {
       SIGNED_FLOAT_TAG,
       ...tags.map((t) => {
         if (typeof t !== "object" || t === null || "collection" in t) return t;
+        if (t.tag === "tag:yaml.org,2002:bool") {
+          return {
+            ...t,
+            stringify(item: Scalar) {
+              if (typeof item.value === "boolean") return item.value ? "true" : "false";
+              if (typeof item.value === "string") {
+                const lower = item.value.toLowerCase();
+                if (lower === "false" || lower === "n" || lower === "no" || lower === "off") {
+                  return "false";
+                }
+                if (lower === "true" || lower === "y" || lower === "yes" || lower === "on") {
+                  return "true";
+                }
+              }
+              return String(item.value);
+            },
+          };
+        }
         if (t.tag === "tag:yaml.org,2002:float" && t.format === "EXP") {
           return { ...t, test: DYNACONF_FLOAT_EXP_RE, stringify: stringifyYamlExpSafe };
         }
@@ -1276,6 +1477,16 @@ function parseBazarrYamlDocument(yamlText: string): YAML.Document {
       }),
     ],
   });
+  // `yaml` v2 appends `tag:yaml.org,2002:merge` AFTER `customTags` when
+  // `merge: true`, and its default `identify` matches plain string `"<<"` too,
+  // silently unquoting quoted `"<<"` scalars into `<<`. Clone and restrict it
+  // to real `Symbol(<<)` merge keys without mutating the shared tag singleton.
+  doc.schema.tags = doc.schema.tags.map((tag) =>
+    tag && typeof tag === "object" && "tag" in tag && tag.tag === "tag:yaml.org,2002:merge"
+      ? { ...tag, identify: (value: unknown) => typeof value === "symbol" }
+      : tag,
+  );
+  return doc;
 }
 
 // Merge installer-owned wiring keys into an existing Bazarr+ config.yaml using
@@ -1292,7 +1503,8 @@ export function mergeBazarrConfig(
   mergeOpts: MergeBazarrConfigOptions = {},
 ): string {
   const outDoc = parseBazarrYamlDocument(existingYaml);
-  const syntaxError = validateYamlDocForDynaconf(outDoc);
+  const syntaxError =
+    validateYamlDocForDynaconf(outDoc) ?? validateMasterEncryptionKeyInDoc(outDoc);
   if (syntaxError) {
     throw new Error(`existing Bazarr ${syntaxError}`);
   }

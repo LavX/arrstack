@@ -971,8 +971,14 @@ describe("bazarr config.yaml", () => {
 
     const unquotedMergeValYaml = "auth: {type: form, apikey: <<}\n";
     expect(readExistingBazarrApiKey(unquotedMergeValYaml)).toBeUndefined();
-    expect(mergeBazarrConfig(unquotedMergeValYaml, opts, { syncCredentials: true })).toContain(
-      `apikey: "${opts.bazarrApiKey}"`,
+    expect(validateBazarrAuthConfig(unquotedMergeValYaml).ok).toBe(false);
+    expect(() =>
+      mergeBazarrConfig(unquotedMergeValYaml, opts, { syncCredentials: true }),
+    ).toThrow(/unquoted '<<'/i);
+    const quotedMergeValYaml = 'auth: {type: form, apikey: "<<"}\n';
+    expect(validateBazarrAuthConfig(quotedMergeValYaml).ok).toBe(true);
+    expect(mergeBazarrConfig(quotedMergeValYaml, opts, { syncCredentials: true })).toContain(
+      'apikey: "<<"',
     );
 
     // Pinned Dynaconf 3.2.13 converter prefix matching: `@int`, `@integer`, `@stranger`,
@@ -987,18 +993,51 @@ describe("bazarr config.yaml", () => {
 
     // validateBazarrAuthConfig and mergeBazarrConfig reject unresolved aliases (`*missing`),
     // invalid merge sources (`<<: 123`), unsupported explicit tags (`!custom`), invalid tagged
-    // scalars (`!!int bad`), converter-prefixed Flask secrets (`@integer`), and numeric
-    // auth.type (`123`) cleanly without throwing on BigInt.
+    // scalars/collections (`!!int bad`, `!!binary YQ`, `!!pairs [one]`, `!!omap [one]`,
+    // `!!bool maybe`, `!!timestamp 2026-02-31`), invalid implicit scalars (`2026-02-31`, `=`),
+    // non-string `general.secrets_encryption_key`, converter-prefixed Flask secrets (`@integer`),
+    // and numeric auth.type (`123`) cleanly without throwing on BigInt.
     for (const invalidConstructionYaml of [
       "auth:\n  type: form\n  username: *missing\n  apikey: abc\n",
       "auth:\n  type: form\n  apikey: abc\n  <<: 123\n",
       "auth:\n  type: !custom form\n  apikey: abc\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!int bad\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!binary YQ\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!pairs [one]\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [one]\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool maybe\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!timestamp 2026-02-31\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: 2026-02-31\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: =\n",
+      "auth:\n  type: form\n  apikey: abc\ngeneral:\n  secrets_encryption_key: 123\n",
     ]) {
       expect(validateBazarrAuthConfig(invalidConstructionYaml).ok).toBe(false);
       expect(() =>
         mergeBazarrConfig(invalidConstructionYaml, opts, { syncCredentials: true }),
       ).toThrow();
+    }
+
+    // Valid Dynaconf 3.2.13 explicit tags (`!!int 1_000`, `!!float 1_000.5`, `!!float 1`,
+    // `!!bool yes`, `!!bool no`, `!!timestamp 2026-01-01`, `!!binary "YQ=="`, `!!pairs`,
+    // `!!omap`) pass validation, survive mergeBazarrConfig without `.nan` corruption or
+    // boolean inversion, and pass re-validation.
+    for (const [snippet, expectedSubstr] of [
+      ["provider:\n  v: !!int 1_000\n", "!!int 1_000"],
+      ["provider:\n  v: !!float 1_000.5\n", "!!float 1_000.5"],
+      ["provider:\n  v: !!float 1\n", "!!float 1"],
+      ["provider:\n  v: !!bool yes\n", "!!bool true"],
+      ["provider:\n  v: !!bool no\n", "!!bool false"],
+      ["provider:\n  v: !!timestamp 2026-01-01\n", "2026-01-01"],
+      ['provider:\n  v: !!binary "YQ=="\n', "YQ=="],
+      ["provider:\n  v: !!pairs [{a: 1}, {b: 2}]\n", "!!pairs"],
+      ["provider:\n  v: !!omap [{a: 1}, {b: 2}]\n", "!!omap"],
+    ] as const) {
+      const validTagYaml = `auth:\n  type: form\n  apikey: abc\n${snippet}`;
+      expect(validateBazarrAuthConfig(validTagYaml).ok).toBe(true);
+      const mergedTagYaml = mergeBazarrConfig(validTagYaml, opts, { syncCredentials: true });
+      expect(mergedTagYaml).not.toContain(".nan");
+      expect(mergedTagYaml).toContain(expectedSubstr);
+      expect(validateBazarrAuthConfig(mergedTagYaml).ok).toBe(true);
     }
     const numTypeCheck = validateBazarrAuthConfig("auth:\n  type: 123\n  apikey: abc\n");
     expect(numTypeCheck.ok).toBe(false);

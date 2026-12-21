@@ -2054,7 +2054,6 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
     "auth:\n  type: form\n  apikey: 0b1101\n",
     "auth:\n  type: form\n  apikey: 1_000\n",
     "auth:\n  type: form\n  apikey: 2026-01-01\n",
-    "auth:\n  type: form\n  apikey: <<\n",
     "auth:\n  type: form\n  apikey: !!int 123\n",
   ]) {
     const paddedKeyDir = makeInstallDir(true, false);
@@ -2128,6 +2127,30 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
     [
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!int bad\n",
       /invalid !!int scalar/i,
+    ],
+    [
+      "auth:\n  type: form\n  apikey: abc\ngeneral:\n  secrets_encryption_key: 123\n",
+      /non-string general\.secrets_encryption_key/i,
+    ],
+    [
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!binary YQ\n",
+      /invalid !!binary scalar/i,
+    ],
+    [
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!pairs [one]\n",
+      /invalid tag:yaml\.org,2002:pairs/i,
+    ],
+    [
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: 2026-02-31\n",
+      /invalid timestamp/i,
+    ],
+    [
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: =\n",
+      /unquoted '='/i,
+    ],
+    [
+      "auth:\n  type: form\n  apikey: <<\n",
+      /unquoted '<<'/i,
     ],
   ] as const) {
     const badAuthDir = makeInstallDir(true, false);

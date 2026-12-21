@@ -3026,6 +3026,9 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           "auth:\n  type: form\n  username: *missing\n  apikey: abc\n",
           "auth:\n  type: !custom form\n  apikey: abc\n",
           "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!int bad\n",
+          "auth:\n  type: form\n  apikey: abc\ngeneral:\n  secrets_encryption_key: 123\n",
+          "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!binary YQ\n",
+          "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: 2026-02-31\n",
         ]) {
           const badSyntaxDir = mkdtempSync(join(tmpdir(), "arrstack-bad-syntax-"));
           const badSyntaxStorage = mkdtempSync(join(tmpdir(), "arrstack-bad-syntax-storage-"));

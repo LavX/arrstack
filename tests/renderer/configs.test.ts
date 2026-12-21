@@ -1037,6 +1037,14 @@ describe("bazarr config.yaml", () => {
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  <<: !!pairs [{{x: 1}: b}]\n",
       "auth:\n  type: form\n  apikey: abc\nentries: &e !!pairs [{{x: 1}: b}]\nprovider:\n  <<: *e\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  <<: !!pairs [!!map {{x: 1}: b}]\n",
+      "defaults: {&m <<: {abc: 1}}\nauth: {type: form, apikey: abc}\nprovider: {*m : !!pairs [{{x: 1}: b}]}\n",
+      "defaults: {&m <<: {abc: 1}}\nauth: {type: form, apikey: abc}\nprovider: {*m : 123}\n",
+      "defaults: {&m <<: {abc: 1}}\nauth: {type: form, apikey: abc}\nprovider: {*m : [123]}\n",
+      "defaults: {&m <<: {abc: 1}}\nauth: {type: form, apikey: abc}\nprovider: {a: *m}\n",
+      "defaults: {&m <<: {abc: 1}}\nauth: {type: form, apikey: abc}\nprovider: [*m]\n",
+      "defaults: {&m <<: {abc: 1}}\nauth: {type: form, apikey: abc}\nprovider: !!omap [{*m : {a: 1}}]\n",
+      "defaults: {&m <<: {abc: 1}}\nauth: {type: form, apikey: abc}\nprovider: !!pairs [{*m : {a: 1}}]\n",
+      "defaults: {&m <<: {abc: 1}}\nauth: {type: form, apikey: abc}\nprovider:\n  <<: {a: 1}\n  *m : {b: 2}\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool maybe\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool |\n    no\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool |-\n    no \n",
@@ -1148,6 +1156,8 @@ describe("bazarr config.yaml", () => {
       ["provider: !!pairs [!!map {{x: 1}: b}]\n", "!!pairs"],
       ["provider:\n  <<: !!pairs [{x: b}]\n", "!!pairs"],
       ["entries: &e !!pairs [{x: b}]\nprovider:\n  <<: *e\n", "*e"],
+      ['defaults: {&m "<<": 1}\nprovider: {*m : 2}\n', "*m"],
+      ["defaults: {&m !!str <<: 1}\nprovider: {*m : 2}\n", "*m"],
     ] as const) {
       const validTagYaml = `auth:\n  type: form\n  apikey: abc\n${snippet}`;
       expect(validateBazarrAuthConfig(validTagYaml).ok).toBe(true);
@@ -1184,14 +1194,30 @@ describe("bazarr config.yaml", () => {
     expect(parsedPyEqSeq.auth["true"]).toBe("x");
     expect(parsedPyEqSeq.auth["1"]).toBeUndefined();
 
-    // Rescues an anchor on an explicit key when replaced by the first-inserted merged key type.
+    // Rescues an anchor on an explicit key when replaced by the first-inserted merged key type,
+    // and preserves explicit-key comments (`# important notes`) across key-type replacement.
     const mergeAnchoredKey =
-      "auth:\n  type: form\n  apikey: abc\n  <<: {1: a}\n  &k true: b\nother: *k\n";
+      "auth:\n  type: form\n  apikey: abc\n  <<: {1: a}\n  # important notes\n  &k true: b\nother: *k\n";
     const mergedAnchoredKey = mergeBazarrConfig(mergeAnchoredKey, opts, { syncCredentials: true });
     expect(validateBazarrAuthConfig(mergedAnchoredKey).ok).toBe(true);
+    expect(mergedAnchoredKey).toContain("# important notes");
     const parsedAnchoredKey = YAML.parse(mergedAnchoredKey, { merge: true });
     expect(parsedAnchoredKey.auth["1"]).toBe("b");
     expect(parsedAnchoredKey.other).toBe(true);
+
+    // Aliased merge keys (`&m <<` / `*m`) resolve across validation, auth readers, and expansion.
+    const aliasedMergeAuth = "defaults: {&m <<: {abc: 1}}\nauth: {*m : {type: form, apikey: abc}}\n";
+    expect(validateBazarrAuthConfig(aliasedMergeAuth).ok).toBe(true);
+    expect(readExistingBazarrAuthType(aliasedMergeAuth)).toBe("form");
+    const mergedAliasedAuth = mergeBazarrConfig(aliasedMergeAuth, opts, { syncCredentials: true });
+    expect(validateBazarrAuthConfig(mergedAliasedAuth).ok).toBe(true);
+    expect(readExistingBazarrAuthType(mergedAliasedAuth)).toBe("form");
+
+    const aliasedMergeRescued = "auth: {&m <<: {type: form, apikey: abc}}\nprovider: {*m : {x: 1}}\n";
+    expect(validateBazarrAuthConfig(aliasedMergeRescued).ok).toBe(true);
+    const mergedAliasedRescued = mergeBazarrConfig(aliasedMergeRescued, opts, { syncCredentials: true });
+    expect(validateBazarrAuthConfig(mergedAliasedRescued).ok).toBe(true);
+    expect(YAML.parse(mergedAliasedRescued, { merge: true }).provider).toEqual({ x: 1 });
     expect(readExistingBazarrAuthType("auth: {type: form, type: null, apikey: abc}\n")).toBeUndefined();
     const numTypeCheck = validateBazarrAuthConfig("auth:\n  type: 123\n  apikey: abc\n");
     expect(numTypeCheck.ok).toBe(false);

@@ -217,12 +217,12 @@ function collectTopLevelKeysWithMerge(
   if (visited.has(map)) return;
   visited.add(map);
   for (const pair of map.items) {
-    if (isYamlMergeKey(pair.key)) continue;
+    if (isYamlMergeKey(pair.key, doc)) continue;
     const k = getYamlKeyValue(doc, pair.key);
     if (typeof k === "string") out.add(k);
   }
   for (const pair of map.items) {
-    if (!isYamlMergeKey(pair.key)) continue;
+    if (!isYamlMergeKey(pair.key, doc)) continue;
     const rawVal = resolveYamlNode(doc, pair.value);
     const sources: unknown[] = isSeq(rawVal)
       ? rawVal.items.map((item) => resolveYamlNode(doc, item))
@@ -582,7 +582,7 @@ function validateMergeSourceKeys(
   nextVisited.add(resolved);
   const checkMapSource = (src: YAMLMap): string | null => {
     for (const pair of src.items) {
-      if (isYamlMergeKey(pair.key)) {
+      if (isYamlMergeKey(pair.key, doc)) {
         const nestedErr = validateMergeSourceKeys(doc, pair.value, nextVisited);
         if (nestedErr !== null) return nestedErr;
         continue;
@@ -599,20 +599,22 @@ function validateMergeSourceKeys(
   if (isSeq(resolved)) {
     for (const item of resolved.items) {
       const sub = resolveYamlNode(doc, item);
-      if (isMap(sub)) {
-        const subErr = checkMapSource(sub);
-        if (subErr !== null) return subErr;
+      if (!isMap(sub)) {
+        return "config.yaml has invalid merge source";
       }
+      const subErr = checkMapSource(sub);
+      if (subErr !== null) return subErr;
     }
+    return null;
   }
-  return null;
+  return "config.yaml has invalid merge source";
 }
 
 function validateYamlMapKeys(doc: YAML.Document, map: YAMLMap): string | null {
   let seenMerge = false;
   const seenKeys = new Set<string>();
   for (const pair of map.items) {
-    if (isYamlMergeKey(pair.key)) {
+    if (isYamlMergeKey(pair.key, doc)) {
       if (seenMerge) {
         return "config.yaml has duplicate merge key in mapping";
       }
@@ -775,7 +777,7 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
               validationError = `config.yaml has invalid ${tag} node`;
               return visit.BREAK;
             }
-            if (isYamlMergeKey(pair.key)) {
+            if (isYamlMergeKey(pair.key, doc)) {
               validationError = `config.yaml has unquoted merge key in ${tag}`;
               return visit.BREAK;
             }
@@ -837,9 +839,13 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
       }
 
       if (isAlias(node)) {
+        const resolved = resolveYamlNode(doc, node);
+        if (key !== "key" && isYamlMergeKey(resolved, doc)) {
+          validationError = "config.yaml has unquoted '<<' scalar rejected by Dynaconf";
+          return visit.BREAK;
+        }
         const parent = path[path.length - 1];
         if (!pairsOrOmapSeqs.has(parent)) {
-          const resolved = resolveYamlNode(doc, node);
           if (isMap(resolved) && pairsOrOmapEntryMaps.has(resolved)) {
             const mapErr = validateYamlMapKeys(doc, resolved);
             if (mapErr !== null) {
@@ -915,7 +921,7 @@ function checkManagedSectionKeysInDoc(doc: YAML.Document): string | null {
     if (visited.has(map)) return null;
     visited.add(map);
     for (const pair of map.items) {
-      if (isYamlMergeKey(pair.key)) {
+      if (isYamlMergeKey(pair.key, doc)) {
         const rawVal = resolveYamlNode(doc, pair.value);
         const sources: unknown[] = isSeq(rawVal)
           ? rawVal.items.map((item) => resolveYamlNode(doc, item))
@@ -1384,13 +1390,19 @@ function resolveYamlNode(doc: YAML.Document, node: unknown): unknown {
   return cur;
 }
 
-function isYamlMergeKey(key: unknown): boolean {
-  if (!isScalar(key)) return false;
+function isYamlMergeKey(key: unknown, doc?: YAML.Document): boolean {
+  const resolved = doc ? resolveYamlNode(doc, key) : key;
+  if (!isScalar(resolved)) return false;
   // Explicitly string-tagged keys (`!!str <<: ...`) are literal string keys
   // named "<<", never YAML 1.1 merge instructions.
-  if (key.tag && key.tag !== "tag:yaml.org,2002:merge") return false;
-  if (typeof key.value === "symbol" && key.source === "<<") return true;
-  return key.value === "<<" && (key.type === Scalar.PLAIN || key.type === undefined);
+  if (resolved.tag && resolved.tag !== "tag:yaml.org,2002:merge") return false;
+  if (
+    typeof resolved.value === "symbol" &&
+    (resolved.source === "<<" || resolved.value.description === "<<")
+  ) {
+    return true;
+  }
+  return resolved.value === "<<" && (resolved.type === Scalar.PLAIN || resolved.type === undefined);
 }
 
 function getYamlKeyValue(doc: YAML.Document, key: unknown): unknown {
@@ -1482,10 +1494,26 @@ function cloneMaterialized(
 // Materialize any aliased mapping keys (`*k: value`) in `map` to cloned
 // resolved keys so `YAMLMap.has()` / `getIn()` / `setIn()` match the same
 // keys as Dynaconf / ruamel instead of appending duplicate literal keys.
+function copyYamlNodePresentation(fromNode: unknown, toNode: unknown): void {
+  if (!fromNode || typeof fromNode !== "object" || !toNode || typeof toNode !== "object") return;
+  const src = fromNode as { commentBefore?: string | null; comment?: string | null; spaceBefore?: boolean };
+  const dst = toNode as { commentBefore?: string | null; comment?: string | null; spaceBefore?: boolean };
+  dst.commentBefore = src.commentBefore ?? null;
+  dst.comment = src.comment ?? null;
+  if (src.spaceBefore !== undefined) {
+    dst.spaceBefore = src.spaceBefore;
+  } else {
+    delete dst.spaceBefore;
+  }
+}
+
 function materializeAliasedKeysInMap(doc: YAML.Document, map: YAMLMap): void {
   for (const pair of map.items) {
     if (isAlias(pair.key)) {
-      pair.key = cloneMaterialized(doc, pair.key);
+      const oldKey = pair.key;
+      const newKey = cloneMaterialized(doc, oldKey);
+      copyYamlNodePresentation(oldKey, newKey);
+      pair.key = newKey;
     }
   }
 }
@@ -1502,13 +1530,13 @@ function getMapEntryWithMerge(
   if (visited.has(map)) return undefined;
   visited.add(map);
   for (const pair of map.items) {
-    if (isYamlMergeKey(pair.key)) continue;
+    if (isYamlMergeKey(pair.key, doc)) continue;
     if (getYamlKeyValue(doc, pair.key) === keyName) {
       return pair.value;
     }
   }
   for (const pair of map.items) {
-    if (!isYamlMergeKey(pair.key)) continue;
+    if (!isYamlMergeKey(pair.key, doc)) continue;
     const rawVal = resolveYamlNode(doc, pair.value);
     const sources: unknown[] = isSeq(rawVal)
       ? rawVal.items.map((item) => resolveYamlNode(doc, item))
@@ -1594,12 +1622,12 @@ function expandMergeKeysInMap(
 ): void {
   if (visited.has(map)) return;
   visited.add(map);
-  const mergePairs = map.items.filter((pair) => isYamlMergeKey(pair.key));
+  const mergePairs = map.items.filter((pair) => isYamlMergeKey(pair.key, doc));
   if (mergePairs.length === 0) return;
 
   const explicitPairsByKey = new Map<string, Pair>();
   for (const pair of map.items) {
-    if (isYamlMergeKey(pair.key)) continue;
+    if (isYamlMergeKey(pair.key, doc)) continue;
     explicitPairsByKey.set(canonicalPythonKey(doc, pair.key, true), pair);
   }
 
@@ -1613,7 +1641,7 @@ function expandMergeKeysInMap(
     nextSeen.add(src);
     const collected: Pair[] = [];
     for (const pair of src.items) {
-      if (!isYamlMergeKey(pair.key)) continue;
+      if (!isYamlMergeKey(pair.key, doc)) continue;
       const val = resolveYamlNode(doc, pair.value);
       const targets = isSeq(val)
         ? [...val.items].reverse().map((item) => resolveYamlNode(doc, item))
@@ -1625,7 +1653,7 @@ function expandMergeKeysInMap(
       }
     }
     for (const pair of src.items) {
-      if (!isYamlMergeKey(pair.key)) {
+      if (!isYamlMergeKey(pair.key, doc)) {
         collected.push(pair);
       }
     }
@@ -1638,7 +1666,7 @@ function expandMergeKeysInMap(
   // anchors by exact node identity.
   for (let i = 0; i < map.items.length; i += 1) {
     const mergePair = map.items[i];
-    if (!isYamlMergeKey(mergePair.key)) continue;
+    if (!isYamlMergeKey(mergePair.key, doc)) continue;
     const val = resolveYamlNode(doc, mergePair.value);
     const targets = isSeq(val)
       ? [...val.items].reverse().map((item) => resolveYamlNode(doc, item))
@@ -1661,15 +1689,20 @@ function expandMergeKeysInMap(
       const explicitPair = explicitPairsByKey.get(k);
       if (explicitPair) {
         if (!k.startsWith("str:")) {
-          const keyAnchors = collectAnchoredNodes(explicitPair.key);
-          rescueAliasesToNodes(doc, keyAnchors, explicitPair.key);
-          explicitPair.key = cloneMaterialized(doc, firstKey);
+          const oldKey = explicitPair.key;
+          const keyAnchors = collectAnchoredNodes(oldKey);
+          rescueAliasesToNodes(doc, keyAnchors, oldKey);
+          const newKey = cloneMaterialized(doc, firstKey);
+          copyYamlNodePresentation(oldKey, newKey);
+          explicitPair.key = newKey;
         }
         continue;
       }
       const cloned = cloneMaterialized(doc, lastPair) as Pair;
       if (lastPair.key !== firstKey && !k.startsWith("str:")) {
-        cloned.key = cloneMaterialized(doc, firstKey);
+        const newKey = cloneMaterialized(doc, firstKey);
+        copyYamlNodePresentation(cloned.key, newKey);
+        cloned.key = newKey;
       }
       toAdd.push(cloned);
       explicitPairsByKey.set(k, cloned);
@@ -2076,7 +2109,7 @@ export function mergeBazarrConfig(
   const rootMap = outDoc.contents;
   const findStringPair = (map: YAMLMap, keyName: string): Pair | undefined =>
     map.items.find(
-      (pair) => !isYamlMergeKey(pair.key) && getYamlKeyValue(outDoc, pair.key) === keyName,
+      (pair) => !isYamlMergeKey(pair.key, outDoc) && getYamlKeyValue(outDoc, pair.key) === keyName,
     );
   const getSectionMap = (name: string): YAMLMap | undefined => {
     const pair = findStringPair(rootMap, name);

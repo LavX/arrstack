@@ -571,6 +571,43 @@ function canonicalPythonKey(
   return `str:${String(resolved.value ?? "")}`;
 }
 
+function validateMergeSourceKeys(
+  doc: YAML.Document,
+  valueNode: unknown,
+  visited = new Set<unknown>(),
+): string | null {
+  const resolved = resolveYamlNode(doc, valueNode);
+  if (visited.has(resolved)) return null;
+  const nextVisited = new Set(visited);
+  nextVisited.add(resolved);
+  const checkMapSource = (src: YAMLMap): string | null => {
+    for (const pair of src.items) {
+      if (isYamlMergeKey(pair.key)) {
+        const nestedErr = validateMergeSourceKeys(doc, pair.value, nextVisited);
+        if (nestedErr !== null) return nestedErr;
+        continue;
+      }
+      if (canonicalPythonKey(doc, pair.key, true) === "__UNHASHABLE__") {
+        return "config.yaml has unhashable key in merge source";
+      }
+    }
+    return null;
+  };
+  if (isMap(resolved)) {
+    return checkMapSource(resolved);
+  }
+  if (isSeq(resolved)) {
+    for (const item of resolved.items) {
+      const sub = resolveYamlNode(doc, item);
+      if (isMap(sub)) {
+        const subErr = checkMapSource(sub);
+        if (subErr !== null) return subErr;
+      }
+    }
+  }
+  return null;
+}
+
 function validateYamlMapKeys(doc: YAML.Document, map: YAMLMap): string | null {
   let seenMerge = false;
   const seenKeys = new Set<string>();
@@ -580,6 +617,8 @@ function validateYamlMapKeys(doc: YAML.Document, map: YAMLMap): string | null {
         return "config.yaml has duplicate merge key in mapping";
       }
       seenMerge = true;
+      const mergeErr = validateMergeSourceKeys(doc, pair.value);
+      if (mergeErr !== null) return mergeErr;
       continue;
     }
     const canonical = canonicalPythonKey(doc, pair.key, true);
@@ -704,10 +743,12 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
             validationError = `config.yaml has invalid ${tag} node`;
             return visit.BREAK;
           }
-          const mapErr = validateYamlMapKeys(doc, node);
-          if (mapErr !== null) {
-            validationError = mapErr;
-            return visit.BREAK;
+          if (!(tag === "tag:yaml.org,2002:map" && pairsOrOmapEntryMaps.has(node))) {
+            const mapErr = validateYamlMapKeys(doc, node);
+            if (mapErr !== null) {
+              validationError = mapErr;
+              return visit.BREAK;
+            }
           }
           return undefined;
         }
@@ -1556,29 +1597,36 @@ function expandMergeKeysInMap(
   const mergePairs = map.items.filter((pair) => isYamlMergeKey(pair.key));
   if (mergePairs.length === 0) return;
 
-  const existingKeys = new Set<string>();
+  const explicitPairsByKey = new Map<string, Pair>();
   for (const pair of map.items) {
     if (isYamlMergeKey(pair.key)) continue;
-    existingKeys.add(canonicalPythonKey(doc, pair.key, true));
+    explicitPairsByKey.set(canonicalPythonKey(doc, pair.key, true), pair);
   }
 
-  const collectMergedPairs = (src: YAMLMap, seen: Set<unknown>): Pair[] => {
+  // Collect merged pairs in Dynaconf 3.2.13's exact Python insertion order
+  // (`flatten_mapping`: nested merges in reversed sequence order first, then
+  // own direct pairs), so the first inserted Python-equivalent key object
+  // survives while the highest-precedence value wins.
+  const collectMergedPairsInPythonOrder = (src: YAMLMap, seen: Set<unknown>): Pair[] => {
     if (seen.has(src)) return [];
-    seen.add(src);
+    const nextSeen = new Set(seen);
+    nextSeen.add(src);
     const collected: Pair[] = [];
-    for (const pair of src.items) {
-      if (!isYamlMergeKey(pair.key)) {
-        collected.push(pair);
-      }
-    }
     for (const pair of src.items) {
       if (!isYamlMergeKey(pair.key)) continue;
       const val = resolveYamlNode(doc, pair.value);
-      const targets = isSeq(val) ? val.items.map((item) => resolveYamlNode(doc, item)) : [val];
+      const targets = isSeq(val)
+        ? [...val.items].reverse().map((item) => resolveYamlNode(doc, item))
+        : [val];
       for (const target of targets) {
         if (isMap(target)) {
-          collected.push(...collectMergedPairs(target, seen));
+          collected.push(...collectMergedPairsInPythonOrder(target, nextSeen));
         }
+      }
+    }
+    for (const pair of src.items) {
+      if (!isYamlMergeKey(pair.key)) {
+        collected.push(pair);
       }
     }
     return collected;
@@ -1591,17 +1639,40 @@ function expandMergeKeysInMap(
   for (let i = 0; i < map.items.length; i += 1) {
     const mergePair = map.items[i];
     if (!isYamlMergeKey(mergePair.key)) continue;
-    const toAdd: Pair[] = [];
     const val = resolveYamlNode(doc, mergePair.value);
-    const targets = isSeq(val) ? val.items.map((item) => resolveYamlNode(doc, item)) : [val];
+    const targets = isSeq(val)
+      ? [...val.items].reverse().map((item) => resolveYamlNode(doc, item))
+      : [val];
+    const mergedByKey = new Map<string, { firstKey: unknown; lastPair: Pair }>();
     for (const target of targets) {
       if (!isMap(target)) continue;
-      for (const pair of collectMergedPairs(target, new Set(visited))) {
+      for (const pair of collectMergedPairsInPythonOrder(target, new Set(visited))) {
         const k = canonicalPythonKey(doc, pair.key, true);
-        if (existingKeys.has(k)) continue;
-        existingKeys.add(k);
-        toAdd.push(cloneMaterialized(doc, pair) as Pair);
+        const prev = mergedByKey.get(k);
+        if (prev) {
+          prev.lastPair = pair;
+        } else {
+          mergedByKey.set(k, { firstKey: pair.key, lastPair: pair });
+        }
       }
+    }
+    const toAdd: Pair[] = [];
+    for (const [k, { firstKey, lastPair }] of mergedByKey) {
+      const explicitPair = explicitPairsByKey.get(k);
+      if (explicitPair) {
+        if (!k.startsWith("str:")) {
+          const keyAnchors = collectAnchoredNodes(explicitPair.key);
+          rescueAliasesToNodes(doc, keyAnchors, explicitPair.key);
+          explicitPair.key = cloneMaterialized(doc, firstKey);
+        }
+        continue;
+      }
+      const cloned = cloneMaterialized(doc, lastPair) as Pair;
+      if (lastPair.key !== firstKey && !k.startsWith("str:")) {
+        cloned.key = cloneMaterialized(doc, firstKey);
+      }
+      toAdd.push(cloned);
+      explicitPairsByKey.set(k, cloned);
     }
     if (toAdd.length > 0) {
       map.items.splice(i + 1, 0, ...toAdd);

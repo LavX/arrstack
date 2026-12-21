@@ -1033,6 +1033,10 @@ describe("bazarr config.yaml", () => {
       "auth:\n  type: form\n  apikey: abc\ne: &e {a: 1}\nprovider: !!omap [ *e, {a: 2} ]\n",
       "auth:\n  type: form\n  apikey: abc\ne: &e {a: 1, b: 2}\nprovider: !!omap [ *e ]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider: !!pairs [ &a {{x: 1}: b} ]\nother: *a\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider: !!pairs [ &a !!map {{x: 1}: b} ]\nother: *a\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  <<: !!pairs [{{x: 1}: b}]\n",
+      "auth:\n  type: form\n  apikey: abc\nentries: &e !!pairs [{{x: 1}: b}]\nprovider:\n  <<: *e\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  <<: !!pairs [!!map {{x: 1}: b}]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool maybe\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool |\n    no\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool |-\n    no \n",
@@ -1141,6 +1145,9 @@ describe("bazarr config.yaml", () => {
       ["first: &a {x: 0}\nprovider: !!pairs [ &a {x: 1} ]\nother: *a\n", "&a { x: 1 }"],
       ["e: &e {a: 1}\nprovider: !!omap [ *e ]\n", "*e"],
       ["provider: !!pairs [{{x: 1}: b}]\n", "!!pairs"],
+      ["provider: !!pairs [!!map {{x: 1}: b}]\n", "!!pairs"],
+      ["provider:\n  <<: !!pairs [{x: b}]\n", "!!pairs"],
+      ["entries: &e !!pairs [{x: b}]\nprovider:\n  <<: *e\n", "*e"],
     ] as const) {
       const validTagYaml = `auth:\n  type: form\n  apikey: abc\n${snippet}`;
       expect(validateBazarrAuthConfig(validTagYaml).ok).toBe(true);
@@ -1159,13 +1166,14 @@ describe("bazarr config.yaml", () => {
       expect(validateBazarrAuthConfig(mergedAnchored).ok).toBe(true);
     }
     // Merge expansion deduplicates inherited vs explicit keys using Python-equivalent equality
-    // (`true` overrides inherited `1`, and earlier merge source `1` wins over later `true`).
+    // AND preserves Dynaconf's first-inserted key type while applying the winning value:
+    // `<<: {1: a}` + explicit `true: b` -> `{1: 'b'}`; `<<: [{1: x}, {true: y}]` -> `{true: 'x'}`.
     const mergePyEqExplicit = "auth:\n  type: form\n  apikey: abc\n  <<: {1: a}\n  true: b\n";
     expect(validateBazarrAuthConfig(mergePyEqExplicit).ok).toBe(true);
     const mergedPyEqExplicit = mergeBazarrConfig(mergePyEqExplicit, opts, { syncCredentials: true });
     expect(validateBazarrAuthConfig(mergedPyEqExplicit).ok).toBe(true);
-    expect(mergedPyEqExplicit).toContain("true: b");
-    expect(mergedPyEqExplicit).not.toContain("1: a");
+    expect(mergedPyEqExplicit).toContain("1: b");
+    expect(mergedPyEqExplicit).not.toContain("true: b");
 
     const mergePyEqSeq =
       "a: &a {1: x}\nb: &b {true: y}\nauth:\n  type: form\n  apikey: abc\n  <<: [*a, *b]\n";
@@ -1173,8 +1181,17 @@ describe("bazarr config.yaml", () => {
     const mergedPyEqSeq = mergeBazarrConfig(mergePyEqSeq, opts, { syncCredentials: true });
     expect(validateBazarrAuthConfig(mergedPyEqSeq).ok).toBe(true);
     const parsedPyEqSeq = YAML.parse(mergedPyEqSeq, { merge: true });
-    expect(parsedPyEqSeq.auth["1"]).toBe("x");
-    expect(parsedPyEqSeq.auth["true"]).toBeUndefined();
+    expect(parsedPyEqSeq.auth["true"]).toBe("x");
+    expect(parsedPyEqSeq.auth["1"]).toBeUndefined();
+
+    // Rescues an anchor on an explicit key when replaced by the first-inserted merged key type.
+    const mergeAnchoredKey =
+      "auth:\n  type: form\n  apikey: abc\n  <<: {1: a}\n  &k true: b\nother: *k\n";
+    const mergedAnchoredKey = mergeBazarrConfig(mergeAnchoredKey, opts, { syncCredentials: true });
+    expect(validateBazarrAuthConfig(mergedAnchoredKey).ok).toBe(true);
+    const parsedAnchoredKey = YAML.parse(mergedAnchoredKey, { merge: true });
+    expect(parsedAnchoredKey.auth["1"]).toBe("b");
+    expect(parsedAnchoredKey.other).toBe(true);
     expect(readExistingBazarrAuthType("auth: {type: form, type: null, apikey: abc}\n")).toBeUndefined();
     const numTypeCheck = validateBazarrAuthConfig("auth:\n  type: 123\n  apikey: abc\n");
     expect(numTypeCheck.ok).toBe(false);

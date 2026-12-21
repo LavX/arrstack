@@ -601,6 +601,29 @@ describe("bazarr config.yaml", () => {
     expect(mergedTaggedInt).toMatch(/^\s+port: !!int 9_999$/m);
     expect(mergedTaggedInt).toMatch(/^\s+ref: !!int 9_999$/m);
 
+    // Signed underscore plain integers (`+_9999`) and whitespace-bearing explicit `!!int`
+    // (`!!int " 9999 "`, `!!int |\n  9999`) + `!!float " 1.5 "` pass validation, preserve
+    // generation monotonicity and custom service ports, and re-validate cleanly.
+    const signedUnderIntYaml =
+      "auth:\n  type: form\n  username: old\n  password: old\n  session_generation: +_9999\nsonarr:\n  port: +_9999\n";
+    expect(validateBazarrAuthConfig(signedUnderIntYaml).ok).toBe(true);
+    expect(readExistingBazarrSessionGeneration(signedUnderIntYaml)).toBe(9999n);
+    const mergedSignedUnder = mergeBazarrConfig(signedUnderIntYaml, opts, { syncCredentials: true });
+    expect(validateBazarrAuthConfig(mergedSignedUnder).ok).toBe(true);
+    expect(readExistingBazarrSessionGeneration(mergedSignedUnder)).toBe(10000n);
+    expect(mergedSignedUnder).toMatch(/^\s+port: \+_9999$/m);
+
+    for (const wsIntYaml of [
+      'auth:\n  type: form\n  apikey: abc\n  session_generation: !!int " 9999 "\nprovider:\n  v: !!int " 9999 "\n  f: !!float " 1.5 "\n',
+      "auth:\n  type: form\n  apikey: abc\n  session_generation: !!int |\n    9999\nprovider:\n  v: !!int |\n    9999\n  f: !!float |\n    1.5\n",
+    ]) {
+      expect(validateBazarrAuthConfig(wsIntYaml).ok).toBe(true);
+      expect(readExistingBazarrSessionGeneration(wsIntYaml)).toBe(9999n);
+      const mergedWsInt = mergeBazarrConfig(wsIntYaml, opts, { syncCredentials: true });
+      expect(validateBazarrAuthConfig(mergedWsInt).ok).toBe(true);
+      expect(readExistingBazarrSessionGeneration(mergedWsInt)).toBe(10000n);
+    }
+
     // Numeric-looking and date-looking replacement usernames (`"1234"`, `"2024-01-01"`) are
     // quoted before loginChanged evaluation so generation increments on repair and stays stable
     // when unchanged.

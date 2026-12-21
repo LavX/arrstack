@@ -305,23 +305,11 @@ const DYNACONF_CONSTRUCTOR_TIMESTAMP_RE =
   /^([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})(?:(?:[Tt]|[ \t]+)([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]*))?(?:[ \t]*(?:Z|([-+])([0-9]{1,2})(?::([0-9]{2}))?))?)?$/;
 
 function isValidDynaconfIntString(raw: string): boolean {
-  let s = raw.replace(/_/g, "");
-  if (s.length === 0) return false;
-  if (s[0] === "+" || s[0] === "-") s = s.slice(1);
-  if (s.length === 0) return false;
-  if (s === "0") return true;
-  if (s.startsWith("0b")) return /^[01]+$/.test(s.slice(2));
-  if (s.startsWith("0x")) return /^[0-9a-fA-F]+$/.test(s.slice(2));
-  if (s.startsWith("0o")) return /^[0-7]+$/.test(s.slice(2));
-  return /^[0-9]+$/.test(s);
+  return parseDynaconfBigIntValue(raw) !== undefined;
 }
 
 function isValidDynaconfFloatString(raw: string): boolean {
-  let s = raw.replace(/_/g, "").toLowerCase();
-  if (s.length === 0) return false;
-  if (s[0] === "+" || s[0] === "-") s = s.slice(1);
-  if (s === ".inf" || s === ".nan") return true;
-  return /^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[-+]?[0-9]+)?$/.test(s);
+  return parseDynaconfFloatValue(raw) !== undefined;
 }
 
 function isValidDynaconfTimestampString(raw: string): boolean {
@@ -400,42 +388,71 @@ function isValidDynaconfTaggedBool(node: Scalar): boolean {
 function parseDynaconfBigIntValue(raw: string): bigint | undefined {
   let s = raw.replace(/_/g, "");
   if (s.length === 0) return undefined;
-  let neg = false;
-  if (s[0] === "-") {
-    neg = true;
-    s = s.slice(1);
-  } else if (s[0] === "+") {
-    s = s.slice(1);
-  }
-  if (s.length === 0) return undefined;
-  let mag: bigint;
-  try {
-    if (s === "0") mag = 0n;
-    else if (s.startsWith("0b")) mag = BigInt(`0b${s.slice(2)}`);
-    else if (s.startsWith("0x")) mag = BigInt(`0x${s.slice(2)}`);
-    else if (s.startsWith("0o")) mag = BigInt(`0o${s.slice(2)}`);
-    else if (/^[0-9]+$/.test(s)) mag = BigInt(s);
-    else return undefined;
-  } catch {
-    return undefined;
-  }
-  return neg ? -mag : mag;
+  let sign = 1n;
+  if (s[0] === "-") sign = -1n;
+  if (s[0] === "+" || s[0] === "-") s = s.slice(1);
+  if (s === "0") return 0n;
+  const parsePythonInt = (str: string, base: 2 | 8 | 10 | 16): bigint | undefined => {
+    const trimmed = str.trim();
+    if (trimmed.length === 0) return undefined;
+    let innerSign = 1n;
+    let digits = trimmed;
+    if (digits[0] === "-") {
+      innerSign = -1n;
+      digits = digits.slice(1);
+    } else if (digits[0] === "+") {
+      digits = digits.slice(1);
+    }
+    if (digits.length === 0) return undefined;
+    try {
+      if (base === 2) {
+        if (!/^[01]+$/.test(digits)) return undefined;
+        return innerSign * BigInt(`0b${digits}`);
+      }
+      if (base === 8) {
+        if (!/^[0-7]+$/.test(digits)) return undefined;
+        return innerSign * BigInt(`0o${digits}`);
+      }
+      if (base === 16) {
+        if (!/^[0-9a-fA-F]+$/.test(digits)) return undefined;
+        return innerSign * BigInt(`0x${digits}`);
+      }
+      if (!/^[0-9]+$/.test(digits)) return undefined;
+      return innerSign * BigInt(digits);
+    } catch {
+      return undefined;
+    }
+  };
+  let val: bigint | undefined;
+  if (s.startsWith("0b")) val = parsePythonInt(s.slice(2), 2);
+  else if (s.startsWith("0x")) val = parsePythonInt(s.slice(2), 16);
+  else if (s.startsWith("0o")) val = parsePythonInt(s.slice(2), 8);
+  else val = parsePythonInt(s, 10);
+  return val !== undefined ? sign * val : undefined;
 }
 
 function parseDynaconfFloatValue(raw: string): number | undefined {
   let s = raw.replace(/_/g, "").toLowerCase();
   if (s.length === 0) return undefined;
   let sign = 1;
-  if (s[0] === "-") {
-    sign = -1;
-    s = s.slice(1);
-  } else if (s[0] === "+") {
-    s = s.slice(1);
-  }
+  if (s[0] === "-") sign = -1;
+  if (s[0] === "+" || s[0] === "-") s = s.slice(1);
   if (s === ".inf") return sign * Infinity;
   if (s === ".nan") return Number.NaN;
-  if (!/^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[-+]?[0-9]+)?$/.test(s)) return undefined;
-  return sign * Number(s);
+  const trimmed = s.trim();
+  if (trimmed.length === 0) return undefined;
+  let innerSign = 1;
+  let rest = trimmed;
+  if (rest[0] === "-") {
+    innerSign = -1;
+    rest = rest.slice(1);
+  } else if (rest[0] === "+") {
+    rest = rest.slice(1);
+  }
+  if (rest === "inf" || rest === "infinity") return sign * innerSign * Infinity;
+  if (rest === "nan") return Number.NaN;
+  if (!/^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[-+]?[0-9]+)?$/.test(rest)) return undefined;
+  return sign * innerSign * Number(rest);
 }
 
 function extractPairsOrOmapEntry(doc: YAML.Document, item: unknown): Pair | null {
@@ -1750,26 +1767,14 @@ function parseBazarrNonNegativeIntNode(node: unknown, doc?: YAML.Document): bigi
     return bi !== undefined && bi >= 0n ? bi : undefined;
   }
   // Dynaconf 3.2.13's vendored ruamel loader also resolves plain (unquoted)
-  // lowercase-prefix YAML integer forms (`1_000`, `0b1101`, `0o77`, `0x1_0`)
-  // that `yaml` v2 leaves as plain strings. Quoted strings and uppercase
-  // prefixes (`0X10`, `0B11`) are rejected just as Bazarr+ rejects them.
+  // lowercase-prefix and underscore YAML integer forms (`1_000`, `+_9999`,
+  // `0b1101`, `0o77`, `0x1_0`) that `yaml` v2 leaves as plain strings. Quoted
+  // strings and uppercase prefixes (`0X10`, `0B11`) remain rejected.
   if (typeof raw === "string" && (resolved.type === Scalar.PLAIN || resolved.type === undefined)) {
-    const s = raw.startsWith("+") ? raw.slice(1) : raw;
-    if (/^0b[01_]+$/.test(s)) {
-      const digits = s.slice(2).replace(/_/g, "");
-      return digits.length > 0 ? BigInt(`0b${digits}`) : undefined;
-    }
-    if (/^0o[0-7_]+$/.test(s)) {
-      const digits = s.slice(2).replace(/_/g, "");
-      return digits.length > 0 ? BigInt(`0o${digits}`) : undefined;
-    }
-    if (/^0x[0-9a-fA-F_]+$/.test(s)) {
-      const digits = s.slice(2).replace(/_/g, "");
-      return digits.length > 0 ? BigInt(`0x${digits}`) : undefined;
-    }
-    if (/^[0-9][0-9_]*$/.test(s)) {
-      const digits = s.replace(/_/g, "");
-      return digits.length > 0 ? BigInt(digits) : undefined;
+    const first = raw[0] ?? "";
+    if (DYNACONF_INT_FIRST_CHARS.includes(first) && DYNACONF_PLAIN_INT_RE.test(raw)) {
+      const bi = parseDynaconfBigIntValue(raw);
+      return bi !== undefined && bi >= 0n ? bi : undefined;
     }
   }
   return undefined;
@@ -1922,8 +1927,9 @@ function stringifyYamlNumberSafe({ format, minFractionDigits, value }: Scalar): 
   if (typeof value === "string") {
     // Preserve valid Dynaconf tagged underscore/prefix numeric scalars
     // (e.g. `!!int 1_000`, `!!float 1_000.5`) verbatim instead of coercing
-    // through Number() to `.nan`.
-    return value;
+    // through Number() to `.nan`. Quote values containing whitespace/newlines
+    // (e.g. `!!int " 9999 "`, `!!int |\n  9999`) so serialized YAML stays valid.
+    return /\s/.test(value) ? JSON.stringify(value) : value;
   }
   const num = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(num)) return Number.isNaN(num) ? ".nan" : num < 0 ? "-.inf" : ".inf";

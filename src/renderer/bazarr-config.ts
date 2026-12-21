@@ -235,8 +235,15 @@ function collectTopLevelKeysWithMerge(
   }
 }
 
+// `yaml` v2 represents `!!set` as a `YAMLMap` subclass (`YAMLSet`), whereas
+// Dynaconf 3.2.13 constructs a Python `set` (not a `dict`). Use this guard
+// wherever a genuine YAML mapping (root or managed section) is required.
+function isPlainYamlMap(node: unknown): node is YAMLMap {
+  return isMap(node) && node.tag !== "tag:yaml.org,2002:set";
+}
+
 function findConflictingSectionsInDoc(doc: YAML.Document): string[] {
-  if (!isMap(doc.contents)) return [];
+  if (!isPlainYamlMap(doc.contents)) return [];
   const topKeys = new Set<string>();
   collectTopLevelKeysWithMerge(doc, doc.contents, topKeys);
   const conflicts: string[] = [];
@@ -257,7 +264,7 @@ function findConflictingSectionsInDoc(doc: YAML.Document): string[] {
 export function findConflictingBazarrSections(existingYaml: string): string[] {
   try {
     const doc = parseBazarrYamlDocument(existingYaml);
-    if (doc.errors.length > 0 || !isMap(doc.contents)) return [];
+    if (doc.errors.length > 0 || !isPlainYamlMap(doc.contents)) return [];
     return findConflictingSectionsInDoc(doc);
   } catch {
     return [];
@@ -720,7 +727,7 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
   if (doc.errors.length > 0) {
     return "config.yaml is not valid YAML";
   }
-  if (!isMap(doc.contents)) {
+  if (!isPlainYamlMap(doc.contents)) {
     return "config.yaml is not a YAML mapping";
   }
   try {
@@ -912,7 +919,7 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
 // spoof managed section/field names or cause duplicate-key collisions when
 // `yaml` v2 re-parses the document.
 function checkManagedSectionKeysInDoc(doc: YAML.Document): string | null {
-  if (!isMap(doc.contents)) return null;
+  if (!isPlainYamlMap(doc.contents)) return null;
   const checkManagedMapKeys = (
     map: YAMLMap,
     contextName: string,
@@ -948,9 +955,13 @@ function checkManagedSectionKeysInDoc(doc: YAML.Document): string | null {
   const rootKeyErr = checkManagedMapKeys(doc.contents, "root");
   if (rootKeyErr) return rootKeyErr;
   for (const secName of BAZARR_MANAGED_SECTIONS) {
-    const secMap = getSectionNode(doc, secName);
-    if (secMap) {
-      const secKeyErr = checkManagedMapKeys(secMap, `${secName} section`);
+    const rawSec = getMapEntryWithMerge(doc, doc.contents, secName);
+    const resolvedSec = resolveYamlNode(doc, rawSec);
+    if (isMap(resolvedSec) && resolvedSec.tag === "tag:yaml.org,2002:set") {
+      return `config.yaml ${secName} section is a YAML set, not a mapping`;
+    }
+    if (isPlainYamlMap(resolvedSec)) {
+      const secKeyErr = checkManagedMapKeys(resolvedSec, `${secName} section`);
       if (secKeyErr) return secKeyErr;
     }
   }
@@ -1186,10 +1197,10 @@ function resolveDynaconfStringScalar(
 }
 
 function getSectionNode(doc: YAML.Document, sectionName: string): YAMLMap | undefined {
-  if (!isMap(doc.contents)) return undefined;
+  if (!isPlainYamlMap(doc.contents)) return undefined;
   const raw = getMapEntryWithMerge(doc, doc.contents, sectionName);
   const resolved = resolveYamlNode(doc, raw);
-  return isMap(resolved) ? resolved : undefined;
+  return isPlainYamlMap(resolved) ? resolved : undefined;
 }
 
 // Read auth.apikey from an existing Bazarr+ config.yaml. Supports both
@@ -1198,7 +1209,7 @@ function getSectionNode(doc: YAML.Document, sectionName: string): YAMLMap | unde
 export function readExistingBazarrApiKey(existingYaml: string): string | undefined {
   try {
     const doc = parseBazarrYamlDocument(existingYaml);
-    if (doc.errors.length > 0 || !isMap(doc.contents)) return undefined;
+    if (doc.errors.length > 0 || !isPlainYamlMap(doc.contents)) return undefined;
     if (validateAllMapKeysInDoc(doc) !== null) return undefined;
     const authSection = getSectionNode(doc, "auth");
     if (!authSection) return undefined;
@@ -1257,7 +1268,7 @@ export function validateExistingBazarrApiKeyForHttp(
 ): { ok: true } | { ok: false; reason: string } {
   try {
     const doc = parseBazarrYamlDocument(existingYaml);
-    if (doc.errors.length > 0 || !isMap(doc.contents)) {
+    if (doc.errors.length > 0 || !isPlainYamlMap(doc.contents)) {
       return { ok: true };
     }
     const authSection = getSectionNode(doc, "auth");
@@ -1316,7 +1327,7 @@ export function validateExistingBazarrApiKeyForHttp(
 export function hasEncryptedBazarrApiKey(existingYaml: string): boolean {
   try {
     const doc = parseBazarrYamlDocument(existingYaml);
-    if (doc.errors.length > 0 || !isMap(doc.contents)) return false;
+    if (doc.errors.length > 0 || !isPlainYamlMap(doc.contents)) return false;
     if (validateAllMapKeysInDoc(doc) !== null) return false;
     const authSection = getSectionNode(doc, "auth");
     if (!authSection) return false;
@@ -1353,7 +1364,7 @@ export function isValidBazarrFlaskSecret(value: unknown): value is string {
 export function readExistingBazarrFlaskSecret(existingYaml: string): string | undefined {
   try {
     const doc = parseBazarrYamlDocument(existingYaml);
-    if (doc.errors.length > 0 || !isMap(doc.contents)) return undefined;
+    if (doc.errors.length > 0 || !isPlainYamlMap(doc.contents)) return undefined;
     if (validateAllMapKeysInDoc(doc) !== null) return undefined;
     const generalSection = getSectionNode(doc, "general");
     if (!generalSection) return undefined;
@@ -1575,10 +1586,12 @@ function rescueAliasesToNodes(
       if (!resolved || !targetNodes.has(resolved)) {
         return undefined;
       }
+      const replacement = cloneMaterialized(doc, resolved);
+      copyYamlNodePresentation(alias, replacement);
       replacements.push({
         parent: path[path.length - 1],
         key,
-        replacement: cloneMaterialized(doc, resolved),
+        replacement,
       });
       return undefined;
     },
@@ -1757,7 +1770,7 @@ function parseBazarrNonNegativeIntNode(node: unknown, doc?: YAML.Document): bigi
 export function readExistingBazarrSessionGeneration(existingYaml: string): bigint | undefined {
   try {
     const doc = parseBazarrYamlDocument(existingYaml);
-    if (doc.errors.length > 0 || !isMap(doc.contents)) return undefined;
+    if (doc.errors.length > 0 || !isPlainYamlMap(doc.contents)) return undefined;
     if (validateAllMapKeysInDoc(doc) !== null) return undefined;
     const authSection = getSectionNode(doc, "auth");
     if (!authSection) return undefined;
@@ -1773,7 +1786,7 @@ export function readExistingBazarrAuthType(
 ): "form" | "basic" | null | undefined {
   try {
     const doc = parseBazarrYamlDocument(existingYaml);
-    if (doc.errors.length > 0 || !isMap(doc.contents)) return undefined;
+    if (doc.errors.length > 0 || !isPlainYamlMap(doc.contents)) return undefined;
     if (validateAllMapKeysInDoc(doc) !== null) return undefined;
     if (findConflictingSectionsInDoc(doc).length > 0) return undefined;
     if (checkManagedSectionKeysInDoc(doc) !== null) return undefined;
@@ -1792,7 +1805,7 @@ function readPlaintextOrDecryptedBazarrAuth(existingYaml: string): {
 } {
   try {
     const doc = parseBazarrYamlDocument(existingYaml);
-    if (doc.errors.length > 0 || !isMap(doc.contents)) {
+    if (doc.errors.length > 0 || !isPlainYamlMap(doc.contents)) {
       return { authType: undefined, username: undefined, password: undefined };
     }
     if (validateAllMapKeysInDoc(doc) !== null) {
@@ -2090,7 +2103,7 @@ export function mergeBazarrConfig(
   if (syntaxError) {
     throw new Error(`existing Bazarr ${syntaxError}`);
   }
-  if (!isMap(outDoc.contents)) {
+  if (!isPlainYamlMap(outDoc.contents)) {
     throw new Error("existing Bazarr config.yaml is not a YAML mapping");
   }
   const sectionConflicts = findConflictingSectionsInDoc(outDoc);
@@ -2113,7 +2126,7 @@ export function mergeBazarrConfig(
     );
   const getSectionMap = (name: string): YAMLMap | undefined => {
     const pair = findStringPair(rootMap, name);
-    return pair && isMap(pair.value) ? pair.value : undefined;
+    return pair && isPlainYamlMap(pair.value) ? pair.value : undefined;
   };
   const getSectionFieldNode = (section: string, key: string): unknown => {
     const secMap = getSectionMap(section);
@@ -2135,9 +2148,10 @@ export function mergeBazarrConfig(
     const existing = existingPair?.value;
     if (isAlias(existing)) {
       const resolved = resolveYamlNode(outDoc, existing);
-      if (isMap(resolved)) {
+      if (isPlainYamlMap(resolved)) {
         const cloned = cloneMaterialized(outDoc, resolved);
-        if (isMap(cloned)) {
+        if (isPlainYamlMap(cloned)) {
+          copyYamlNodePresentation(existing, cloned);
           materializeAliasedKeysInMap(outDoc, cloned);
           expandMergeKeysInMap(outDoc, cloned);
           existingPair!.value = cloned;
@@ -2145,7 +2159,7 @@ export function mergeBazarrConfig(
         }
       }
     }
-    if (isMap(existing)) {
+    if (isPlainYamlMap(existing)) {
       materializeAliasedKeysInMap(outDoc, existing);
       // If this section itself carries an anchor (e.g. `sonarr: &arr { ... }`)
       // referenced by another section (`radarr: { <<: *arr }`) or untouched key,

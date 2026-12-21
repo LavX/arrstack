@@ -2208,6 +2208,106 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
     );
     expect(readState(promoteDir)?.bazarr_restart_pending).toBe(true);
     expect(readState(promoteDir)?.bazarr_session_generation).toBe(100);
+    expect(readState(promoteDir)?.bazarr_restart_expected_session_generation).toBe(100);
+
+    // Retrying `arrstack update` without fixing the rolled-back config.yaml (50)
+    // must abort at pre-deploy with ZERO Docker or Compose calls (never running
+    // build/pull/up on the rolled-back generation).
+    let retryDockerCalls = 0;
+    const { deps: retryAfterDropDeps, calls: retryAfterDropCalls } = makeDeps({
+      execFn: async () => {
+        retryDockerCalls += 1;
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await expect(silently(() => runUpdate(promoteDir, retryAfterDropDeps))).rejects.toThrow(
+      /session_generation.*install --resume/i,
+    );
+    expect(retryDockerCalls).toBe(0);
+    expect(retryAfterDropCalls).toHaveLength(0);
+    expect(readState(promoteDir)?.bazarr_restart_pending).toBe(true);
+    expect(readState(promoteDir)?.bazarr_session_generation).toBe(100);
+    expect(readState(promoteDir)?.bazarr_restart_expected_session_generation).toBe(100);
+
+    // 4g. If pre-deploy verifies generation 100 (above durable 20 / pending 50),
+    // then `docker compose up -d` fails while Bazarr+ flushes generation 50 back
+    // to disk, state.json must already durably preserve 100 in both
+    // bazarr_session_generation and bazarr_restart_expected_session_generation.
+    const failedUpDir = makeInstallDir(true, false);
+    writeAdminCredentials(failedUpDir, "admin", "AdminPass123!");
+    seedBazarrConfig(
+      failedUpDir,
+      `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n  session_generation: 100\n`,
+    );
+    writeState(failedUpDir, {
+      ...VALID_STATE,
+      install_dir: failedUpDir,
+      services_enabled: ["bazarr", "flaresolverr"],
+      api_keys: { bazarr: "BZKEY" },
+      bazarr_restart_pending: true,
+      bazarr_restart_expected_auth_type: "form",
+      bazarr_restart_expected_session_generation: 50,
+      bazarr_session_generation: 20,
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    const { deps: failedUpDeps } = makeDeps({
+      runStreaming: async (argv) => {
+        if (argv.includes("up")) {
+          seedBazarrConfig(
+            failedUpDir,
+            `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n  session_generation: 50\n`,
+          );
+          return { ok: false, code: 1 };
+        }
+        return { ok: true, code: 0 };
+      },
+    });
+    await expect(silently(() => runUpdate(failedUpDir, failedUpDeps))).rejects.toThrow(
+      /docker compose up failed/i,
+    );
+    expect(readState(failedUpDir)?.bazarr_restart_pending).toBe(true);
+    expect(readState(failedUpDir)?.bazarr_session_generation).toBe(100);
+    expect(readState(failedUpDir)?.bazarr_restart_expected_session_generation).toBe(100);
+
+    // 4h. Same pre-deploy promotion survives a failed Caddy recreate after `up`.
+    const failedCaddyDir = makeInstallDir(true, false);
+    writeAdminCredentials(failedCaddyDir, "admin", "AdminPass123!");
+    writeFileSync(join(failedCaddyDir, "Caddyfile"), "# stale caddyfile\n");
+    seedBazarrConfig(
+      failedCaddyDir,
+      `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n  session_generation: 100\n`,
+    );
+    writeState(failedCaddyDir, {
+      ...VALID_STATE,
+      install_dir: failedCaddyDir,
+      services_enabled: ["caddy", "bazarr", "flaresolverr"],
+      local_dns: { enabled: true, tld: "home" },
+      api_keys: { bazarr: "BZKEY" },
+      bazarr_restart_pending: true,
+      bazarr_restart_expected_auth_type: "form",
+      bazarr_restart_expected_session_generation: 50,
+      bazarr_session_generation: 20,
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    const { deps: failedCaddyDeps } = makeDeps({
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
+        if (argv.includes("--force-recreate") && argv.includes("caddy")) {
+          return { ok: false, code: 1, stdout: "", stderr: "caddy failed" };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await expect(silently(() => runUpdate(failedCaddyDir, failedCaddyDeps))).rejects.toThrow(
+      /failed to recreate caddy/i,
+    );
+    expect(readState(failedCaddyDir)?.caddy_recreate_pending).toBe(true);
+    expect(readState(failedCaddyDir)?.bazarr_restart_pending).toBe(true);
+    expect(readState(failedCaddyDir)?.bazarr_session_generation).toBe(100);
+    expect(readState(failedCaddyDir)?.bazarr_restart_expected_session_generation).toBe(100);
 
     // 4e. On the recreatedDuringUp branch (StartedAt >= upStartedAtMs), update
     // clears bazarr_restart_pending without restarting and promotes the higher

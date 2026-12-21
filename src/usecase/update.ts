@@ -92,12 +92,39 @@ interface UpdateSummary {
 
 function resolveExpectedRestartSessionGen(s: State): bigint | undefined {
   const explicit = parseOptionalSessionGenBigInt(s.bazarr_restart_expected_session_generation);
-  if (explicit !== undefined) return explicit > 0n ? explicit : undefined;
-  if (s.bazarr_restart_expected_auth_type !== null) {
-    const legacy = parseOptionalSessionGenBigInt(s.bazarr_session_generation);
-    return legacy !== undefined && legacy > 0n ? legacy : undefined;
+  const durable =
+    s.bazarr_restart_expected_auth_type !== null
+      ? parseOptionalSessionGenBigInt(s.bazarr_session_generation)
+      : undefined;
+  const max = accumulateBazarrSessionGen(0n, explicit, durable);
+  return max > 0n ? max : undefined;
+}
+
+function withPromotedBazarrSessionGen(
+  target: State,
+  gen: bigint,
+): { state: State; changed: boolean } {
+  if (gen <= 0n) return { state: target, changed: false };
+  const serialized = serializeSessionGen(gen);
+  const curDurable = parseSessionGenBigInt(target.bazarr_session_generation);
+  const enforceExpected =
+    Boolean(target.bazarr_restart_pending) &&
+    (target.bazarr_restart_expected_auth_type !== null ||
+      target.bazarr_restart_expected_session_generation !== undefined);
+  const curExpected = parseSessionGenBigInt(target.bazarr_restart_expected_session_generation);
+  const needsDurable = gen > curDurable;
+  const needsExpected = enforceExpected && gen > curExpected;
+  if (!needsDurable && !needsExpected) {
+    return { state: target, changed: false };
   }
-  return undefined;
+  return {
+    state: {
+      ...target,
+      ...(needsDurable ? { bazarr_session_generation: serialized } : {}),
+      ...(needsExpected ? { bazarr_restart_expected_session_generation: serialized } : {}),
+    },
+    changed: true,
+  };
 }
 
 export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>): Promise<void> {
@@ -301,6 +328,20 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       persistedState = next;
     };
 
+    // Durably persist any higher session_generation verified during pre-deploy
+    // BEFORE invoking Compose deployment so a failed `build`/`pull`/`up` or
+    // Caddy recreate never loses the high-water mark or restart threshold.
+    const preDeployPromoted = withPromotedBazarrSessionGen(
+      persistedState,
+      observedBazarrSessionGen,
+    );
+    if (preDeployPromoted.changed) {
+      saveState({
+        ...preDeployPromoted.state,
+        last_updated_at: new Date(d.now()).toISOString(),
+      });
+    }
+
     let deployed = false;
     let caddyfileWritten = false;
     let upStartedAtMs = 0;
@@ -452,6 +493,16 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       ...reconciled.state,
       ...(persistedState.caddy_recreate_pending ? { caddy_recreate_pending: true } : {}),
       ...(persistedState.bazarr_restart_pending ? { bazarr_restart_pending: true } : {}),
+      ...(persistedState.bazarr_session_generation !== undefined
+        ? { bazarr_session_generation: persistedState.bazarr_session_generation }
+        : {}),
+      ...(persistedState.bazarr_restart_pending &&
+      persistedState.bazarr_restart_expected_session_generation !== undefined
+        ? {
+            bazarr_restart_expected_session_generation:
+              persistedState.bazarr_restart_expected_session_generation,
+          }
+        : {}),
     };
     let stateNeedsWrite = reconciled.changed;
     if (liveBazarrApiKey && liveBazarrApiKey !== activeState.api_keys["bazarr"]) {
@@ -550,6 +601,16 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
         activeState.bazarr_session_generation,
         activeState.bazarr_restart_expected_session_generation,
       );
+      const persistObservedBazarrSessionGen = (): void => {
+        const promoted = withPromotedBazarrSessionGen(activeState, observedBazarrSessionGen);
+        if (promoted.changed) {
+          activeState = promoted.state;
+          saveState({
+            ...activeState,
+            last_updated_at: new Date(d.now()).toISOString(),
+          });
+        }
+      };
       if (activeState.services_enabled.includes("bazarr")) {
         if (stateNeedsWrite) {
           saveState({
@@ -584,18 +645,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
           ) ||
           !bazarrConfigMeetsExpectedSessionGen(currentBazarrYaml, expectedPostDeployGen)
         ) {
-          if (
-            observedBazarrSessionGen > parseSessionGenBigInt(activeState.bazarr_session_generation)
-          ) {
-            activeState = {
-              ...activeState,
-              bazarr_session_generation: serializeSessionGen(observedBazarrSessionGen),
-            };
-            saveState({
-              ...activeState,
-              last_updated_at: new Date(d.now()).toISOString(),
-            });
-          }
+          persistObservedBazarrSessionGen();
           throw new Error(
             `Bazarr+ config.yaml credentials or session_generation do not match pending recovery state while bazarr_restart_pending is set. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
           );
@@ -618,20 +668,10 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
             "[update]   bazarr container started during update; clearing pending restart without redundant restart",
           );
         } else {
-          // Durably persist any higher observed generation BEFORE restarting
-          // Bazarr+ so a mid-restart flush rollback never loses the high-water mark.
-          if (
-            observedBazarrSessionGen > parseSessionGenBigInt(activeState.bazarr_session_generation)
-          ) {
-            activeState = {
-              ...activeState,
-              bazarr_session_generation: serializeSessionGen(observedBazarrSessionGen),
-            };
-            saveState({
-              ...activeState,
-              last_updated_at: new Date(d.now()).toISOString(),
-            });
-          }
+          // Durably persist any higher observed generation AND restart threshold
+          // BEFORE restarting Bazarr+ so a mid-restart flush rollback never loses
+          // the high-water mark and a retry aborts pre-deploy.
+          persistObservedBazarrSessionGen();
           const bazarrRestart = await d.execFn(
             ["docker", "compose", "-f", composeFile, "restart", "bazarr"],
             { timeoutMs: 60_000 },

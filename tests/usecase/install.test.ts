@@ -4080,6 +4080,86 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       ).rejects.toThrow(/overwritten during restart/i);
       expect(readState(dropDir)?.bazarr_restart_pending).toBe(true);
       expect(readState(dropDir)?.bazarr_session_generation).toBe(50);
+      expect(readState(dropDir)?.bazarr_restart_expected_session_generation).toBe(50);
+
+      // 4. Step 7 concurrent-merge promotion: Step 7 plans generation 21 from
+      // on-disk 20, then a concurrent settings write bumps on-disk to 49 before
+      // writeBazarrConfigFile merges and emits 50. Step 7 must raise BOTH
+      // bazarrSessionGen AND bazarrRestartExpectedSessionGen to 50 so a
+      // subsequent rollback to 21 during deploy is rejected by Step 10 (even on
+      // the already-recreated path) and reapplied strictly above 50.
+      const concurrentDir = mkdtempSync(join(tmpdir(), "arrstack-inst-concurrent-gen-"));
+      const concurrentStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-concurrent-gen-data-"));
+      dirsToClean.push(concurrentDir, concurrentStorage);
+      const concurrentCfg = join(concurrentDir, "config", "bazarr", "config", "config.yaml");
+      mkdirSync(join(concurrentDir, "config", "bazarr", "config"), { recursive: true });
+      writeFileSync(
+        concurrentCfg,
+        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
+      );
+      const concurrentState: State = {
+        ...makeBaseState(concurrentDir, concurrentStorage),
+        bazarr_session_generation: 20,
+        install_completed_at: "2026-12-19T00:00:00.000Z",
+      };
+      writeState(concurrentDir, concurrentState);
+      let concurrentNowCalls = 0;
+      let concurrentRestartCount = 0;
+      let concurrentGenAtRestart: bigint | undefined;
+      await runInstall(concurrentState, "NewPass123!", () => {}, {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        now: () => {
+          concurrentNowCalls += 1;
+          // 3rd call is Step 7 epochSec right AFTER existingBazarrYaml (gen 20)
+          // was read and BEFORE writeBazarrConfigFile merges config.yaml.
+          if (concurrentNowCalls === 3) {
+            const cur = readFileSync(concurrentCfg, "utf-8");
+            writeFileSync(concurrentCfg, cur.replace(/session_generation:\s*20\b/, "session_generation: 49"));
+          }
+          return 1_800_000_000_000;
+        },
+        execFn: async (cmd) => {
+          const argv = Array.isArray(cmd) ? cmd : [cmd];
+          if (argv.includes("config") && argv.includes("--format")) {
+            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+          }
+          if (argv.includes("up")) {
+            // Confirm Step 7 emitted 50 and persisted expected threshold 50, then
+            // simulate a rollback back to 21 with matching credentials.
+            expect(readExistingBazarrSessionGeneration(readFileSync(concurrentCfg, "utf-8"))).toBe(50n);
+            expect(readState(concurrentDir)?.bazarr_session_generation).toBe(50);
+            expect(readState(concurrentDir)?.bazarr_restart_expected_session_generation).toBe(50);
+            const cur = readFileSync(concurrentCfg, "utf-8");
+            writeFileSync(concurrentCfg, cur.replace(/session_generation:\s*50\b/, "session_generation: 21"));
+          }
+          if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+            return { ok: true, code: 0, stdout: "bz-fresh-cid\n", stderr: "" };
+          }
+          if (argv.includes("inspect") && argv.includes("bz-fresh-cid")) {
+            // Even though StartedAt is after writtenAt, Step 10 MUST reject gen 21 < 50!
+            return {
+              ok: true,
+              code: 0,
+              stdout: `${new Date(1_800_000_060_000).toISOString()}\n`,
+              stderr: "",
+            };
+          }
+          if (argv.includes("restart") && argv.includes("bazarr")) {
+            concurrentRestartCount += 1;
+            concurrentGenAtRestart = readExistingBazarrSessionGeneration(readFileSync(concurrentCfg, "utf-8"));
+          }
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        },
+      });
+      expect(concurrentRestartCount).toBe(1);
+      expect(concurrentGenAtRestart).toBe(1_800_000_000n);
+      expect(readState(concurrentDir)?.bazarr_session_generation).toBe(1_800_000_000);
+      expect(readState(concurrentDir)?.bazarr_restart_pending).toBeUndefined();
+      expect(readState(concurrentDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
     } finally {
       globalThis.fetch = origFetch;
       for (const d of dirsToClean) {

@@ -1241,15 +1241,7 @@ export async function runInstall(
       if (effectiveSessionGenForWrite > bazarrSessionGen) {
         bazarrSessionGen = effectiveSessionGenForWrite;
       }
-      if (existingBazarrLikelyRunning || bazarrSessionGen > 0n) {
-        if (existingBazarrLikelyRunning) {
-          bazarrRestartPending = true;
-          bazarrRestartExpectedAuthType = expectedAuthTypeForWrite;
-          bazarrRestartExpectedSessionGen =
-            expectedAuthTypeForWrite !== null && effectiveSessionGenForWrite > 0n
-              ? effectiveSessionGenForWrite
-              : undefined;
-        }
+      const persistStep7BazarrState = (): void => {
         const freshBazarrHistory =
           diskState === null &&
           !hadExplicitProviderHistory &&
@@ -1289,6 +1281,17 @@ export async function runInstall(
           install_started_at: installStartedAt,
           install_in_progress: true,
         });
+      };
+      if (existingBazarrLikelyRunning || bazarrSessionGen > 0n) {
+        if (existingBazarrLikelyRunning) {
+          bazarrRestartPending = true;
+          bazarrRestartExpectedAuthType = expectedAuthTypeForWrite;
+          bazarrRestartExpectedSessionGen =
+            expectedAuthTypeForWrite !== null && effectiveSessionGenForWrite > 0n
+              ? effectiveSessionGenForWrite
+              : undefined;
+        }
+        persistStep7BazarrState();
       }
       const bazarrWriteOpts: BazarrConfigOptions = {
         username: state.admin.username,
@@ -1330,6 +1333,18 @@ export async function runInstall(
           : undefined;
       if (writtenGen !== undefined && writtenGen > bazarrSessionGen) {
         bazarrSessionGen = writtenGen;
+        if (writtenBazarrAuthType !== null) {
+          bazarrRestartExpectedSessionGen = writtenGen;
+        }
+        persistStep7BazarrState();
+      } else if (
+        writtenBazarrAuthType !== null &&
+        bazarrSessionGen > (bazarrRestartExpectedSessionGen ?? 0n)
+      ) {
+        bazarrRestartExpectedSessionGen = bazarrSessionGen;
+        if (bazarrRestartPending) {
+          persistStep7BazarrState();
+        }
       }
       bazarrConfigMerged = outcome === "merged";
       bazarrConfigWritten = true;
@@ -1705,6 +1720,9 @@ export async function runInstall(
                   `and re-run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
               );
             }
+            // Deliberately fold any higher on-disk generation even after
+            // credential verification failed so the reapply advances strictly
+            // past anything Bazarr+ may have already issued.
             bazarrSessionGen = accumulateBazarrSessionGenFromYaml(bazarrSessionGen, preRestartYaml);
             const reapplyEpoch = BigInt(Math.max(Math.floor(d.now() / 1000), 1));
             const reapplyGen =

@@ -243,6 +243,45 @@ describe("bazarr config.yaml", () => {
     });
     expect(mergedPlain).toContain("flask_secret_key: keep-my-plain-secret");
 
+    // Reader and merge agree byte-for-byte on padded plaintext, numeric, and whitespace-only values.
+    const paddedYaml = "auth:\n  type: form\ngeneral:\n  flask_secret_key: '  key  '\n";
+    const paddedRead = readExistingBazarrFlaskSecret(paddedYaml);
+    expect(paddedRead).toBe("  key  ");
+    const mergedPadded = mergeBazarrConfig(paddedYaml, { ...opts, flaskSecretKey: paddedRead! });
+    expect(readExistingBazarrFlaskSecret(mergedPadded)).toBe("  key  ");
+
+    for (const malformedYaml of [
+      "auth:\n  type: form\ngeneral:\n  flask_secret_key: 123\n",
+      "auth:\n  type: form\ngeneral:\n  flask_secret_key: '   '\n",
+      "auth:\n  type: form\ngeneral:\n  flask_secret_key: enc:v1:bad\n",
+    ]) {
+      expect(readExistingBazarrFlaskSecret(malformedYaml)).toBeUndefined();
+      const mergedMalformed = mergeBazarrConfig(malformedYaml, {
+        ...opts,
+        flaskSecretKey: "resolved-fallback-secret",
+      });
+      expect(readExistingBazarrFlaskSecret(mergedMalformed)).toBe("resolved-fallback-secret");
+      expect(mergedMalformed).toContain("flask_secret_key: resolved-fallback-secret");
+    }
+
+    // mergeBazarrConfig normalizes invalid explicit auth.type values to "form" and sets credentials,
+    // while keeping valid "form", "basic", and deliberate null untouched.
+    for (const invalidType of ["bogus", "Form", "''", "true"]) {
+      const mergedInvalid = mergeBazarrConfig(`auth:\n  type: ${invalidType}\n`, opts, {
+        syncCredentials: true,
+      });
+      expect(validateBazarrAuthConfig(mergedInvalid).ok).toBe(true);
+      expect(mergedInvalid).toContain("type: form");
+      expect(mergedInvalid).toContain("username: admin");
+      expect(mergedInvalid).toContain("password: pbkdf2:deadbeef:cafef00d");
+    }
+    const mergedNull = mergeBazarrConfig("auth:\n  type: null\n", opts, {
+      syncCredentials: true,
+    });
+    expect(validateBazarrAuthConfig(mergedNull).ok).toBe(true);
+    expect(mergedNull).toContain("type: null");
+    expect(mergedNull).not.toContain("username: admin");
+
     // validateBazarrAuthConfig requires a YAML mapping with explicit form, basic, or null auth.type.
     expect(validateBazarrAuthConfig("auth:\n  type: form\n").ok).toBe(true);
     expect(validateBazarrAuthConfig("auth:\n  type: basic\n").ok).toBe(true);

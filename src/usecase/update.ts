@@ -162,6 +162,9 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     // lacks an explicit valid `auth.type` ("form", "basic", or deliberate `null`),
     // because Bazarr+ defaults missing `auth.type` to None and exposes the API
     // key in the UI.
+    const bazarrBackupHint =
+      `Restore config.yaml from backup first (it holds secrets_encryption_key for database-stored credentials); ` +
+      `only if no backup exists, run: arrstack install --resume --install-dir ${shellQuote(installDir)}`;
     let preDeployBazarrApiKey: string | undefined;
     if (state.services_enabled.includes("bazarr")) {
       let bazarrYaml: string | null = null;
@@ -172,18 +175,20 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
           throw err;
         }
         throw new Error(
-          `Cannot read Bazarr configuration at ${bazarrConfigPath} (${err?.message ?? err}). Fix permissions (for example: sudo chown $(id -u):$(id -g) ${shellQuote(bazarrConfigPath)}) or restore config.yaml from backup before updating.`,
+          `Cannot read Bazarr configuration at ${bazarrConfigPath} (${err?.message ?? err}). ` +
+            `Fix ownership to match PUID:PGID (for example: sudo chown ${state.puid}:${state.pgid} ${shellQuote(bazarrConfigPath)}) ` +
+            `and run update as that user, or ${bazarrBackupHint.charAt(0).toLowerCase()}${bazarrBackupHint.slice(1)}`,
         );
       }
       if (bazarrYaml === null) {
         throw new Error(
-          `Bazarr configuration is missing at ${bazarrConfigPath}. Starting Bazarr+ without config.yaml would leave authentication disabled. Restore config.yaml from backup first (it holds secrets_encryption_key for database-stored credentials); only if no backup exists, run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+          `Bazarr configuration is missing at ${bazarrConfigPath}. Starting Bazarr+ without config.yaml would leave authentication disabled. ${bazarrBackupHint}`,
         );
       }
       const authCheck = validateBazarrAuthConfig(bazarrYaml);
       if (!authCheck.ok) {
         throw new Error(
-          `Bazarr configuration is incomplete or invalid at ${bazarrConfigPath} (${authCheck.reason}). Starting Bazarr+ without a valid auth.type would leave authentication disabled. Restore config.yaml from backup first (it holds secrets_encryption_key for database-stored credentials); only if no backup exists, run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+          `Bazarr configuration is incomplete or invalid at ${bazarrConfigPath} (${authCheck.reason}). Starting Bazarr+ without a valid auth.type would leave authentication disabled. ${bazarrBackupHint}`,
         );
       }
       preDeployBazarrApiKey = readExistingBazarrApiKey(bazarrYaml);
@@ -362,6 +367,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     let activeState: State = {
       ...reconciled.state,
       ...(persistedState.caddy_recreate_pending ? { caddy_recreate_pending: true } : {}),
+      ...(persistedState.bazarr_restart_pending ? { bazarr_restart_pending: true } : {}),
     };
     let stateNeedsWrite = reconciled.changed;
     if (liveBazarrApiKey && liveBazarrApiKey !== activeState.api_keys["bazarr"]) {
@@ -444,6 +450,34 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       }
     } else if (activeState.caddy_recreate_pending) {
       const { caddy_recreate_pending: _clearedCaddyPending, ...rest } = activeState;
+      activeState = rest;
+      stateNeedsWrite = true;
+    }
+
+    // If a previous install/reconfigure rewrote Bazarr's config.yaml and failed
+    // before restarting Bazarr+, satisfy the pending restart now so Bazarr+
+    // cannot keep serving stale runtime credentials. Persist any preceding state
+    // updates BEFORE invoking restart so verified removal/Caddy state is never lost.
+    if (activeState.bazarr_restart_pending) {
+      if (activeState.services_enabled.includes("bazarr")) {
+        if (stateNeedsWrite) {
+          saveState({
+            ...activeState,
+            last_updated_at: new Date(d.now()).toISOString(),
+          });
+          stateNeedsWrite = false;
+        }
+        const bazarrRestart = await d.execFn(
+          ["docker", "compose", "-f", composeFile, "restart", "bazarr"],
+          { timeoutMs: 60_000 },
+        );
+        if (!bazarrRestart.ok) {
+          throw new Error(
+            `failed to restart bazarr for pending config update: ${bazarrRestart.stderr}`,
+          );
+        }
+      }
+      const { bazarr_restart_pending: _clearedBazarrRestart, ...rest } = activeState;
       activeState = rest;
       stateNeedsWrite = true;
     }

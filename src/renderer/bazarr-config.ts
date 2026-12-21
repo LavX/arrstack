@@ -189,26 +189,40 @@ export function hasEncryptedBazarrApiKey(existingYaml: string): boolean {
   }
 }
 
-// Read general.flask_secret_key from an existing Bazarr+ config.yaml. Supports
-// both plaintext secrets and Bazarr+ 2.8+ Fernet-encrypted values ("enc:v1:...")
-// when general.secrets_encryption_key is present. Never returns raw ciphertext.
+// Valid plaintext Flask secret: a non-empty, non-whitespace string (not an
+// enc:v1: ciphertext). Bazarr+ stores general.flask_secret_key under
+// SYSTEM_SECRETS (unencrypted at rest) and passes the configured string
+// directly to Flask SECRET_KEY and Distribution Hub HMAC hashing, so valid
+// plaintext values must be preserved byte-for-byte without trimming.
+export function isValidBazarrFlaskSecret(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    !isEncryptedBazarrSecret(value)
+  );
+}
+
+// Read general.flask_secret_key from an existing Bazarr+ config.yaml.
+// Preserves valid plaintext strings byte-for-byte (matching Bazarr+'s
+// unencrypted SYSTEM_SECRETS contract). Defensively decrypts enc:v1:... values
+// if general.secrets_encryption_key is present, and returns undefined for
+// malformed/blank/non-string or undecryptable values so callers and
+// mergeBazarrConfig resolve the exact same fallback secret.
 export function readExistingBazarrFlaskSecret(existingYaml: string): string | undefined {
   try {
     const parsed = YAML.parse(existingYaml) as {
       general?: { flask_secret_key?: unknown; secrets_encryption_key?: unknown };
     } | null;
     const rawSecret = parsed?.general?.flask_secret_key;
-    if (typeof rawSecret !== "string") return undefined;
-    const trimmed = rawSecret.trim();
-    if (!trimmed) return undefined;
-    if (!isEncryptedBazarrSecret(trimmed)) {
-      return trimmed;
+    if (typeof rawSecret !== "string" || rawSecret.trim().length === 0) return undefined;
+    if (!isEncryptedBazarrSecret(rawSecret)) {
+      return rawSecret;
     }
     const masterKey = parsed?.general?.secrets_encryption_key;
     if (typeof masterKey !== "string" || !masterKey.trim()) {
       return undefined;
     }
-    return decryptBazarrFernetSecret(trimmed, masterKey);
+    return decryptBazarrFernetSecret(rawSecret, masterKey);
   } catch {
     return undefined;
   }
@@ -234,13 +248,15 @@ export function mergeBazarrConfig(
   if (mergeOpts.forceApiKey || !auth.apikey) {
     auth.apikey = opts.bazarrApiKey;
   }
-  // Distinguish missing property from explicit null: Bazarr+ treats auth.type:
-  // null (None) as intentionally disabled authentication, which must be kept.
-  const hasExplicitType = Object.prototype.hasOwnProperty.call(auth, "type");
-  if (!hasExplicitType) {
+  // Preserve valid explicit auth.type ("form", "basic", or deliberate null).
+  // Normalize missing or invalid values (e.g. "", "Form", "bogus", booleans)
+  // to "form" so Bazarr+ does not reset invalid validators to None at boot.
+  const isValidAuthType =
+    auth.type === "form" || auth.type === "basic" || auth.type === null;
+  if (!isValidAuthType) {
     auth.type = "form";
   }
-  const authDisabled = auth.type === null || auth.type === "";
+  const authDisabled = auth.type === null;
   if (!authDisabled) {
     if (mergeOpts.syncCredentials || !auth.username) {
       auth.username = opts.username;
@@ -252,7 +268,7 @@ export function mergeBazarrConfig(
   doc.auth = auth;
 
   const general = asRecord(doc.general);
-  if (!general.flask_secret_key || isEncryptedBazarrSecret(general.flask_secret_key)) {
+  if (!isValidBazarrFlaskSecret(general.flask_secret_key)) {
     general.flask_secret_key = opts.flaskSecretKey;
   }
   if (general.setup_complete === undefined) general.setup_complete = true;

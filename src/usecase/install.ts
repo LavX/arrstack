@@ -32,10 +32,11 @@ import {
   renderBazarrConfig,
   mergeBazarrConfig,
   isEmptyBazarrYaml,
-  isEncryptedBazarrSecret,
+  isValidBazarrFlaskSecret,
   readExistingBazarrApiKey,
   readExistingBazarrFlaskSecret,
   hasEncryptedBazarrApiKey,
+  validateBazarrAuthConfig,
   type BazarrConfigOptions,
   type MergeBazarrConfigOptions,
 } from "../renderer/bazarr-config.js";
@@ -233,6 +234,10 @@ export function writeBazarrConfigFile(
   } else {
     content = renderBazarrConfig(opts);
     outcome = "created";
+  }
+  const authCheck = validateBazarrAuthConfig(content);
+  if (!authCheck.ok) {
+    throw new Error(`refusing to write invalid Bazarr config.yaml (${authCheck.reason})`);
   }
   atomicWriteFileExclusive(configPath, content, {
     mode: 0o600,
@@ -531,10 +536,9 @@ export async function runInstall(
   } catch (err) {
     if (err instanceof UnsafePathError) throw err;
   }
-  const persistedFlaskSecret =
-    secrets.bazarr_flask_secret && !isEncryptedBazarrSecret(secrets.bazarr_flask_secret)
-      ? secrets.bazarr_flask_secret
-      : undefined;
+  const persistedFlaskSecret = isValidBazarrFlaskSecret(secrets.bazarr_flask_secret)
+    ? secrets.bazarr_flask_secret
+    : undefined;
   const bazarrFlaskSecret =
     existingBazarrFlaskSecret ??
     persistedFlaskSecret ??
@@ -652,6 +656,7 @@ export async function runInstall(
   // before replacing an existing Caddyfile so interrupted runs or failed
   // recreations still force-recreate caddy on the next run to mount the new inode).
   let caddyRecreatePending = Boolean(state.caddy_recreate_pending ?? diskState?.caddy_recreate_pending);
+  let bazarrRestartPending = Boolean(state.bazarr_restart_pending ?? diskState?.bazarr_restart_pending);
   await runStep("Render Caddyfile", onStep, log, async () => {
     const caddyfilePath = join(installDir, "Caddyfile");
     const prevCaddyfile = readRegularFileNoFollow(installDir, caddyfilePath);
@@ -943,6 +948,7 @@ export async function runInstall(
       bazarr_providers_pending_jobs: _prevJobs,
       install_in_progress: _prevInProg,
       caddy_recreate_pending: _prevCaddyPending,
+      bazarr_restart_pending: _prevBazarrRestartPending,
       ...baseState
     } = effectiveState;
     const hasPendingJobs = Object.keys(bazarrProvidersPendingJobs).length > 0;
@@ -957,6 +963,7 @@ export async function runInstall(
         : {}),
       ...(hasPendingJobs ? { bazarr_providers_pending_jobs: bazarrProvidersPendingJobs } : {}),
       ...(caddyRecreatePending ? { caddy_recreate_pending: true } : {}),
+      ...(bazarrRestartPending ? { bazarr_restart_pending: true } : {}),
       api_keys: apiKeys,
       secrets,
       install_started_at: installStartedAt,
@@ -1086,17 +1093,40 @@ export async function runInstall(
     }
 
     // If Bazarr+ config.yaml was written (either merged or recreated over a
-    // missing/truncated file), restart bazarr when a running container predates
-    // the write; if `up -d` just created or recreated it after our write, avoid
-    // interrupting its first boot with SIGTERM.
-    if (bazarrConfigWritten && state.services_enabled.includes("bazarr")) {
+    // missing/truncated file) or a previous run left bazarr_restart_pending set,
+    // restart bazarr when a running container predates the write; if `up -d`
+    // just created or recreated it after our write, avoid interrupting its
+    // first boot with SIGTERM. Persist bazarr_restart_pending BEFORE restarting
+    // so an interrupted/failed restart cannot be bypassed by `arrstack update`.
+    if (bazarrRestartPending && !state.services_enabled.includes("bazarr")) {
+      bazarrRestartPending = false;
+      persistSnapshotState();
+    } else if (
+      (bazarrConfigWritten || bazarrRestartPending) &&
+      state.services_enabled.includes("bazarr")
+    ) {
       const startedAtMs = await getBazarrContainerStartedAtMs(installDir, d.execFn);
       const startedAtKnown = startedAtMs !== null;
       const alreadyRestartedAfterWrite =
-        startedAtMs !== null && startedAtMs >= bazarrConfigWrittenAtMs;
+        bazarrConfigWritten &&
+        startedAtMs !== null &&
+        startedAtMs >= bazarrConfigWrittenAtMs;
       if (alreadyRestartedAfterWrite) {
         log.info("bazarr-restart", "bazarr started after config write; skipping redundant restart");
-      } else if (startedAtKnown || bazarrConfigMerged || hadExistingBazarrDb) {
+        if (bazarrRestartPending) {
+          bazarrRestartPending = false;
+          persistSnapshotState();
+        }
+      } else if (
+        bazarrRestartPending ||
+        startedAtKnown ||
+        bazarrConfigMerged ||
+        hadExistingBazarrDb
+      ) {
+        if (!bazarrRestartPending) {
+          bazarrRestartPending = true;
+          persistSnapshotState();
+        }
         if (!startedAtKnown) {
           await waitBrieflyForBazarrPing(d.bazarrPingWaitMs);
         }
@@ -1107,6 +1137,8 @@ export async function runInstall(
         if (!restart.ok) {
           throw new Error(`failed to restart bazarr after config write: ${restart.stderr}`);
         }
+        bazarrRestartPending = false;
+        persistSnapshotState();
       }
     }
 
@@ -1452,6 +1484,7 @@ export async function runInstall(
       bazarr_providers_pending_jobs: _prevJobs,
       install_in_progress: _prevInProg,
       caddy_recreate_pending: _prevCaddyPending,
+      bazarr_restart_pending: _prevBazarrRestartPending,
       ...baseState
     } = effectiveState;
     const hasPendingJobs = Object.keys(bazarrProvidersPendingJobs).length > 0;
@@ -1459,6 +1492,7 @@ export async function runInstall(
     const finalState: State = {
       ...baseState,
       ...(caddyRecreatePending ? { caddy_recreate_pending: true } : {}),
+      ...(bazarrRestartPending ? { bazarr_restart_pending: true } : {}),
       ...(legacyConfirmPending ? { bazarr_legacy_translator_confirm_pending: true } : {}),
       ...(legacyConfirmPending && legacyRemovedAtIso
         ? { bazarr_legacy_translator_removed_at: legacyRemovedAtIso }

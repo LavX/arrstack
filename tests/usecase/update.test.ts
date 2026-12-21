@@ -1587,7 +1587,7 @@ test("runUpdate rejects missing, incomplete, invalid, or unreadable Bazarr confi
     });
     try {
       await expect(silently(() => runUpdate(unreadableDir, deps))).rejects.toThrow(
-        /Cannot read Bazarr configuration/i,
+        /Cannot read Bazarr configuration.*sudo chown 1000:1000.*secrets_encryption_key/i,
       );
       expect(captureCount).toBe(0);
       expect(execCount).toBe(0);

@@ -221,6 +221,7 @@ export function buildStateFromWizard(
       ? { bazarr_providers_pending_jobs: { ...existing.bazarr_providers_pending_jobs } }
       : {}),
     ...(existing?.caddy_recreate_pending ? { caddy_recreate_pending: true } : {}),
+    ...(existing?.bazarr_restart_pending ? { bazarr_restart_pending: true } : {}),
     ...(existing?.install_completed_at
       ? { install_completed_at: existing.install_completed_at }
       : {}),

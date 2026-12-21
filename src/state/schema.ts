@@ -120,6 +120,10 @@ export const StateSchema = z.object({
   // bind mount) and cleared only after `docker compose up -d --force-recreate --no-deps caddy`
   // succeeds, so interrupted runs or failed recreations retry on the next run.
   caddy_recreate_pending: z.boolean().optional(),
+  // Set before restarting an existing Bazarr+ container to load rewritten
+  // config.yaml credentials and cleared only after restart or recreation succeeds,
+  // so neither a resumed install nor a subsequent update can leave stale auth active.
+  bazarr_restart_pending: z.boolean().optional(),
   last_updated_at: z.string().datetime().optional(),
 });
 

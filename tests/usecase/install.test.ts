@@ -2390,6 +2390,146 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         expect(rfState?.secrets?.bazarr_flask_secret).toBe("user-rotated-api-key-9876543210");
         expect(rfState?.install_completed_at).toBeUndefined();
         expect(rfState?.install_in_progress).toBe(true);
+        expect(rfState?.bazarr_restart_pending).toBe(true);
+
+        // Case C: Existing COMPLETED install fails on required `restart bazarr` during reconfigure ->
+        // bazarr_restart_pending: true persists, so a subsequent `runUpdate` MUST satisfy the pending
+        // restart (failing if restart fails, clearing bazarr_restart_pending only after restart succeeds).
+        const reconfigRestartDir = mkdtempSync(join(tmpdir(), "arrstack-reconfig-restart-"));
+        const reconfigRestartStorage = mkdtempSync(join(tmpdir(), "arrstack-reconfig-restart-data-"));
+        dirsToClean.push(reconfigRestartDir, reconfigRestartStorage);
+        const rrCfgDir = join(reconfigRestartDir, "config", "bazarr", "config");
+        mkdirSync(rrCfgDir, { recursive: true });
+        writeFileSync(
+          join(rrCfgDir, "config.yaml"),
+          "auth:\n  type: form\n  apikey: keep-reconfig-key\ngeneral:\n  flask_secret_key: plain-flask\n",
+        );
+        const completedPrior: State = {
+          ...baseState,
+          install_dir: reconfigRestartDir,
+          storage_root: reconfigRestartStorage,
+          services_enabled: ["bazarr"],
+          api_keys: { bazarr: "keep-reconfig-key" },
+          install_completed_at: "2026-12-19T00:00:00.000Z",
+        };
+        writeState(reconfigRestartDir, completedPrior);
+        await expect(
+          runInstall(completedPrior, "NewAdminPass123!", () => {}, {
+            getHostIpFn: async () => "127.0.0.1",
+            waitForHealthFn: async () => {},
+            legacyConfirmTimeoutMs: 20,
+            legacyConfirmIntervalMs: 5,
+            bazarrPingWaitMs: 20,
+            execFn: async (cmd) => {
+              const argv = Array.isArray(cmd) ? cmd : [cmd];
+              if (argv.includes("config") && argv.includes("--format")) {
+                return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+              }
+              if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+                return { ok: true, code: 0, stdout: "bz-existing-cid\n", stderr: "" };
+              }
+              if (argv.includes("inspect") && argv.includes("bz-existing-cid")) {
+                return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
+              }
+              if (argv.includes("restart") && argv.includes("bazarr")) {
+                return { ok: false, code: 1, stdout: "", stderr: "restart still failing" };
+              }
+              return { ok: true, code: 0, stdout: "", stderr: "" };
+            },
+          }),
+        ).rejects.toThrow(/failed to restart bazarr/);
+        expect(readState(reconfigRestartDir)?.bazarr_restart_pending).toBe(true);
+
+        let updateRestartAttempts = 0;
+        let failUpdateRestart = true;
+        const makeUpdateDepsForRestart = () => ({
+          captureImages: async () => new Map<string, string>(),
+          runStreaming: async () => ({ ok: true, code: 0 }),
+          pruneImages: async () => ({ ok: true, message: "" }),
+          checkHealth: async () => true,
+          seedArrAdmin: async () => ({ status: "already-configured" as const }),
+          execFn: async (cmd: string | string[]) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            if (argv.includes("restart") && argv.includes("bazarr")) {
+              updateRestartAttempts += 1;
+              if (failUpdateRestart) {
+                return { ok: false, code: 1, stdout: "", stderr: "daemon busy" };
+              }
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        });
+        await expect(
+          runUpdate(reconfigRestartDir, makeUpdateDepsForRestart()),
+        ).rejects.toThrow(/failed to restart bazarr for pending config update/);
+        expect(updateRestartAttempts).toBe(1);
+        expect(readState(reconfigRestartDir)?.bazarr_restart_pending).toBe(true);
+
+        failUpdateRestart = false;
+        await runUpdate(reconfigRestartDir, makeUpdateDepsForRestart());
+        expect(updateRestartAttempts).toBe(2);
+        expect(readState(reconfigRestartDir)?.bazarr_restart_pending).toBeUndefined();
+
+        // Case D: End-to-end invalid auth.type recovery: `runUpdate` rejects `auth.type: Form`
+        // with zero Docker calls -> `runInstall` (resume) normalizes it to `auth.type: form` ->
+        // subsequent `runUpdate` succeeds.
+        const badAuthDir = mkdtempSync(join(tmpdir(), "arrstack-bad-auth-recover-"));
+        const badAuthStorage = mkdtempSync(join(tmpdir(), "arrstack-bad-auth-data-"));
+        dirsToClean.push(badAuthDir, badAuthStorage);
+        const badAuthCfgDir = join(badAuthDir, "config", "bazarr", "config");
+        mkdirSync(badAuthCfgDir, { recursive: true });
+        writeFileSync(join(badAuthDir, "docker-compose.yml"), "services: {}\n");
+        writeFileSync(
+          join(badAuthCfgDir, "config.yaml"),
+          "auth:\n  type: Form\n  apikey: recover-auth-key\ngeneral:\n  flask_secret_key: plain-flask\n",
+        );
+        const badAuthState: State = {
+          ...baseState,
+          install_dir: badAuthDir,
+          storage_root: badAuthStorage,
+          services_enabled: ["bazarr"],
+          api_keys: { bazarr: "recover-auth-key" },
+          install_completed_at: "2026-12-19T00:00:00.000Z",
+        };
+        writeState(badAuthDir, badAuthState);
+        let rejectedDockerCalls = 0;
+        await expect(
+          runUpdate(badAuthDir, {
+            captureImages: async () => {
+              rejectedDockerCalls += 1;
+              return new Map();
+            },
+            runStreaming: async () => {
+              rejectedDockerCalls += 1;
+              return { ok: true, code: 0 };
+            },
+            execFn: async () => {
+              rejectedDockerCalls += 1;
+              return { ok: true, code: 0, stdout: "", stderr: "" };
+            },
+          }),
+        ).rejects.toThrow(/invalid auth\.type/i);
+        expect(rejectedDockerCalls).toBe(0);
+
+        await runInstall(badAuthState, "AdminPass123!", () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        });
+        expect(readFileSync(join(badAuthCfgDir, "config.yaml"), "utf-8")).toContain("type: form");
+        await runUpdate(badAuthDir, makeUpdateDepsForRestart());
       } finally {
         globalThis.fetch = origFetch;
       }

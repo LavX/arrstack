@@ -36,8 +36,9 @@ export interface MergeBazarrConfigOptions {
   // admin password rotation during reconfigure keeps Bazarr+ in sync with
   // admin.txt. Never re-enables explicitly disabled auth (auth.type === null)
   // unless forceAuthType is set during Step 7 resume or Step 10 re-apply.
+  // Never accepts `null`: merging must never downgrade enabled auth to null.
   syncCredentials?: boolean;
-  forceAuthType?: "form" | "basic" | null;
+  forceAuthType?: "form" | "basic";
 }
 
 // Bazarr+ 2.8+ encrypts stored secrets in config.yaml with a versioned prefix
@@ -283,10 +284,10 @@ function parseBazarrSessionGenerationNode(node: unknown): bigint | undefined {
   // integer validator.
   if (node.tag && node.tag !== "tag:yaml.org,2002:int") return undefined;
   const raw = node.value;
+  // With `intAsBigInt: true`, every YAML integer resolves to `bigint` while
+  // every float (`1.0`, `1e3`, `1.5`, `1e30`) resolves to `number`. Reject
+  // floats to match Bazarr+'s strict `isinstance(v, int)` validator.
   if (typeof raw === "bigint") return raw >= 0n ? raw : undefined;
-  if (typeof raw === "number") {
-    return Number.isInteger(raw) && raw >= 0 ? BigInt(raw) : undefined;
-  }
   // Dynaconf 3.2.13's vendored ruamel loader also resolves plain (unquoted)
   // lowercase-prefix YAML integer forms (`1_000`, `0b1101`, `0o77`, `0x1_0`)
   // that `yaml` v2 leaves as plain strings. Quoted strings and uppercase
@@ -508,9 +509,23 @@ export function mergeBazarrConfig(
   if (mergeOpts.forceApiKey || !getVal("auth", "apikey")) {
     outDoc.setIn(["auth", "apikey"], opts.bazarrApiKey);
   }
+  const replaceScalarClean = (path: string[], nextValue: unknown): void => {
+    const existing = outDoc.getIn(path, true);
+    const fresh = new Scalar(nextValue);
+    if (isScalar(existing)) {
+      if (existing.comment) fresh.comment = existing.comment;
+      if (existing.commentBefore) fresh.commentBefore = existing.commentBefore;
+      if (existing.anchor) fresh.anchor = existing.anchor;
+    }
+    outDoc.setIn(path, fresh);
+  };
+
   // Preserve valid explicit auth.type ("form", "basic", or deliberate null).
-  // Normalize missing or invalid values (e.g. "", "Form", "bogus", booleans)
-  // to "form" so Bazarr+ does not reset invalid validators to None at boot.
+  // Normalize missing or invalid values (e.g. "", "Form", "bogus", booleans,
+  // `!!bool false`, `!!int 1`) to a fresh "form" scalar so Bazarr+ does not
+  // reset invalid validators to None at boot. Refuse to downgrade an enabled
+  // auth mode to null against the actual document being merged (prevents TOCTOU
+  // auth downgrades).
   // Match Bazarr+'s _auth_identity() = (type, username, password) contract
   // (bazarr/app/config.py:882-894, 4486-4488, 5135-5154): advance
   // auth.session_generation whenever the effective login identity changes
@@ -519,12 +534,17 @@ export function mergeBazarrConfig(
   const prevAuthType = getVal("auth", "type");
   const prevAuthUsername = getVal("auth", "username");
   const prevAuthPassword = getVal("auth", "password");
+  if (opts.authType === null && (prevAuthType === "form" || prevAuthType === "basic")) {
+    throw new Error(
+      `Refusing to downgrade existing Bazarr auth.type (${JSON.stringify(prevAuthType)}) to null during config merge`,
+    );
+  }
   const isValidAuthType =
     prevAuthType === "form" || prevAuthType === "basic" || prevAuthType === null;
   if (mergeOpts.forceAuthType !== undefined) {
-    outDoc.setIn(["auth", "type"], mergeOpts.forceAuthType);
+    replaceScalarClean(["auth", "type"], mergeOpts.forceAuthType);
   } else if (!isValidAuthType) {
-    outDoc.setIn(["auth", "type"], "form");
+    replaceScalarClean(["auth", "type"], "form");
   }
   const nextAuthType = getVal("auth", "type");
   const authDisabled = nextAuthType === null;
@@ -553,19 +573,13 @@ export function mergeBazarrConfig(
           : 0n;
     const minNext = requestedGen > prevGen ? requestedGen : prevGen + 1n;
     // Always replace auth.session_generation with a fresh plain integer Scalar
-    // (preserving comments only) so any previously malformed float, EXP, or
-    // `!!str`-tagged scalar metadata cannot leak onto the new integer value.
-    const existingGenNode = outDoc.getIn(["auth", "session_generation"], true);
-    const freshGenScalar = new Scalar(
+    // (preserving comments and YAML anchors only) so any previously malformed
+    // float, EXP, or `!!str`-tagged scalar metadata cannot leak onto the new
+    // integer value.
+    replaceScalarClean(
+      ["auth", "session_generation"],
       minNext > BigInt(Number.MAX_SAFE_INTEGER) ? minNext : Number(minNext),
     );
-    if (isScalar(existingGenNode)) {
-      if (existingGenNode.comment) freshGenScalar.comment = existingGenNode.comment;
-      if (existingGenNode.commentBefore) {
-        freshGenScalar.commentBefore = existingGenNode.commentBefore;
-      }
-    }
-    outDoc.setIn(["auth", "session_generation"], freshGenScalar);
   }
 
   ensureSection("general");

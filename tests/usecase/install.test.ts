@@ -3009,6 +3009,27 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         expect(readState(renameDir)?.bazarr_restart_pending).toBeUndefined();
         expect(readState(renameDir)?.bazarr_restart_expected_auth_type).toBeUndefined();
 
+        // Pending expected `null` with an invalid on-disk auth.type logs a warning and
+        // safely normalizes to `type: form`.
+        writeFileSync(join(rnCfgDir, "config.yaml"), "auth:\n  type: !!bool false\n  apikey: rn-key\n");
+        writeState(renameDir, {
+          ...readState(renameDir)!,
+          bazarr_restart_pending: true,
+          bazarr_restart_expected_auth_type: null,
+        });
+        await runInstall(readState(renameDir)!, resumedCreds.password, () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: okInstallExec,
+        });
+        expect(readFileSync(join(rnCfgDir, "config.yaml"), "utf-8")).toContain("type: form");
+        expect(readFileSync(join(renameDir, "install.log"), "utf-8")).toContain(
+          "pending restart expected auth.type null, but existing config.yaml has a missing or invalid auth.type",
+        );
+
         // Deleting/truncating config.yaml while bazarr_restart_pending + expected "basic" is set
         // MUST recreate config.yaml with `type: basic` (not hardcoded `type: form`) and clear markers.
         rmSync(join(rnCfgDir, "config.yaml"));

@@ -514,9 +514,15 @@ describe("bazarr config.yaml", () => {
     expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 0X10\n")).toBeUndefined();
     expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 0B11\n")).toBeUndefined();
     expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: !!str 5\n")).toBeUndefined();
+    // Integral-valued YAML floats (`1.0`, `1e3`, `0.0`, `1e30`) are rejected just as Bazarr+ rejects floats.
+    expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 1.0\n")).toBeUndefined();
+    expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 1e3\n")).toBeUndefined();
+    expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 0.0\n")).toBeUndefined();
+    expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 1e30\n")).toBeUndefined();
 
     // Advancing a previously malformed float, EXP, quoted, or !!str-tagged session_generation
-    // replaces the scalar with a fresh plain integer so Bazarr+ never resets it to 0.
+    // replaces the scalar with a fresh plain integer (preserving anchors/comments) so Bazarr+
+    // never resets it to 0 and aliases do not crash.
     for (const malformedGen of ["1.0", "1.5", "1e3", '"1.0"', "!!str 123", "0.0"]) {
       const fixedGenYaml = mergeBazarrConfig(
         `auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: ${malformedGen}\n`,
@@ -536,6 +542,26 @@ describe("bazarr config.yaml", () => {
         );
         expect(pyGen.status, pyGen.stderr).toBe(0);
       }
+    }
+
+    // YAML anchors on auth.session_generation and explicit non-string tags on auth.type
+    // (`!!bool false`, `!!int 1`) merge cleanly without crashing or retaining invalid tags.
+    const anchoredYaml = mergeBazarrConfig(
+      "auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: &gen_anchor 7\ncustom:\n  ref: *gen_anchor\n",
+      opts,
+      { syncCredentials: true },
+    );
+    expect(anchoredYaml).toContain("session_generation: &gen_anchor 8");
+    expect(anchoredYaml).toContain("ref: *gen_anchor");
+
+    for (const taggedBadType of ["!!bool false", "!!int 1"]) {
+      const fixedAuthYaml = mergeBazarrConfig(
+        `auth:\n  type: ${taggedBadType}\n  apikey: keep-key\n`,
+        opts,
+        { syncCredentials: true },
+      );
+      expect(validateBazarrAuthConfig(fixedAuthYaml).ok).toBe(true);
+      expect(fixedAuthYaml).toMatch(/^\s+type: form$/m);
     }
     expect(
       mergeBazarrConfig(
@@ -587,9 +613,10 @@ describe("bazarr config.yaml", () => {
     expect(bazarrConfigMatchesPasswordHash(encUserYaml, paddedHash, "form", "legacy user")).toBe(false);
     expect(bazarrConfigMatchesAdminPassword(encUserYaml, "  Spaced Pass!  ", "  legacy user  ", "form")).toBe(true);
     expect(bazarrConfigMatchesAdminPassword(encUserYaml, "  Spaced Pass!  ", "legacy user", "form")).toBe(false);
-    expect(
-      mergeBazarrConfig("auth:\n  type: basic\n", opts, { forceAuthType: null }),
-    ).toContain("type: null");
+    // mergeBazarrConfig refuses to downgrade an enabled auth.type to null even on a TOCTOU race.
+    expect(() =>
+      mergeBazarrConfig("auth:\n  type: basic\n", { ...opts, authType: null }),
+    ).toThrow(/Refusing to downgrade existing Bazarr auth\.type/);
 
     // bazarrConfigMatchesPasswordHash and bazarrConfigMatchesAdminPassword enforce
     // exact 64-hex PBKDF2 digests, expectedAuthType, and expectedUsername (failing

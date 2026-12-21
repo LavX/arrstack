@@ -907,7 +907,8 @@ export async function runInstall(
         throw new Error(
           `Bazarr+ config.yaml has auth.type: ${JSON.stringify(prevDiskAuthType)} while bazarr_restart_pending expects auth.type: null. ` +
             `To keep authentication enabled, update "bazarr_restart_expected_auth_type" to ${JSON.stringify(prevDiskAuthType)} in ${join(installDir, "state.json")}; ` +
-            `otherwise set auth.type: null in ${bazarrConfigPath} before re-running: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+            `otherwise disable authentication in the Bazarr+ UI (or stop the bazarr container before setting auth.type: null in ${bazarrConfigPath}) ` +
+            `and re-run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
         );
       }
       // Persist admin.txt, reserve the next bazarr_session_generation durably,
@@ -1384,7 +1385,8 @@ export async function runInstall(
               throw new Error(
                 `Bazarr+ config.yaml auth.type changed to ${JSON.stringify(preRestartDiskAuthType)} during deploy while pending restart expected auth.type: null. ` +
                   `To keep authentication enabled, update "bazarr_restart_expected_auth_type" to ${JSON.stringify(preRestartDiskAuthType)} in ${join(installDir, "state.json")}; ` +
-                  `otherwise set auth.type: null in ${bazarrConfigPathForRestart} before re-running: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+                  `otherwise disable authentication in the Bazarr+ UI (or stop the bazarr container before setting auth.type: null in ${bazarrConfigPathForRestart}) ` +
+                  `and re-run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
               );
             }
             const reapplyEpoch = BigInt(Math.max(Math.floor(d.now() / 1000), 1));
@@ -1402,7 +1404,7 @@ export async function runInstall(
               state.pgid,
               {
                 ...lastBazarrMergeOpts,
-                ...(writtenBazarrAuthType !== undefined
+                ...(writtenBazarrAuthType === "form" || writtenBazarrAuthType === "basic"
                   ? { forceAuthType: writtenBazarrAuthType }
                   : {}),
               },

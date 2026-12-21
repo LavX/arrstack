@@ -1004,10 +1004,15 @@ describe("bazarr config.yaml", () => {
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!int bad\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!binary YQ\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!pairs [one]\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!pairs [{}]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [one]\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{}]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool maybe\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool |\n    no\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool |-\n    no \n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!timestamp 2026-02-31\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: 2026-02-31\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: 0001-02-29\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: =\n",
       "auth:\n  type: form\n  apikey: abc\ngeneral:\n  secrets_encryption_key: 123\n",
     ]) {
@@ -1017,20 +1022,42 @@ describe("bazarr config.yaml", () => {
       ).toThrow();
     }
 
-    // Valid Dynaconf 3.2.13 explicit tags (`!!int 1_000`, `!!float 1_000.5`, `!!float 1`,
-    // `!!bool yes`, `!!bool no`, `!!timestamp 2026-01-01`, `!!binary "YQ=="`, `!!pairs`,
-    // `!!omap`) pass validation, survive mergeBazarrConfig without `.nan` corruption or
-    // boolean inversion, and pass re-validation.
+    // Explicitly string-tagged `!!str <<` keys are literal string keys, never YAML merge
+    // instructions (both inside managed sections and at the root).
+    const strTaggedMergeSection = "auth:\n  apikey: abc\n  !!str <<: {type: form}\n";
+    expect(validateBazarrAuthConfig(strTaggedMergeSection).ok).toBe(false);
+    expect(readExistingBazarrAuthType(strTaggedMergeSection)).toBeUndefined();
+    const strTaggedMergeRoot = "!!str <<: {auth: {type: form, apikey: abc}}\n";
+    expect(validateBazarrAuthConfig(strTaggedMergeRoot).ok).toBe(false);
+    expect(readExistingBazarrAuthType(strTaggedMergeRoot)).toBeUndefined();
+
+    // Valid Dynaconf 3.2.13 explicit tags and implicit dates (`!!int 1_000`, `!!float 1_000.5`,
+    // `!!float 1`, `!!bool yes`, `!!bool no`, chomped `!!bool |- no`, `!!timestamp` with
+    // microseconds and midnight UTC preserved verbatim, `0001-01-01`, `!!binary "YQ=="`,
+    // `!!pairs`/`!!omap` including trailing commas) pass validation, survive mergeBazarrConfig
+    // without precision loss or boolean inversion, and pass re-validation.
     for (const [snippet, expectedSubstr] of [
       ["provider:\n  v: !!int 1_000\n", "!!int 1_000"],
       ["provider:\n  v: !!float 1_000.5\n", "!!float 1_000.5"],
       ["provider:\n  v: !!float 1\n", "!!float 1"],
       ["provider:\n  v: !!bool yes\n", "!!bool true"],
       ["provider:\n  v: !!bool no\n", "!!bool false"],
-      ["provider:\n  v: !!timestamp 2026-01-01\n", "2026-01-01"],
+      ["provider:\n  v: !!bool |-\n    no\n", "!!bool false"],
+      ["provider:\n  v: !!timestamp 2026-01-01\n", "!!timestamp 2026-01-01"],
+      [
+        "provider:\n  v: !!timestamp 2026-01-01T10:11:12.123456Z\n",
+        "!!timestamp 2026-01-01T10:11:12.123456Z",
+      ],
+      [
+        "provider:\n  v: !!timestamp 2026-01-01T00:00:00Z\n",
+        "!!timestamp 2026-01-01T00:00:00Z",
+      ],
+      ["provider:\n  v: 0001-01-01\n", "0001-01-01"],
       ['provider:\n  v: !!binary "YQ=="\n', "YQ=="],
       ["provider:\n  v: !!pairs [{a: 1}, {b: 2}]\n", "!!pairs"],
+      ["provider:\n  v: !!pairs [{a: 1},]\n", "!!pairs"],
       ["provider:\n  v: !!omap [{a: 1}, {b: 2}]\n", "!!omap"],
+      ["provider:\n  v: !!omap [{a: 1},]\n", "!!omap"],
     ] as const) {
       const validTagYaml = `auth:\n  type: form\n  apikey: abc\n${snippet}`;
       expect(validateBazarrAuthConfig(validTagYaml).ok).toBe(true);

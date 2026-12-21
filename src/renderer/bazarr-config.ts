@@ -297,23 +297,6 @@ const DYNACONF_BOOL_VALUES = new Set([
 const DYNACONF_CONSTRUCTOR_TIMESTAMP_RE =
   /^([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})(?:(?:[Tt]|[ \t]+)([0-9]{1,2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]*))?(?:[ \t]*(?:Z|([-+])([0-9]{1,2})(?::([0-9]{2}))?))?)?$/;
 
-function decodeYamlScalarText(node: Scalar): string | undefined {
-  const rawSrc = (node as { srcToken?: { source?: string } }).srcToken?.source;
-  if (typeof rawSrc === "string") {
-    try {
-      const parsed = YAML.parse(`!!str ${rawSrc}`);
-      if (typeof parsed === "string") return parsed;
-    } catch {
-      // Fall back to scalar value below when srcToken is not standalone-parseable.
-    }
-  }
-  if (typeof node.value === "string") return node.value;
-  if (typeof node.value === "bigint") return node.value.toString();
-  if (typeof node.value === "number") return String(node.value);
-  if (typeof node.value === "boolean") return String(node.value);
-  return undefined;
-}
-
 function isValidDynaconfIntString(raw: string): boolean {
   let s = raw.replace(/_/g, "");
   if (s.length === 0) return false;
@@ -341,7 +324,10 @@ function isValidDynaconfTimestampString(raw: string): boolean {
   const month = Number(m[2]);
   const day = Number(m[3]);
   if (year < 1 || month < 1 || month > 12 || day < 1 || day > 31) return false;
-  const dt = new Date(Date.UTC(year, month - 1, day));
+  // Use setUTCFullYear() rather than Date.UTC() so years 0001..0099 are not
+  // mapped into 1901..1999.
+  const dt = new Date(0);
+  dt.setUTCFullYear(year, month - 1, day);
   if (
     dt.getUTCFullYear() !== year ||
     dt.getUTCMonth() !== month - 1 ||
@@ -372,20 +358,17 @@ function isValidDynaconfBinaryString(raw: string): boolean {
 
 function isValidDynaconfTaggedInt(node: Scalar): boolean {
   if (typeof node.value === "bigint") return true;
-  const decoded = decodeYamlScalarText(node);
-  return decoded !== undefined && isValidDynaconfIntString(decoded);
+  return typeof node.value === "string" && isValidDynaconfIntString(node.value);
 }
 
 function isValidDynaconfTaggedFloat(node: Scalar): boolean {
   if (typeof node.value === "number") return true;
-  const decoded = decodeYamlScalarText(node);
-  return decoded !== undefined && isValidDynaconfFloatString(decoded);
+  return typeof node.value === "string" && isValidDynaconfFloatString(node.value);
 }
 
 function isValidDynaconfTaggedBool(node: Scalar): boolean {
   if (typeof node.value === "boolean") return true;
-  const decoded = decodeYamlScalarText(node);
-  return decoded !== undefined && DYNACONF_BOOL_VALUES.has(decoded.toLowerCase());
+  return typeof node.value === "string" && DYNACONF_BOOL_VALUES.has(node.value.toLowerCase());
 }
 
 function isValidDynaconfPairsOrOmapSeq(node: YAMLSeq): boolean {
@@ -395,21 +378,33 @@ function isValidDynaconfPairsOrOmapSeq(node: YAMLSeq): boolean {
         type?: string;
         items?: Array<{
           key?: unknown;
-          value?: { type?: string; start?: { source?: string } };
+          value?: {
+            type?: string;
+            start?: { source?: string };
+            items?: Array<{ key?: unknown; value?: unknown }>;
+          };
         }>;
       };
     }
   ).srcToken;
   if (srcToken && Array.isArray(srcToken.items)) {
     for (const item of srcToken.items) {
-      if (!item) return false;
+      if (!item) continue;
+      // Ignore separator-only trailing-comma CST entries (e.g. `[{a: 1},]`).
+      if (item.key === undefined && item.value === undefined) continue;
+      // Compact flow-pair syntax (`[a: 1, b: 2]`) is a valid single-entry map.
       if (item.key !== undefined) continue;
       const val = item.value;
       if (!val) return false;
-      const isSingleMapToken =
+      const isMapToken =
         val.type === "block-map" ||
         (val.type === "flow-collection" && val.start?.source === "{");
-      if (!isSingleMapToken) return false;
+      if (!isMapToken) return false;
+      const mapItems = Array.isArray(val.items) ? val.items : [];
+      const realEntries = mapItems.filter(
+        (entry) => entry && (entry.key !== undefined || entry.value !== undefined),
+      );
+      if (realEntries.length !== 1) return false;
     }
   }
   return true;
@@ -481,15 +476,13 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
           return visit.BREAK;
         }
         if (tag === "tag:yaml.org,2002:timestamp") {
-          const decoded = decodeYamlScalarText(node);
-          if (decoded === undefined || !isValidDynaconfTimestampString(decoded)) {
+          if (typeof node.value !== "string" || !isValidDynaconfTimestampString(node.value)) {
             validationError = "config.yaml has invalid !!timestamp scalar";
             return visit.BREAK;
           }
         }
         if (tag === "tag:yaml.org,2002:binary") {
-          const decoded = decodeYamlScalarText(node);
-          if (decoded === undefined || !isValidDynaconfBinaryString(decoded)) {
+          if (typeof node.value !== "string" || !isValidDynaconfBinaryString(node.value)) {
             validationError = "config.yaml has invalid !!binary scalar";
             return visit.BREAK;
           }
@@ -953,6 +946,9 @@ function resolveYamlNode(doc: YAML.Document, node: unknown): unknown {
 
 function isYamlMergeKey(key: unknown): boolean {
   if (!isScalar(key)) return false;
+  // Explicitly string-tagged keys (`!!str <<: ...`) are literal string keys
+  // named "<<", never YAML 1.1 merge instructions.
+  if (key.tag && key.tag !== "tag:yaml.org,2002:merge") return false;
   if (typeof key.value === "symbol" && key.source === "<<") return true;
   return key.value === "<<" && (key.type === Scalar.PLAIN || key.type === undefined);
 }
@@ -1440,6 +1436,34 @@ const SIGNED_FLOAT_TAG: ScalarTag = {
 const DYNACONF_FLOAT_EXP_RE =
   /^[-+]?(?:[0-9]+(?:\.[0-9]*)?[eE][-+]?[0-9]+|\.[0-9]+[eE][-+][0-9]+)$/;
 
+// Preserve explicit `!!timestamp` scalars as their exact decoded text instead
+// of converting through JS `Date` (which truncates microseconds and downgrades
+// midnight `datetime` values like `2026-01-01T00:00:00Z` to `date`).
+const PRESERVED_TIMESTAMP_TAG: ScalarTag = {
+  identify: () => false,
+  tag: "tag:yaml.org,2002:timestamp",
+  resolve(str: string) {
+    return new Scalar(str);
+  },
+  stringify(item: Scalar) {
+    return String(item.value);
+  },
+};
+
+// Preserve explicit `!!binary` scalars as their exact decoded text so
+// Base64 padding/character validation sees the original scalar before any
+// Buffer re-encoding, and serialize valid Base64 compactly on a single line.
+const PRESERVED_BINARY_TAG: ScalarTag = {
+  identify: () => false,
+  tag: "tag:yaml.org,2002:binary",
+  resolve(str: string) {
+    return new Scalar(str);
+  },
+  stringify(item: Scalar) {
+    return String(item.value).replace(/\s+/g, "");
+  },
+};
+
 function parseBazarrYamlDocument(yamlText: string): YAML.Document {
   const doc = YAML.parseDocument(yamlText, {
     keepSourceTokens: true,
@@ -1447,6 +1471,8 @@ function parseBazarrYamlDocument(yamlText: string): YAML.Document {
     merge: true,
     customTags: (tags) => [
       SIGNED_FLOAT_TAG,
+      PRESERVED_TIMESTAMP_TAG,
+      PRESERVED_BINARY_TAG,
       ...tags.map((t) => {
         if (typeof t !== "object" || t === null || "collection" in t) return t;
         if (t.tag === "tag:yaml.org,2002:bool") {

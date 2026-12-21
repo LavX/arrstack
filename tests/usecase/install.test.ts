@@ -4256,6 +4256,101 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       expect(readState(reapplyRaceDir)?.bazarr_restart_pending).toBe(true);
       expect(readState(reapplyRaceDir)?.bazarr_session_generation).toBe(1_800_000_050);
       expect(readState(reapplyRaceDir)?.bazarr_restart_expected_session_generation).toBe(1_800_000_050);
+
+      // 6. Step 7 readback auth.type verification: if a concurrent replacement
+      // swaps auth.type: null onto disk right after writeBazarrConfigFileDetailed
+      // emits auth.type: form (gen 50), Step 7 MUST durably save 50 and abort
+      // BEFORE invoking Compose deployment.
+      const authSwapDir = mkdtempSync(join(tmpdir(), "arrstack-inst-auth-swap-"));
+      const authSwapStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-auth-swap-data-"));
+      dirsToClean.push(authSwapDir, authSwapStorage);
+      const authSwapCfg = join(authSwapDir, "config", "bazarr", "config", "config.yaml");
+      mkdirSync(join(authSwapDir, "config", "bazarr", "config"), { recursive: true });
+      writeFileSync(
+        authSwapCfg,
+        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
+      );
+      const authSwapState: State = {
+        ...makeBaseState(authSwapDir, authSwapStorage),
+        bazarr_session_generation: 20,
+        install_completed_at: "2026-12-19T00:00:00.000Z",
+      };
+      writeState(authSwapDir, authSwapState);
+      let authSwapDockerCalls = 0;
+      await expect(
+        runInstall(authSwapState, "NewPass123!", () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          writeBazarrConfigFn: (cfgPath, opts, puid, pgid, mergeOpts, rootDir) => {
+            const beforeMerge = readFileSync(cfgPath, "utf-8");
+            writeFileSync(
+              cfgPath,
+              beforeMerge.replace(/session_generation:\s*20\b/, "session_generation: 49"),
+            );
+            const res = writeBazarrConfigFileDetailed(cfgPath, opts, puid, pgid, mergeOpts, rootDir);
+            expect(res.sessionGeneration).toBe(50n);
+            const afterMerge = readFileSync(cfgPath, "utf-8");
+            writeFileSync(cfgPath, afterMerge.replace(/type:\s*form\b/, "type: null"));
+            return res;
+          },
+          execFn: async () => {
+            authSwapDockerCalls += 1;
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        }),
+      ).rejects.toThrow(/auth\.type.*on disk after write/i);
+      expect(authSwapDockerCalls).toBe(0);
+      expect(readState(authSwapDir)?.bazarr_restart_pending).toBe(true);
+      expect(readState(authSwapDir)?.bazarr_session_generation).toBe(50);
+      expect(readState(authSwapDir)?.bazarr_restart_expected_session_generation).toBe(50);
+
+      // 7. Step 7 persists the writer-emitted generation BEFORE the fallible
+      // readback: if config.yaml is swapped for a symlink right after atomic
+      // write (causing readRegularFileNoFollow to throw UnsafePathError),
+      // state.json ALREADY durably records 50 in both generation fields.
+      const symlinkReadbackDir = mkdtempSync(join(tmpdir(), "arrstack-inst-symlink-rb-"));
+      const symlinkReadbackStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-symlink-rb-data-"));
+      dirsToClean.push(symlinkReadbackDir, symlinkReadbackStorage);
+      const symlinkReadbackCfg = join(symlinkReadbackDir, "config", "bazarr", "config", "config.yaml");
+      mkdirSync(join(symlinkReadbackDir, "config", "bazarr", "config"), { recursive: true });
+      writeFileSync(
+        symlinkReadbackCfg,
+        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
+      );
+      const symlinkReadbackState: State = {
+        ...makeBaseState(symlinkReadbackDir, symlinkReadbackStorage),
+        bazarr_session_generation: 20,
+        install_completed_at: "2026-12-19T00:00:00.000Z",
+      };
+      writeState(symlinkReadbackDir, symlinkReadbackState);
+      await expect(
+        runInstall(symlinkReadbackState, "NewPass123!", () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          writeBazarrConfigFn: (cfgPath, opts, puid, pgid, mergeOpts, rootDir) => {
+            const beforeMerge = readFileSync(cfgPath, "utf-8");
+            writeFileSync(
+              cfgPath,
+              beforeMerge.replace(/session_generation:\s*20\b/, "session_generation: 49"),
+            );
+            const res = writeBazarrConfigFileDetailed(cfgPath, opts, puid, pgid, mergeOpts, rootDir);
+            expect(res.sessionGeneration).toBe(50n);
+            rmSync(cfgPath, { force: true });
+            symlinkSync("/etc/hosts", cfgPath);
+            return res;
+          },
+          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        }),
+      ).rejects.toThrow(UnsafePathError);
+      expect(readState(symlinkReadbackDir)?.bazarr_restart_pending).toBe(true);
+      expect(readState(symlinkReadbackDir)?.bazarr_session_generation).toBe(50);
+      expect(readState(symlinkReadbackDir)?.bazarr_restart_expected_session_generation).toBe(50);
     } finally {
       globalThis.fetch = origFetch;
       for (const d of dirsToClean) {

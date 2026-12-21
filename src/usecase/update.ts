@@ -490,11 +490,37 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       const yaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
       if (yaml !== null) {
         postDeployBazarrApiKey = readExistingBazarrApiKey(yaml);
-        if (!persistedState.bazarr_restart_pending && validateBazarrAuthConfig(yaml).ok) {
-          observedBazarrSessionGen = accumulateBazarrSessionGenFromYaml(
-            observedBazarrSessionGen,
-            yaml,
-          );
+        if (validateBazarrAuthConfig(yaml).ok) {
+          if (!persistedState.bazarr_restart_pending) {
+            observedBazarrSessionGen = accumulateBazarrSessionGenFromYaml(
+              observedBazarrSessionGen,
+              yaml,
+            );
+          } else {
+            // Also verify and accumulate any higher generation written during
+            // `compose up` BEFORE Caddy recreate or `docker inspect` so a later
+            // flush back to an older threshold cannot clear pending state.
+            const postUpAdminCreds = readAdminCredentials(installDir);
+            const expectedPostUpUser = postUpAdminCreds
+              ? reconcileAdminUsername(postUpAdminCreds.username, persistedState.admin.username)
+              : undefined;
+            const expectedPostUpGen = resolveExpectedRestartSessionGen(persistedState);
+            if (
+              postUpAdminCreds &&
+              bazarrConfigMatchesAdminPassword(
+                yaml,
+                postUpAdminCreds.password,
+                expectedPostUpUser,
+                persistedState.bazarr_restart_expected_auth_type,
+              ) &&
+              bazarrConfigMeetsExpectedSessionGen(yaml, expectedPostUpGen)
+            ) {
+              observedBazarrSessionGen = accumulateBazarrSessionGenFromYaml(
+                observedBazarrSessionGen,
+                yaml,
+              );
+            }
+          }
         }
       }
     } catch {

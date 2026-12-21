@@ -1354,14 +1354,30 @@ export async function runInstall(
           `Bazarr+ config.yaml auth.type (${JSON.stringify(writtenBazarrAuthType)}) does not match expected auth.type (${JSON.stringify(expectedAuthTypeForWrite)}) after write`,
         );
       }
-      // Promote the validated generation emitted by the writer BEFORE reading
-      // back from disk so a concurrent overwrite between atomic write and
-      // readback can never downgrade the durable high-water mark or restart threshold.
-      let step7GenPromoted = false;
+      // Promote and persist the validated generation emitted by the writer
+      // IMMEDIATELY BEFORE reading back from disk so a failed readback or
+      // concurrent overwrite between atomic write and readback can never lose
+      // the durable high-water mark or restart threshold.
+      let writerGenPromoted = false;
       if (writeRes.sessionGeneration !== undefined && writeRes.sessionGeneration > bazarrSessionGen) {
         bazarrSessionGen = writeRes.sessionGeneration;
-        step7GenPromoted = true;
+        writerGenPromoted = true;
       }
+      let writerThresholdPromoted = false;
+      if (
+        writtenBazarrAuthType !== null &&
+        bazarrSessionGen > (bazarrRestartExpectedSessionGen ?? 0n)
+      ) {
+        bazarrRestartExpectedSessionGen = bazarrSessionGen;
+        writerThresholdPromoted = true;
+      }
+      if (writerGenPromoted || (writerThresholdPromoted && bazarrRestartPending)) {
+        persistStep7BazarrState();
+      }
+      // Independently verify the on-disk auth.type before permitting Compose
+      // deployment so a concurrent replacement changing auth.type (for example
+      // to `null`) cannot reach `docker compose up`, while also folding any
+      // even higher generation observed on readback.
       const writtenBazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
       const readbackGen =
         writtenBazarrYaml !== null
@@ -1369,18 +1385,17 @@ export async function runInstall(
           : undefined;
       if (readbackGen !== undefined && readbackGen > bazarrSessionGen) {
         bazarrSessionGen = readbackGen;
-        step7GenPromoted = true;
-      }
-      let step7ThresholdPromoted = false;
-      if (
-        writtenBazarrAuthType !== null &&
-        bazarrSessionGen > (bazarrRestartExpectedSessionGen ?? 0n)
-      ) {
-        bazarrRestartExpectedSessionGen = bazarrSessionGen;
-        step7ThresholdPromoted = true;
-      }
-      if (step7GenPromoted || (step7ThresholdPromoted && bazarrRestartPending)) {
+        if (writtenBazarrAuthType !== null) {
+          bazarrRestartExpectedSessionGen = readbackGen;
+        }
         persistStep7BazarrState();
+      }
+      const readbackAuthType =
+        writtenBazarrYaml !== null ? readExistingBazarrAuthType(writtenBazarrYaml) : undefined;
+      if (writtenBazarrYaml === null || readbackAuthType !== expectedAuthTypeForWrite) {
+        throw new Error(
+          `Bazarr+ config.yaml auth.type (${JSON.stringify(readbackAuthType)}) does not match expected auth.type (${JSON.stringify(expectedAuthTypeForWrite)}) on disk after write`,
+        );
       }
       bazarrConfigMerged = outcome === "merged";
       bazarrConfigWritten = true;

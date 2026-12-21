@@ -7,6 +7,7 @@ import {
   readSecretFromFile,
   runInstall,
   writeBazarrConfigFile,
+  writeBazarrConfigFileDetailed,
   type InstallDeps,
   type StepUpdate,
 } from "../../src/usecase/install.js";
@@ -4082,12 +4083,15 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       expect(readState(dropDir)?.bazarr_session_generation).toBe(50);
       expect(readState(dropDir)?.bazarr_restart_expected_session_generation).toBe(50);
 
-      // 4. Step 7 concurrent-merge promotion: Step 7 plans generation 21 from
-      // on-disk 20, then a concurrent settings write bumps on-disk to 49 before
-      // writeBazarrConfigFile merges and emits 50. Step 7 must raise BOTH
-      // bazarrSessionGen AND bazarrRestartExpectedSessionGen to 50 so a
-      // subsequent rollback to 21 during deploy is rejected by Step 10 (even on
-      // the already-recreated path) and reapplied strictly above 50.
+      // 4. Step 7 concurrent-merge + immediate post-write overwrite window:
+      // Step 7 plans generation 21 from on-disk 20. Right before merge, a
+      // concurrent write advances on-disk to 49 so writeBazarrConfigFileDetailed
+      // emits 50; then BEFORE Step 7 reads back from disk, a concurrent
+      // replacement rolls config.yaml back to 21 (with the matching hash).
+      // Step 7 must STILL promote both bazarrSessionGen and
+      // bazarrRestartExpectedSessionGen to 50 from the writer's validated return
+      // value so Step 10 rejects 21 even on the already-recreated path and
+      // reapplies strictly above 50.
       const concurrentDir = mkdtempSync(join(tmpdir(), "arrstack-inst-concurrent-gen-"));
       const concurrentStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-concurrent-gen-data-"));
       dirsToClean.push(concurrentDir, concurrentStorage);
@@ -4103,7 +4107,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         install_completed_at: "2026-12-19T00:00:00.000Z",
       };
       writeState(concurrentDir, concurrentState);
-      let concurrentNowCalls = 0;
+      let concurrentWriteCount = 0;
       let concurrentRestartCount = 0;
       let concurrentGenAtRestart: bigint | undefined;
       await runInstall(concurrentState, "NewPass123!", () => {}, {
@@ -4112,15 +4116,28 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         legacyConfirmTimeoutMs: 20,
         legacyConfirmIntervalMs: 5,
         bazarrPingWaitMs: 20,
-        now: () => {
-          concurrentNowCalls += 1;
-          // 3rd call is Step 7 epochSec right AFTER existingBazarrYaml (gen 20)
-          // was read and BEFORE writeBazarrConfigFile merges config.yaml.
-          if (concurrentNowCalls === 3) {
-            const cur = readFileSync(concurrentCfg, "utf-8");
-            writeFileSync(concurrentCfg, cur.replace(/session_generation:\s*20\b/, "session_generation: 49"));
+        now: () => 1_800_000_000_000,
+        writeBazarrConfigFn: (cfgPath, opts, puid, pgid, mergeOpts, rootDir) => {
+          concurrentWriteCount += 1;
+          if (concurrentWriteCount === 1) {
+            // Step 7 planned 21; bump on-disk to 49 before merge so writer emits 50.
+            expect(opts.sessionGeneration).toBe(21n);
+            const beforeMerge = readFileSync(cfgPath, "utf-8");
+            writeFileSync(
+              cfgPath,
+              beforeMerge.replace(/session_generation:\s*20\b/, "session_generation: 49"),
+            );
+            const res = writeBazarrConfigFileDetailed(cfgPath, opts, puid, pgid, mergeOpts, rootDir);
+            expect(res.sessionGeneration).toBe(50n);
+            // Simulate concurrent replacement back to 21 BEFORE Step 7 readback.
+            const afterMerge = readFileSync(cfgPath, "utf-8");
+            writeFileSync(
+              cfgPath,
+              afterMerge.replace(/session_generation:\s*50\b/, "session_generation: 21"),
+            );
+            return res;
           }
-          return 1_800_000_000_000;
+          return writeBazarrConfigFileDetailed(cfgPath, opts, puid, pgid, mergeOpts, rootDir);
         },
         execFn: async (cmd) => {
           const argv = Array.isArray(cmd) ? cmd : [cmd];
@@ -4128,13 +4145,11 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
             return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
           }
           if (argv.includes("up")) {
-            // Confirm Step 7 emitted 50 and persisted expected threshold 50, then
-            // simulate a rollback back to 21 with matching credentials.
-            expect(readExistingBazarrSessionGeneration(readFileSync(concurrentCfg, "utf-8"))).toBe(50n);
+            // Despite disk being rolled back to 21 before Step 7 readback,
+            // state.json MUST record 50 in both durable and expected fields!
+            expect(readExistingBazarrSessionGeneration(readFileSync(concurrentCfg, "utf-8"))).toBe(21n);
             expect(readState(concurrentDir)?.bazarr_session_generation).toBe(50);
             expect(readState(concurrentDir)?.bazarr_restart_expected_session_generation).toBe(50);
-            const cur = readFileSync(concurrentCfg, "utf-8");
-            writeFileSync(concurrentCfg, cur.replace(/session_generation:\s*50\b/, "session_generation: 21"));
           }
           if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
             return { ok: true, code: 0, stdout: "bz-fresh-cid\n", stderr: "" };
@@ -4155,11 +4170,92 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           return { ok: true, code: 0, stdout: "", stderr: "" };
         },
       });
+      expect(concurrentWriteCount).toBe(2);
       expect(concurrentRestartCount).toBe(1);
       expect(concurrentGenAtRestart).toBe(1_800_000_000n);
       expect(readState(concurrentDir)?.bazarr_session_generation).toBe(1_800_000_000);
       expect(readState(concurrentDir)?.bazarr_restart_pending).toBeUndefined();
       expect(readState(concurrentDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
+
+      // 5. Step 10 reapply concurrent-merge + immediate post-write overwrite:
+      // During reapply, a concurrent write advances on-disk above effectiveReapplyGen
+      // so writer emits a higher generation (1_800_000_050), then a concurrent
+      // replacement rolls disk back to 1_800_000_000 BEFORE Step 10 readback.
+      // Step 10 must promote 1_800_000_050 from the writer result, persist it,
+      // and abort BEFORE invoking `docker compose restart bazarr`.
+      const reapplyRaceDir = mkdtempSync(join(tmpdir(), "arrstack-inst-reapply-race-"));
+      const reapplyRaceStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-reapply-race-data-"));
+      dirsToClean.push(reapplyRaceDir, reapplyRaceStorage);
+      const reapplyRaceCfg = join(reapplyRaceDir, "config", "bazarr", "config", "config.yaml");
+      mkdirSync(join(reapplyRaceDir, "config", "bazarr", "config"), { recursive: true });
+      writeFileSync(
+        reapplyRaceCfg,
+        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
+      );
+      const reapplyRaceState: State = {
+        ...makeBaseState(reapplyRaceDir, reapplyRaceStorage),
+        bazarr_session_generation: 20,
+        install_completed_at: "2026-12-19T00:00:00.000Z",
+      };
+      writeState(reapplyRaceDir, reapplyRaceState);
+      let reapplyWriteCount = 0;
+      let reapplyRestartCalls = 0;
+      await expect(
+        runInstall(reapplyRaceState, "NewPass123!", () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          now: () => 1_800_000_000_000,
+          writeBazarrConfigFn: (cfgPath, opts, puid, pgid, mergeOpts, rootDir) => {
+            reapplyWriteCount += 1;
+            if (reapplyWriteCount === 2) {
+              const beforeReapply = readFileSync(cfgPath, "utf-8");
+              writeFileSync(
+                cfgPath,
+                beforeReapply
+                  .replace(/password:\s*[^\n]+/, 'password: "concurrent-old-hash"')
+                  .replace(/session_generation:\s*\d+\b/, "session_generation: 1800000049"),
+              );
+              const res = writeBazarrConfigFileDetailed(cfgPath, opts, puid, pgid, mergeOpts, rootDir);
+              expect(res.sessionGeneration).toBe(1_800_000_050n);
+              const afterReapply = readFileSync(cfgPath, "utf-8");
+              writeFileSync(
+                cfgPath,
+                afterReapply.replace(/session_generation:\s*1800000050\b/, "session_generation: 1800000000"),
+              );
+              return res;
+            }
+            return writeBazarrConfigFileDetailed(cfgPath, opts, puid, pgid, mergeOpts, rootDir);
+          },
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            if (argv.includes("pull")) {
+              const cur = readFileSync(reapplyRaceCfg, "utf-8");
+              writeFileSync(reapplyRaceCfg, cur.replace(/session_generation:\s*21\b/, "session_generation: 20"));
+            }
+            if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+              return { ok: true, code: 0, stdout: "bz-old-cid\n", stderr: "" };
+            }
+            if (argv.includes("inspect") && argv.includes("bz-old-cid")) {
+              return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
+            }
+            if (argv.includes("restart") && argv.includes("bazarr")) {
+              reapplyRestartCalls += 1;
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        }),
+      ).rejects.toThrow(/could not be reapplied before restart/i);
+      expect(reapplyWriteCount).toBe(2);
+      expect(reapplyRestartCalls).toBe(0);
+      expect(readState(reapplyRaceDir)?.bazarr_restart_pending).toBe(true);
+      expect(readState(reapplyRaceDir)?.bazarr_session_generation).toBe(1_800_000_050);
+      expect(readState(reapplyRaceDir)?.bazarr_restart_expected_session_generation).toBe(1_800_000_050);
     } finally {
       globalThis.fetch = origFetch;
       for (const d of dirsToClean) {

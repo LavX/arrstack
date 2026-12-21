@@ -221,18 +221,24 @@ function normalizeState(rawState: State): {
   };
 }
 
+export interface WriteBazarrConfigResult {
+  outcome: "created" | "merged";
+  authType: "form" | "basic" | null | undefined;
+  sessionGeneration: bigint | undefined;
+}
+
 // Atomically write or merge Bazarr+'s config.yaml with mode 0600 and PUID/PGID
-// ownership. On reconfigure/resume, merges only installer-owned keys so
-// Bazarr+ 2.8+'s general.secrets_encryption_key, explicit auth.type: null,
-// provider credentials, and user settings are never clobbered.
-export function writeBazarrConfigFile(
+// ownership, returning both the outcome and the validated auth.type and
+// auth.session_generation emitted into the written content (independent of any
+// subsequent concurrent disk modification).
+export function writeBazarrConfigFileDetailed(
   configPath: string,
   opts: BazarrConfigOptions,
   puid: number,
   pgid: number,
   mergeOpts: MergeBazarrConfigOptions = {},
   rootDir?: string,
-): "created" | "merged" {
+): WriteBazarrConfigResult {
   let content: string;
   let outcome: "created" | "merged";
   const existing = rootDir
@@ -312,13 +318,33 @@ export function writeBazarrConfigFile(
       "refusing to write Bazarr config.yaml: flask_secret_key failed YAML round-trip check",
     );
   }
+  const emittedSessionGeneration = readExistingBazarrSessionGeneration(content);
   atomicWriteFileExclusive(configPath, content, {
     mode: 0o600,
     uid: puid,
     gid: pgid,
     rootDir,
   });
-  return outcome;
+  return {
+    outcome,
+    authType: writtenAuthType,
+    sessionGeneration: emittedSessionGeneration,
+  };
+}
+
+// Atomically write or merge Bazarr+'s config.yaml with mode 0600 and PUID/PGID
+// ownership. On reconfigure/resume, merges only installer-owned keys so
+// Bazarr+ 2.8+'s general.secrets_encryption_key, explicit auth.type: null,
+// provider credentials, and user settings are never clobbered.
+export function writeBazarrConfigFile(
+  configPath: string,
+  opts: BazarrConfigOptions,
+  puid: number,
+  pgid: number,
+  mergeOpts: MergeBazarrConfigOptions = {},
+  rootDir?: string,
+): "created" | "merged" {
+  return writeBazarrConfigFileDetailed(configPath, opts, puid, pgid, mergeOpts, rootDir).outcome;
 }
 
 // Recover a secret already written into an installer-owned file (.env,
@@ -351,6 +377,7 @@ export interface InstallDeps {
   legacyConfirmIntervalMs: number;
   bazarrPingWaitMs: number;
   now: () => number;
+  writeBazarrConfigFn: typeof writeBazarrConfigFileDetailed;
 }
 
 async function waitBrieflyForBazarrPing(timeoutMs: number): Promise<void> {
@@ -538,6 +565,7 @@ export async function runInstall(
     legacyConfirmIntervalMs: deps?.legacyConfirmIntervalMs ?? 2000,
     bazarrPingWaitMs: deps?.bazarrPingWaitMs ?? 15_000,
     now: deps?.now ?? Date.now,
+    writeBazarrConfigFn: deps?.writeBazarrConfigFn ?? writeBazarrConfigFileDetailed,
   };
   const { state } = normalizeState(rawState);
   const installDir = state.install_dir;
@@ -1311,7 +1339,7 @@ export async function runInstall(
       };
       lastBazarrWriteOpts = bazarrWriteOpts;
       lastBazarrMergeOpts = bazarrMergeOpts;
-      const outcome = writeBazarrConfigFile(
+      const writeRes = d.writeBazarrConfigFn(
         bazarrConfigPath,
         bazarrWriteOpts,
         state.puid,
@@ -1319,32 +1347,40 @@ export async function runInstall(
         bazarrMergeOpts,
         installDir,
       );
-      const writtenBazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
-      writtenBazarrAuthType =
-        writtenBazarrYaml !== null ? readExistingBazarrAuthType(writtenBazarrYaml) : undefined;
+      const outcome = writeRes.outcome;
+      writtenBazarrAuthType = writeRes.authType;
       if (writtenBazarrAuthType !== expectedAuthTypeForWrite) {
         throw new Error(
           `Bazarr+ config.yaml auth.type (${JSON.stringify(writtenBazarrAuthType)}) does not match expected auth.type (${JSON.stringify(expectedAuthTypeForWrite)}) after write`,
         );
       }
-      const writtenGen =
+      // Promote the validated generation emitted by the writer BEFORE reading
+      // back from disk so a concurrent overwrite between atomic write and
+      // readback can never downgrade the durable high-water mark or restart threshold.
+      let step7GenPromoted = false;
+      if (writeRes.sessionGeneration !== undefined && writeRes.sessionGeneration > bazarrSessionGen) {
+        bazarrSessionGen = writeRes.sessionGeneration;
+        step7GenPromoted = true;
+      }
+      const writtenBazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
+      const readbackGen =
         writtenBazarrYaml !== null
           ? readExistingBazarrSessionGeneration(writtenBazarrYaml)
           : undefined;
-      if (writtenGen !== undefined && writtenGen > bazarrSessionGen) {
-        bazarrSessionGen = writtenGen;
-        if (writtenBazarrAuthType !== null) {
-          bazarrRestartExpectedSessionGen = writtenGen;
-        }
-        persistStep7BazarrState();
-      } else if (
+      if (readbackGen !== undefined && readbackGen > bazarrSessionGen) {
+        bazarrSessionGen = readbackGen;
+        step7GenPromoted = true;
+      }
+      let step7ThresholdPromoted = false;
+      if (
         writtenBazarrAuthType !== null &&
         bazarrSessionGen > (bazarrRestartExpectedSessionGen ?? 0n)
       ) {
         bazarrRestartExpectedSessionGen = bazarrSessionGen;
-        if (bazarrRestartPending) {
-          persistStep7BazarrState();
-        }
+        step7ThresholdPromoted = true;
+      }
+      if (step7GenPromoted || (step7ThresholdPromoted && bazarrRestartPending)) {
+        persistStep7BazarrState();
       }
       bazarrConfigMerged = outcome === "merged";
       bazarrConfigWritten = true;
@@ -1743,7 +1779,7 @@ export async function runInstall(
               bazarrRestartExpectedSessionGen = effectiveReapplyGen;
             }
             persistSnapshotState();
-            writeBazarrConfigFile(
+            const reapplyRes = d.writeBazarrConfigFn(
               bazarrConfigPathForRestart,
               {
                 ...lastBazarrWriteOpts,
@@ -1759,6 +1795,27 @@ export async function runInstall(
               },
               installDir,
             );
+            // Promote the validated generation emitted by the writer BEFORE
+            // readback so a concurrent replacement between write and readback
+            // cannot lower the durable high-water mark or restart threshold.
+            let reapplyPromoted = false;
+            if (
+              reapplyRes.sessionGeneration !== undefined &&
+              reapplyRes.sessionGeneration > bazarrSessionGen
+            ) {
+              bazarrSessionGen = reapplyRes.sessionGeneration;
+              reapplyPromoted = true;
+            }
+            if (
+              writtenBazarrAuthType !== null &&
+              bazarrSessionGen > (bazarrRestartExpectedSessionGen ?? 0n)
+            ) {
+              bazarrRestartExpectedSessionGen = bazarrSessionGen;
+              reapplyPromoted = true;
+            }
+            if (reapplyPromoted) {
+              persistSnapshotState();
+            }
             const reappliedYaml = readRegularFileNoFollow(installDir, bazarrConfigPathForRestart);
             const promotedReappliedGen = accumulateBazarrSessionGenFromYaml(
               bazarrSessionGen,

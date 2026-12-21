@@ -2211,10 +2211,15 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
     expect(readState(promoteDir)?.bazarr_restart_expected_session_generation).toBe(100);
 
     // Retrying `arrstack update` without fixing the rolled-back config.yaml (50)
-    // must abort at pre-deploy with ZERO Docker or Compose calls (never running
-    // build/pull/up on the rolled-back generation).
+    // must abort at pre-deploy with ZERO Docker or Compose calls (including
+    // captureImages, execFn, and streaming build/pull/up).
     let retryDockerCalls = 0;
+    let retryCaptureCalls = 0;
     const { deps: retryAfterDropDeps, calls: retryAfterDropCalls } = makeDeps({
+      captureImages: async () => {
+        retryCaptureCalls += 1;
+        return new Map();
+      },
       execFn: async () => {
         retryDockerCalls += 1;
         return { ok: true, code: 0, stdout: "", stderr: "" };
@@ -2224,6 +2229,7 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
       /session_generation.*install --resume/i,
     );
     expect(retryDockerCalls).toBe(0);
+    expect(retryCaptureCalls).toBe(0);
     expect(retryAfterDropCalls).toHaveLength(0);
     expect(readState(promoteDir)?.bazarr_restart_pending).toBe(true);
     expect(readState(promoteDir)?.bazarr_session_generation).toBe(100);
@@ -2377,6 +2383,135 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
     expect(readState(disabledPromoteDir)?.bazarr_restart_pending).toBeUndefined();
     expect(readState(disabledPromoteDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
     expect(readState(disabledPromoteDir)?.bazarr_session_generation).toBe(50);
+
+    // 4i. Ordinary updates (NO bazarr_restart_pending) also promote durable
+    // bazarr_session_generation when Bazarr+ advanced it on disk (20 -> 25).
+    const ordinaryPromoteDir = makeInstallDir(true, false);
+    seedBazarrConfig(
+      ordinaryPromoteDir,
+      `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n  session_generation: 25\n`,
+    );
+    writeState(ordinaryPromoteDir, {
+      ...VALID_STATE,
+      install_dir: ordinaryPromoteDir,
+      services_enabled: ["bazarr", "flaresolverr"],
+      api_keys: { bazarr: "BZKEY" },
+      bazarr_session_generation: 20,
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    const { deps: ordinaryPromoteDeps } = makeDeps();
+    await silently(() => runUpdate(ordinaryPromoteDir, ordinaryPromoteDeps));
+    expect(readState(ordinaryPromoteDir)?.bazarr_session_generation).toBe(25);
+    expect(readState(ordinaryPromoteDir)?.bazarr_restart_pending).toBeUndefined();
+
+    // 4j. On the recreatedDuringUp branch, if a concurrent settings flush drops
+    // config.yaml from generation 100 to 50 during `docker inspect`, update must
+    // verify AFTER inspect, reject the drop, keep pending set, and preserve 100.
+    const inspectRaceDir = makeInstallDir(true, false);
+    writeAdminCredentials(inspectRaceDir, "admin", "AdminPass123!");
+    seedBazarrConfig(
+      inspectRaceDir,
+      `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n  session_generation: 100\n`,
+    );
+    writeState(inspectRaceDir, {
+      ...VALID_STATE,
+      install_dir: inspectRaceDir,
+      services_enabled: ["bazarr", "flaresolverr"],
+      api_keys: { bazarr: "BZKEY" },
+      bazarr_restart_pending: true,
+      bazarr_restart_expected_auth_type: "form",
+      bazarr_restart_expected_session_generation: 50,
+      bazarr_session_generation: 20,
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    let raceClock = 1_800_000_000_000;
+    const { deps: inspectRaceDeps } = makeDeps({
+      now: () => {
+        raceClock += 1_000;
+        return raceClock;
+      },
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
+        if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+          return { ok: true, code: 0, stdout: "bz-race-cid\n", stderr: "" };
+        }
+        if (argv.includes("inspect") && argv.includes("bz-race-cid")) {
+          seedBazarrConfig(
+            inspectRaceDir,
+            `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n  session_generation: 50\n`,
+          );
+          return {
+            ok: true,
+            code: 0,
+            stdout: `${new Date(raceClock + 60_000).toISOString()}\n`,
+            stderr: "",
+          };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await expect(silently(() => runUpdate(inspectRaceDir, inspectRaceDeps))).rejects.toThrow(
+      /session_generation.*install --resume/i,
+    );
+    expect(readState(inspectRaceDir)?.bazarr_restart_pending).toBe(true);
+    expect(readState(inspectRaceDir)?.bazarr_session_generation).toBe(100);
+    expect(readState(inspectRaceDir)?.bazarr_restart_expected_session_generation).toBe(100);
+
+    // 4k. Pre-deploy generation promotion runs BEFORE API-key validation so even
+    // an invalid API-key abort preserves an already-verified higher generation,
+    // and disabled-auth (`auth.type: null`) failing `up` promotes durable
+    // generation while keeping bazarr_restart_expected_session_generation unset.
+    const apiKeyFailPromoteDir = makeInstallDir(true, false);
+    writeAdminCredentials(apiKeyFailPromoteDir, "admin", "AdminPass123!");
+    seedBazarrConfig(
+      apiKeyFailPromoteDir,
+      `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: "  padded-key  "\n  session_generation: 100\n`,
+    );
+    writeState(apiKeyFailPromoteDir, {
+      ...VALID_STATE,
+      install_dir: apiKeyFailPromoteDir,
+      services_enabled: ["bazarr", "flaresolverr"],
+      api_keys: { bazarr: "BZKEY" },
+      bazarr_restart_pending: true,
+      bazarr_restart_expected_auth_type: "form",
+      bazarr_restart_expected_session_generation: 50,
+      bazarr_session_generation: 20,
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    const { deps: apiKeyFailPromoteDeps } = makeDeps();
+    await expect(silently(() => runUpdate(apiKeyFailPromoteDir, apiKeyFailPromoteDeps))).rejects.toThrow(
+      /X-API-KEY/i,
+    );
+    expect(readState(apiKeyFailPromoteDir)?.bazarr_session_generation).toBe(100);
+    expect(readState(apiKeyFailPromoteDir)?.bazarr_restart_expected_session_generation).toBe(100);
+
+    const nullAuthFailUpDir = makeInstallDir(true, false);
+    writeAdminCredentials(nullAuthFailUpDir, "admin", "AdminPass123!");
+    seedBazarrConfig(
+      nullAuthFailUpDir,
+      `auth:\n  type: null\n  apikey: BZKEY\n  session_generation: 100\n`,
+    );
+    writeState(nullAuthFailUpDir, {
+      ...VALID_STATE,
+      install_dir: nullAuthFailUpDir,
+      services_enabled: ["bazarr", "flaresolverr"],
+      api_keys: { bazarr: "BZKEY" },
+      bazarr_restart_pending: true,
+      bazarr_restart_expected_auth_type: null,
+      bazarr_session_generation: 20,
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    const { deps: nullAuthFailUpDeps } = makeDeps({
+      runStreaming: async (argv) => (argv.includes("up") ? { ok: false, code: 1 } : { ok: true, code: 0 }),
+    });
+    await expect(silently(() => runUpdate(nullAuthFailUpDir, nullAuthFailUpDeps))).rejects.toThrow(
+      /docker compose up failed/i,
+    );
+    expect(readState(nullAuthFailUpDir)?.bazarr_session_generation).toBe(100);
+    expect(readState(nullAuthFailUpDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
   } finally {
     globalThis.fetch = origFetchPromote;
   }

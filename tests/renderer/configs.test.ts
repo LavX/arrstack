@@ -564,10 +564,10 @@ describe("bazarr config.yaml", () => {
     expect(parsedAnchoredGen.custom.ref).toBe(9999);
     expect(readExistingBazarrSessionGeneration(anchoredYaml)).toBe(10000n);
 
-    // Invalid tagged Sonarr/Radarr/auth string fields (`!!binary YWJj`, `@int 1`) are replaced
-    // cleanly rather than preserved as bytes or converter directives.
+    // Invalid tagged Sonarr/Radarr/auth string fields (`!!binary YWJj`) are replaced
+    // cleanly rather than preserved as bytes.
     const binaryServiceFieldsYaml = mergeBazarrConfig(
-      "auth:\n  type: form\n  apikey: keep-key\n  username: !!binary YWJj\n  password: !!binary YWJj\nsonarr:\n  ip: !!binary YWJj\n  apikey: !!binary YWJj\nradarr:\n  ip: \"@int 1\"\n  apikey: !!binary YWJj\n",
+      "auth:\n  type: form\n  apikey: keep-key\n  username: !!binary YWJj\n  password: !!binary YWJj\nsonarr:\n  ip: !!binary YWJj\n  apikey: !!binary YWJj\nradarr:\n  ip: !!binary YWJj\n  apikey: !!binary YWJj\n",
       opts,
       { syncCredentials: false },
     );
@@ -616,7 +616,7 @@ describe("bazarr config.yaml", () => {
     for (const wsIntYaml of [
       'auth:\n  type: form\n  apikey: abc\n  session_generation: !!int " 9999 "\nprovider:\n  v: !!int " 9999 "\n  f: !!float " 1.5 "\n',
       "auth:\n  type: form\n  apikey: abc\n  session_generation: !!int |\n    9999\nprovider:\n  v: !!int |\n    9999\n  f: !!float |\n    1.5\n",
-      'auth:\n  type: form\n  apikey: abc\n  session_generation: !!int "９９９９"\nprovider:\n  v: !!int "0x0x10"\n  f: !!float "１.５"\n',
+      'auth:\n  type: form\n  apikey: abc\n  session_generation: !!int "９９９９"\nprovider:\n  v: !!int "0x0x10"\n  v2: !!int "0x０x10"\n  v3: !!int "0b０b11"\n  v4: !!int "0o０o11"\n  f: !!float "１.５"\n',
     ]) {
       expect(validateBazarrAuthConfig(wsIntYaml).ok).toBe(true);
       expect(readExistingBazarrSessionGeneration(wsIntYaml)).toBe(9999n);
@@ -625,21 +625,40 @@ describe("bazarr config.yaml", () => {
       expect(readExistingBazarrSessionGeneration(mergedWsInt)).toBe(10000n);
     }
 
-    // BOM-prefixed tagged numbers (`!!int "\uFEFF9999"`, `!!float "\uFEFF1.5"`) are rejected
-    // (Python int()/float() do not strip U+FEFF), and Dynaconf directives on managed numeric/
-    // boolean/auth-mode fields (`@int 9999`, `@str basic`) fail validation and merge upfront.
+    // BOM-prefixed tagged numbers (`!!int "\uFEFF9999"`, `!!float "\uFEFF1.5"`), decimal integers
+    // over Python's 4300-digit limit, non-canonical managed nested keys (`SESSION_GENERATION`,
+    // `Port`, aliased/inherited variants), whole-section directives (`sonarr: '@json ...'`), and
+    // Dynaconf directives on managed fields fail validation and merge upfront.
+    const nines4300 = "9".repeat(4300);
+    const nines4301 = "9".repeat(4301);
     for (const rejectedNumericOrDirective of [
       'auth:\n  type: form\n  apikey: abc\nsonarr:\n  port: !!int "\\uFEFF9999"\n',
       'auth:\n  type: form\n  apikey: abc\nprovider:\n  f: !!float "\\uFEFF1.5"\n',
+      `auth:\n  type: form\n  apikey: abc\nprovider:\n  n: ${nines4301}\n`,
+      `auth:\n  type: form\n  apikey: abc\nprovider:\n  n: !!int "${nines4301}"\n`,
       'auth:\n  type: form\n  apikey: abc\n  session_generation: "@int 9999"\n',
       'auth:\n  type: form\n  apikey: abc\nsonarr:\n  port: "@int 9999"\n',
+      'auth:\n  type: form\n  apikey: abc\nsonarr:\n  ip: "@str custom"\n  apikey: "@str abc"\n',
+      'auth:\n  type: form\n  apikey: abc\nradarr:\n  ip: "@int 1"\n',
       'auth:\n  type: "@str basic"\n  apikey: abc\n',
+      'auth:\n  type: form\n  apikey: abc\nsonarr: \'@json {"port":9999,"ip":"custom"}\'\n',
+      "auth:\n  type: form\n  apikey: abc\n  SESSION_GENERATION: 9999\n",
+      "auth:\n  type: form\n  apikey: abc\n  <<: {SESSION_GENERATION: 9999}\n",
+      "k: &k SESSION_GENERATION\nauth:\n  type: form\n  apikey: abc\n  *k : 9999\n",
+      "auth:\n  type: form\n  apikey: abc\nsonarr:\n  Port: 9999\n",
     ]) {
       expect(validateBazarrAuthConfig(rejectedNumericOrDirective).ok).toBe(false);
       expect(() =>
         mergeBazarrConfig(rejectedNumericOrDirective, opts, { syncCredentials: true }),
       ).toThrow();
     }
+    // Incrementing a 4300-digit all-nines session_generation would overflow Python's 4300-digit
+    // decimal limit (4301 digits) and is refused cleanly before writing an unloadable file.
+    const maxDigitsGenYaml = `auth:\n  type: form\n  username: old\n  password: old\n  apikey: abc\n  session_generation: ${nines4300}\n`;
+    expect(validateBazarrAuthConfig(maxDigitsGenYaml).ok).toBe(true);
+    expect(() =>
+      mergeBazarrConfig(maxDigitsGenYaml, opts, { syncCredentials: true }),
+    ).toThrow(/4300-digit/);
 
     // Numeric-looking and date-looking replacement usernames (`"1234"`, `"2024-01-01"`) are
     // quoted before loginChanged evaluation so generation increments on repair and stays stable

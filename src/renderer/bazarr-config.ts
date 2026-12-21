@@ -370,8 +370,31 @@ function isValidDynaconfBinaryString(raw: string): boolean {
   return /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(stripped);
 }
 
+// Python 3.11+ default limit for decimal integer string conversion
+// (`sys.int_info.default_max_str_digits`). Applies to base-10 integers only.
+const PYTHON_MAX_INT_STR_DIGITS = 4300;
+
+function isWithinPythonDecimalIntDigitLimit(node: Scalar): boolean {
+  if (node.format === "HEX" || node.format === "OCT" || node.format === "BIN") {
+    return true;
+  }
+  if (typeof node.source === "string") {
+    const s = node.source.replace(/_/g, "");
+    const unsigned = s.startsWith("+") || s.startsWith("-") ? s.slice(1) : s;
+    if (unsigned.startsWith("0x") || unsigned.startsWith("0o") || unsigned.startsWith("0b")) {
+      return true;
+    }
+    return unsigned.length <= PYTHON_MAX_INT_STR_DIGITS;
+  }
+  if (typeof node.value === "bigint") {
+    const abs = node.value < 0n ? -node.value : node.value;
+    return abs.toString().length <= PYTHON_MAX_INT_STR_DIGITS;
+  }
+  return true;
+}
+
 function isValidDynaconfTaggedInt(node: Scalar): boolean {
-  if (typeof node.value === "bigint") return true;
+  if (typeof node.value === "bigint") return isWithinPythonDecimalIntDigitLimit(node);
   return typeof node.value === "string" && isValidDynaconfIntString(node.value);
 }
 
@@ -431,11 +454,12 @@ function parseDynaconfBigIntValue(raw: string): bigint | undefined {
     } else if (digits[0] === "+") {
       digits = digits.slice(1);
     }
+    digits = normalizePythonDecimalDigits(digits);
     if (base === 2 && /^0[bB]/.test(digits)) digits = digits.slice(2);
     else if (base === 8 && /^0[oO]/.test(digits)) digits = digits.slice(2);
     else if (base === 16 && /^0[xX]/.test(digits)) digits = digits.slice(2);
-    digits = normalizePythonDecimalDigits(digits);
     if (digits.length === 0) return undefined;
+    if (base === 10 && digits.length > PYTHON_MAX_INT_STR_DIGITS) return undefined;
     try {
       if (base === 2) {
         if (!/^[01]+$/.test(digits)) return undefined;
@@ -916,6 +940,10 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
 
       // Check untagged plain scalars against Dynaconf 3.2.13's implicit
       // constructor rules across the entire document.
+      if (isScalar(node) && typeof node.value === "bigint" && !isWithinPythonDecimalIntDigitLimit(node)) {
+        validationError = `config.yaml has decimal integer exceeding Python's ${PYTHON_MAX_INT_STR_DIGITS}-digit limit`;
+        return visit.BREAK;
+      }
       if (
         isScalar(node) &&
         (node.type === Scalar.PLAIN || node.type === undefined) &&
@@ -963,16 +991,31 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
   return checkManagedSectionKeysInDoc(doc);
 }
 
+const BAZARR_MANAGED_FIELDS_BY_SECTION: Readonly<Record<string, ReadonlySet<string>>> = {
+  auth: new Set(["type", "username", "password", "apikey", "session_generation"]),
+  general: new Set([
+    "flask_secret_key",
+    "secrets_encryption_key",
+    "setup_complete",
+    "trusted_proxy",
+    "use_sonarr",
+    "use_radarr",
+  ]),
+  sonarr: new Set(["apikey", "ip", "port"]),
+  radarr: new Set(["apikey", "ip", "port"]),
+};
+
 // Reject explicitly non-string tagged mapping keys (e.g. `!!binary type`,
-// `!!binary auth`) at the root or inside managed sections (`auth`, `general`,
-// `sonarr`, `radarr`), including inherited `<<:` merge maps, so they never
-// spoof managed section/field names or cause duplicate-key collisions when
-// `yaml` v2 re-parses the document.
+// `!!binary auth`), non-canonical case/whitespace/dotted/dunder variants of
+// managed nested keys (e.g. `SESSION_GENERATION`), YAML `!!set` sections, and
+// Dynaconf conversion directives on managed sections or protected fields,
+// including inherited `<<:` merge maps and aliased keys.
 function checkManagedSectionKeysInDoc(doc: YAML.Document): string | null {
   if (!isPlainYamlMap(doc.contents)) return null;
   const checkManagedMapKeys = (
     map: YAMLMap,
     contextName: string,
+    managedFields?: ReadonlySet<string>,
     visited = new Set<unknown>(),
   ): string | null => {
     if (visited.has(map)) return null;
@@ -985,7 +1028,7 @@ function checkManagedSectionKeysInDoc(doc: YAML.Document): string | null {
           : [rawVal];
         for (const src of sources) {
           if (isMap(src)) {
-            const err = checkManagedMapKeys(src, contextName, visited);
+            const err = checkManagedMapKeys(src, contextName, managedFields, visited);
             if (err) return err;
           }
         }
@@ -999,6 +1042,19 @@ function checkManagedSectionKeysInDoc(doc: YAML.Document): string | null {
       ) {
         return `config.yaml has non-string explicitly tagged key (${resolvedKey.tag} ${String(resolvedKey.value)}) in ${contextName}`;
       }
+      if (managedFields) {
+        const keyVal = getYamlKeyValue(doc, pair.key);
+        if (typeof keyVal === "string") {
+          const canonicalField = keyVal
+            .replaceAll("__", ".")
+            .split(".", 1)[0]
+            .trim()
+            .toLowerCase();
+          if (managedFields.has(canonicalField) && keyVal !== canonicalField) {
+            return `config.yaml has non-canonical key (${JSON.stringify(keyVal)}) in ${contextName}; use lowercase ${canonicalField}`;
+          }
+        }
+      }
     }
     return null;
   };
@@ -1010,19 +1066,31 @@ function checkManagedSectionKeysInDoc(doc: YAML.Document): string | null {
     if (isMap(resolvedSec) && resolvedSec.tag === "tag:yaml.org,2002:set") {
       return `config.yaml ${secName} section is a YAML set, not a mapping`;
     }
+    const secStrRes = resolveDynaconfStringScalar(doc, rawSec);
+    if (secStrRes.kind === "string" && isDynaconfConverterDirective(secStrRes.value)) {
+      return `config.yaml has Dynaconf conversion directive for ${secName} section; replace it with a literal YAML mapping before proceeding`;
+    }
     if (isPlainYamlMap(resolvedSec)) {
-      const secKeyErr = checkManagedMapKeys(resolvedSec, `${secName} section`);
+      const secKeyErr = checkManagedMapKeys(
+        resolvedSec,
+        `${secName} section`,
+        BAZARR_MANAGED_FIELDS_BY_SECTION[secName],
+      );
       if (secKeyErr) return secKeyErr;
     }
   }
   // Reject Dynaconf conversion directives (`@int`, `@json`, `@jinja`, `@bool`,
-  // `@str`, etc.) on installer-managed structural/numeric/boolean fields so
-  // mergeBazarrConfig never resets auth.session_generation or overwrites a
-  // converted custom port or auth mode.
+  // `@str`, etc.) on installer-managed structural, numeric, boolean, and
+  // Sonarr/Radarr connection fields so mergeBazarrConfig never resets
+  // auth.session_generation or overwrites a converted custom setting.
   const directiveProtectedFields: ReadonlyArray<[string, string]> = [
     ["auth", "type"],
     ["auth", "session_generation"],
+    ["sonarr", "ip"],
+    ["sonarr", "apikey"],
     ["sonarr", "port"],
+    ["radarr", "ip"],
+    ["radarr", "apikey"],
     ["radarr", "port"],
     ["general", "setup_complete"],
     ["general", "trusted_proxy"],
@@ -2391,6 +2459,11 @@ export function mergeBazarrConfig(
           ? BigInt(opts.sessionGeneration)
           : 0n;
     const minNext = requestedGen > prevGen ? requestedGen : prevGen + 1n;
+    if (minNext.toString().length > PYTHON_MAX_INT_STR_DIGITS) {
+      throw new Error(
+        `Bazarr auth.session_generation exceeds Python's ${PYTHON_MAX_INT_STR_DIGITS}-digit decimal integer limit`,
+      );
+    }
     // Always replace auth.session_generation with a fresh plain bigint integer
     // Scalar (rescuing any external aliases with the pre-edit value first) so
     // any previously malformed float, EXP, or `!!str`-tagged scalar metadata

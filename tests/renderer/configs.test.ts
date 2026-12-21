@@ -616,12 +616,29 @@ describe("bazarr config.yaml", () => {
     for (const wsIntYaml of [
       'auth:\n  type: form\n  apikey: abc\n  session_generation: !!int " 9999 "\nprovider:\n  v: !!int " 9999 "\n  f: !!float " 1.5 "\n',
       "auth:\n  type: form\n  apikey: abc\n  session_generation: !!int |\n    9999\nprovider:\n  v: !!int |\n    9999\n  f: !!float |\n    1.5\n",
+      'auth:\n  type: form\n  apikey: abc\n  session_generation: !!int "９９９９"\nprovider:\n  v: !!int "0x0x10"\n  f: !!float "１.５"\n',
     ]) {
       expect(validateBazarrAuthConfig(wsIntYaml).ok).toBe(true);
       expect(readExistingBazarrSessionGeneration(wsIntYaml)).toBe(9999n);
       const mergedWsInt = mergeBazarrConfig(wsIntYaml, opts, { syncCredentials: true });
       expect(validateBazarrAuthConfig(mergedWsInt).ok).toBe(true);
       expect(readExistingBazarrSessionGeneration(mergedWsInt)).toBe(10000n);
+    }
+
+    // BOM-prefixed tagged numbers (`!!int "\uFEFF9999"`, `!!float "\uFEFF1.5"`) are rejected
+    // (Python int()/float() do not strip U+FEFF), and Dynaconf directives on managed numeric/
+    // boolean/auth-mode fields (`@int 9999`, `@str basic`) fail validation and merge upfront.
+    for (const rejectedNumericOrDirective of [
+      'auth:\n  type: form\n  apikey: abc\nsonarr:\n  port: !!int "\\uFEFF9999"\n',
+      'auth:\n  type: form\n  apikey: abc\nprovider:\n  f: !!float "\\uFEFF1.5"\n',
+      'auth:\n  type: form\n  apikey: abc\n  session_generation: "@int 9999"\n',
+      'auth:\n  type: form\n  apikey: abc\nsonarr:\n  port: "@int 9999"\n',
+      'auth:\n  type: "@str basic"\n  apikey: abc\n',
+    ]) {
+      expect(validateBazarrAuthConfig(rejectedNumericOrDirective).ok).toBe(false);
+      expect(() =>
+        mergeBazarrConfig(rejectedNumericOrDirective, opts, { syncCredentials: true }),
+      ).toThrow();
     }
 
     // Numeric-looking and date-looking replacement usernames (`"1234"`, `"2024-01-01"`) are

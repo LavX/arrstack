@@ -385,6 +385,34 @@ function isValidDynaconfTaggedBool(node: Scalar): boolean {
   return typeof node.value === "string" && DYNACONF_BOOL_VALUES.has(node.value.toLowerCase());
 }
 
+// Exact whitespace characters stripped by Python 3's `int()` and `float()`
+// constructors (`Py_UNICODE_ISSPACE`). Unlike JS `String.prototype.trim()`,
+// Python does NOT treat U+FEFF (BOM) as whitespace.
+const PYTHON_NUMERIC_WS_EDGE_RE =
+  /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+const UNICODE_ND_CHAR_RE = /^\p{Nd}$/u;
+
+function trimPythonNumericWhitespace(str: string): string {
+  return str.replace(PYTHON_NUMERIC_WS_EDGE_RE, "");
+}
+
+// Convert Unicode General Category `Nd` decimal digits (e.g. `９`, `𝟙`) to
+// ASCII `'0'..'9'`, matching Python 3's `int()` and `float()` digit handling.
+// Every Unicode `Nd` script block is a contiguous 10-codepoint 0..9 sequence,
+// so walking back to the start of the contiguous `Nd` run and taking `% 10`
+// yields the exact decimal digit value across all Unicode blocks.
+function normalizePythonDecimalDigits(str: string): string {
+  return str.replace(/\p{Nd}/gu, (ch) => {
+    const cp = ch.codePointAt(0)!;
+    if (cp >= 0x30 && cp <= 0x39) return ch;
+    let start = cp;
+    while (start > 0 && UNICODE_ND_CHAR_RE.test(String.fromCodePoint(start - 1))) {
+      start -= 1;
+    }
+    return String((cp - start) % 10);
+  });
+}
+
 function parseDynaconfBigIntValue(raw: string): bigint | undefined {
   let s = raw.replace(/_/g, "");
   if (s.length === 0) return undefined;
@@ -393,7 +421,7 @@ function parseDynaconfBigIntValue(raw: string): bigint | undefined {
   if (s[0] === "+" || s[0] === "-") s = s.slice(1);
   if (s === "0") return 0n;
   const parsePythonInt = (str: string, base: 2 | 8 | 10 | 16): bigint | undefined => {
-    const trimmed = str.trim();
+    const trimmed = trimPythonNumericWhitespace(str);
     if (trimmed.length === 0) return undefined;
     let innerSign = 1n;
     let digits = trimmed;
@@ -403,6 +431,10 @@ function parseDynaconfBigIntValue(raw: string): bigint | undefined {
     } else if (digits[0] === "+") {
       digits = digits.slice(1);
     }
+    if (base === 2 && /^0[bB]/.test(digits)) digits = digits.slice(2);
+    else if (base === 8 && /^0[oO]/.test(digits)) digits = digits.slice(2);
+    else if (base === 16 && /^0[xX]/.test(digits)) digits = digits.slice(2);
+    digits = normalizePythonDecimalDigits(digits);
     if (digits.length === 0) return undefined;
     try {
       if (base === 2) {
@@ -439,7 +471,7 @@ function parseDynaconfFloatValue(raw: string): number | undefined {
   if (s[0] === "+" || s[0] === "-") s = s.slice(1);
   if (s === ".inf") return sign * Infinity;
   if (s === ".nan") return Number.NaN;
-  const trimmed = s.trim();
+  const trimmed = trimPythonNumericWhitespace(s);
   if (trimmed.length === 0) return undefined;
   let innerSign = 1;
   let rest = trimmed;
@@ -451,6 +483,7 @@ function parseDynaconfFloatValue(raw: string): number | undefined {
   }
   if (rest === "inf" || rest === "infinity") return sign * innerSign * Infinity;
   if (rest === "nan") return Number.NaN;
+  rest = normalizePythonDecimalDigits(rest);
   if (!/^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[-+]?[0-9]+)?$/.test(rest)) return undefined;
   return sign * innerSign * Number(rest);
 }
@@ -980,6 +1013,28 @@ function checkManagedSectionKeysInDoc(doc: YAML.Document): string | null {
     if (isPlainYamlMap(resolvedSec)) {
       const secKeyErr = checkManagedMapKeys(resolvedSec, `${secName} section`);
       if (secKeyErr) return secKeyErr;
+    }
+  }
+  // Reject Dynaconf conversion directives (`@int`, `@json`, `@jinja`, `@bool`,
+  // `@str`, etc.) on installer-managed structural/numeric/boolean fields so
+  // mergeBazarrConfig never resets auth.session_generation or overwrites a
+  // converted custom port or auth mode.
+  const directiveProtectedFields: ReadonlyArray<[string, string]> = [
+    ["auth", "type"],
+    ["auth", "session_generation"],
+    ["sonarr", "port"],
+    ["radarr", "port"],
+    ["general", "setup_complete"],
+    ["general", "trusted_proxy"],
+    ["general", "use_sonarr"],
+    ["general", "use_radarr"],
+  ];
+  for (const [secName, fieldName] of directiveProtectedFields) {
+    const secMap = getSectionNode(doc, secName);
+    if (!secMap) continue;
+    const fieldRes = resolveDynaconfStringScalar(doc, getMapEntryWithMerge(doc, secMap, fieldName));
+    if (fieldRes.kind === "string" && isDynaconfConverterDirective(fieldRes.value)) {
+      return `config.yaml has Dynaconf conversion directive in ${secName}.${fieldName}; replace it with a literal YAML value before proceeding`;
     }
   }
   return null;
@@ -1927,9 +1982,10 @@ function stringifyYamlNumberSafe({ format, minFractionDigits, value }: Scalar): 
   if (typeof value === "string") {
     // Preserve valid Dynaconf tagged underscore/prefix numeric scalars
     // (e.g. `!!int 1_000`, `!!float 1_000.5`) verbatim instead of coercing
-    // through Number() to `.nan`. Quote values containing whitespace/newlines
-    // (e.g. `!!int " 9999 "`, `!!int |\n  9999`) so serialized YAML stays valid.
-    return /\s/.test(value) ? JSON.stringify(value) : value;
+    // through Number() to `.nan`. Quote values containing whitespace, newlines,
+    // or non-ASCII digits (e.g. `!!int " 9999 "`, `!!int "９９９９"`) so
+    // serialized YAML stays valid.
+    return /\s|[^\x21-\x7e]/.test(value) ? JSON.stringify(value) : value;
   }
   const num = typeof value === "number" ? value : Number(value);
   if (!Number.isFinite(num)) return Number.isNaN(num) ? ".nan" : num < 0 ? "-.inf" : ".inf";

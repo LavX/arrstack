@@ -1708,13 +1708,18 @@ test("runUpdate handles bazarr_restart_pending across disabled bazarr, up recrea
 
     // 3. bazarr_restart_pending survives when `up` fails OR when Caddy recreate fails.
     const upFailDir = makeInstallDir(true, false);
-    seedBazarrConfig(upFailDir, "auth:\n  type: form\n  apikey: BZKEY\n");
+    writeAdminCredentials(upFailDir, "admin", "AdminPass123!");
+    seedBazarrConfig(
+      upFailDir,
+      `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n`,
+    );
     writeState(upFailDir, {
       ...VALID_STATE,
       install_dir: upFailDir,
       services_enabled: ["caddy", "bazarr", "flaresolverr"],
       api_keys: { bazarr: "BZKEY" },
       bazarr_restart_pending: true,
+      bazarr_restart_expected_auth_type: "form",
       install_completed_at: "2026-12-19T00:00:00.000Z",
     });
     writeFileSync(join(upFailDir, "Caddyfile"), "# old caddy\n");
@@ -1727,13 +1732,18 @@ test("runUpdate handles bazarr_restart_pending across disabled bazarr, up recrea
     expect(readState(upFailDir)?.bazarr_restart_pending).toBe(true);
 
     const caddyFailDir = makeInstallDir(true, false);
-    seedBazarrConfig(caddyFailDir, "auth:\n  type: form\n  apikey: BZKEY\n");
+    writeAdminCredentials(caddyFailDir, "admin", "AdminPass123!");
+    seedBazarrConfig(
+      caddyFailDir,
+      `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n`,
+    );
     writeState(caddyFailDir, {
       ...VALID_STATE,
       install_dir: caddyFailDir,
       services_enabled: ["caddy", "bazarr", "flaresolverr"],
       api_keys: { bazarr: "BZKEY" },
       bazarr_restart_pending: true,
+      bazarr_restart_expected_auth_type: "form",
       install_completed_at: "2026-12-19T00:00:00.000Z",
     });
     writeFileSync(join(caddyFailDir, "Caddyfile"), "# old caddy\n");
@@ -1763,7 +1773,7 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
   const matchingHash = bazarrPbkdf2Hash("AdminPass123!");
   const staleHash = bazarrPbkdf2Hash("OldStalePass!");
 
-  // 1. Stale password in config.yaml (even when up recreated Bazarr+) -> abort with install --resume
+  // 1. Stale password in config.yaml -> abort BEFORE any Docker calls with install --resume
   // and keep bazarr_restart_pending: true.
   const staleDir = makeInstallDir(true, false);
   writeAdminCredentials(staleDir, "admin", "AdminPass123!");
@@ -1777,29 +1787,31 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
     services_enabled: ["bazarr", "flaresolverr"],
     api_keys: { bazarr: "BZKEY" },
     bazarr_restart_pending: true,
+    bazarr_restart_expected_auth_type: "form",
     install_completed_at: "2026-12-19T00:00:00.000Z",
   });
+  let staleDockerCalls = 0;
   const fixedUpMs = Date.parse("2026-12-20T12:00:00.000Z");
   const { deps: staleDeps } = makeDeps({
     now: () => fixedUpMs,
-    execFn: async (cmd) => {
-      const argv = Array.isArray(cmd) ? cmd : [cmd];
-      if (argv.includes("config") && argv.includes("--format")) {
-        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
-      }
-      if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
-        return { ok: true, code: 0, stdout: "bz-fresh-cid\n", stderr: "" };
-      }
-      if (argv.includes("inspect") && argv.includes("bz-fresh-cid")) {
-        return { ok: true, code: 0, stdout: "2026-12-20T12:00:05.000Z\n", stderr: "" };
-      }
+    captureImages: async () => {
+      staleDockerCalls += 1;
+      return new Map();
+    },
+    runStreaming: async () => {
+      staleDockerCalls += 1;
+      return { ok: true, code: 0 };
+    },
+    execFn: async () => {
+      staleDockerCalls += 1;
       return { ok: true, code: 0, stdout: "", stderr: "" };
     },
   });
   await expect(silently(() => runUpdate(staleDir, staleDeps))).rejects.toThrow(/install --resume/i);
+  expect(staleDockerCalls).toBe(0);
   expect(readState(staleDir)?.bazarr_restart_pending).toBe(true);
 
-  // 2. Matching password but mismatched username in config.yaml -> abort with install --resume.
+  // 2. Matching password but mismatched username in config.yaml -> abort BEFORE Docker calls.
   const wrongUserDir = makeInstallDir(true, false);
   writeAdminCredentials(wrongUserDir, "alice", "AdminPass123!");
   seedBazarrConfig(
@@ -1813,15 +1825,98 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
     services_enabled: ["bazarr", "flaresolverr"],
     api_keys: { bazarr: "BZKEY" },
     bazarr_restart_pending: true,
+    bazarr_restart_expected_auth_type: "form",
     install_completed_at: "2026-12-19T00:00:00.000Z",
   });
-  const { deps: wrongUserDeps } = makeDeps();
+  let wrongUserDockerCalls = 0;
+  const { deps: wrongUserDeps } = makeDeps({
+    captureImages: async () => {
+      wrongUserDockerCalls += 1;
+      return new Map();
+    },
+    runStreaming: async () => {
+      wrongUserDockerCalls += 1;
+      return { ok: true, code: 0 };
+    },
+    execFn: async () => {
+      wrongUserDockerCalls += 1;
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
   await expect(silently(() => runUpdate(wrongUserDir, wrongUserDeps))).rejects.toThrow(
     /install --resume/i,
   );
+  expect(wrongUserDockerCalls).toBe(0);
   expect(readState(wrongUserDir)?.bazarr_restart_pending).toBe(true);
 
-  // 3. Credentials match before restart, then Bazarr+ clobbers config.yaml during restart ->
+  // 3. Unexpected auth.type: null fails closed BEFORE Docker calls both when expected mode is
+  // "form" AND when legacy state omitted bazarr_restart_expected_auth_type; deliberate
+  // bazarr_restart_expected_auth_type: null succeeds and clears both fields.
+  for (const expectedAuth of ["form" as const, undefined]) {
+    const nullAuthDir = makeInstallDir(true, false);
+    writeAdminCredentials(nullAuthDir, "admin", "AdminPass123!");
+    seedBazarrConfig(nullAuthDir, "auth:\n  type: null\n  apikey: BZKEY\n");
+    writeState(nullAuthDir, {
+      ...VALID_STATE,
+      install_dir: nullAuthDir,
+      services_enabled: ["bazarr", "flaresolverr"],
+      api_keys: { bazarr: "BZKEY" },
+      bazarr_restart_pending: true,
+      ...(expectedAuth !== undefined ? { bazarr_restart_expected_auth_type: expectedAuth } : {}),
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    let nullDockerCalls = 0;
+    const { deps: nullDeps } = makeDeps({
+      captureImages: async () => {
+        nullDockerCalls += 1;
+        return new Map();
+      },
+      runStreaming: async () => {
+        nullDockerCalls += 1;
+        return { ok: true, code: 0 };
+      },
+      execFn: async () => {
+        nullDockerCalls += 1;
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await expect(silently(() => runUpdate(nullAuthDir, nullDeps))).rejects.toThrow(
+      /install --resume/i,
+    );
+    expect(nullDockerCalls).toBe(0);
+    expect(readState(nullAuthDir)?.bazarr_restart_pending).toBe(true);
+  }
+
+  const deliberateNullDir = makeInstallDir(true, false);
+  writeAdminCredentials(deliberateNullDir, "admin", "AdminPass123!");
+  seedBazarrConfig(deliberateNullDir, "auth:\n  type: null\n  apikey: BZKEY\n");
+  writeState(deliberateNullDir, {
+    ...VALID_STATE,
+    install_dir: deliberateNullDir,
+    services_enabled: ["bazarr", "flaresolverr"],
+    api_keys: { bazarr: "BZKEY" },
+    bazarr_restart_pending: true,
+    bazarr_restart_expected_auth_type: null,
+    install_completed_at: "2026-12-19T00:00:00.000Z",
+  });
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: any) => {
+    const u = String(url);
+    if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+    if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    return new Response("{}", { status: 200 });
+  }) as any;
+  try {
+    const { deps: delibNullDeps } = makeDeps();
+    await silently(() => runUpdate(deliberateNullDir, delibNullDeps));
+    expect(readState(deliberateNullDir)?.bazarr_restart_pending).toBeUndefined();
+    expect(readState(deliberateNullDir)?.bazarr_restart_expected_auth_type).toBeUndefined();
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // 4. Credentials match before restart, then Bazarr+ clobbers config.yaml during restart ->
   // abort with overwritten-during-restart error and keep bazarr_restart_pending: true.
   const clobberDir = makeInstallDir(true, false);
   writeAdminCredentials(clobberDir, "admin", "AdminPass123!");

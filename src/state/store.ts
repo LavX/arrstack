@@ -128,8 +128,13 @@ export function readAdminCredentials(installDir: string): AdminCredentials | nul
   try {
     const text = readRegularFileNoFollow(installDir, p);
     if (text === null) return null;
-    const username = text.match(/^username:\s*(.+)$/m)?.[1]?.trim();
-    const password = text.match(/^password:\s*(.+)$/m)?.[1]?.trim();
+    const username = text.match(/^username:\s*([^\r\n]+)$/m)?.[1]?.trim();
+    const rawPasswordLine = text.match(/^password:([^\r\n]*)$/m)?.[1];
+    // Preserve intentional leading/trailing spaces in the password verbatim;
+    // strip only the single separator space emitted by writeAdminCredentials.
+    const password = rawPasswordLine?.startsWith(" ")
+      ? rawPasswordLine.slice(1)
+      : rawPasswordLine;
     if (!username || !password) return null;
     return { username, password };
   } catch (err) {

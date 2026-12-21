@@ -161,15 +161,15 @@ See `src/wiring/prowlarr-indexers.ts` for the full shape.
 ### Bazarr+ shows a browser basic-auth dialog instead of the login form
 
 **Symptom.** Opening `http://<host>:6767` pops a native username/password dialog.
-**Cause.** `auth.type` defaults to `basic`. Bazarr+ expects `form`.
-**Fix.**
+**Cause.** Bazarr+ leaves `auth.type` unset (`null`) by default and accepts `form`, `basic`, or `null`. `arrstack` sets `auth.type: form` on fresh installs, while reconfiguration preserves valid existing modes (`form`, `basic`, or `null`). If `config.yaml` already has `auth.type: basic` (for example from a prior manual setup or Settings change), Bazarr+ serves HTTP Basic authentication.
+**Fix.** Stop Bazarr+, switch `auth.type` from `basic` to `form` in `config.yaml`, and start it again:
 ```bash
 docker compose -f ~/arrstack/docker-compose.yml stop bazarr
 sed -i 's/^\([[:space:]]*type:\)[[:space:]]*basic/\1 form/' \
   ~/arrstack/config/bazarr/config/config.yaml
 docker compose -f ~/arrstack/docker-compose.yml start bazarr
 ```
-Or: `arrstack install --resume`.
+Or change **Settings -> General -> Security -> Authentication** to **Forms** in the Bazarr+ UI.
 
 ---
 

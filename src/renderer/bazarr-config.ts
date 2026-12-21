@@ -1,5 +1,5 @@
 import { createDecipheriv, createHash, createHmac, timingSafeEqual } from "node:crypto";
-import YAML, { Scalar, isMap, isScalar, visit } from "yaml";
+import YAML, { Scalar, isMap, isScalar, visit, type ScalarTag } from "yaml";
 import { verifyBazarrPbkdf2Hash } from "../auth/hash.js";
 import { renderFile } from "./engine.js";
 
@@ -346,24 +346,75 @@ export function bazarrConfigMatchesPasswordHash(
 }
 
 // Verify whether `existingYaml`'s stored auth credentials (plaintext or
-// Fernet-encrypted) match `adminPassword` (and `expectedUsername` when given),
-// or authentication is deliberately disabled via `auth.type: null`.
+// Fernet-encrypted) match `adminPassword` (and `expectedUsername` /
+// `expectedAuthType` when given). When `expectedAuthType` is `null`, requires
+// `auth.type === null`. When `expectedAuthType` is omitted (e.g. legacy
+// pending state written before `bazarr_restart_expected_auth_type` existed),
+// fails closed on `auth.type === null` so an unexpected flush to disabled auth
+// can never clear a pending restart obligation.
 export function bazarrConfigMatchesAdminPassword(
   existingYaml: string,
   adminPassword: string,
   expectedUsername?: string,
+  expectedAuthType?: "form" | "basic" | null,
 ): boolean {
   const { authType, username, password } = readPlaintextOrDecryptedBazarrAuth(existingYaml);
-  if (authType === null) return true;
+  if (expectedAuthType === null) {
+    return authType === null;
+  }
+  if (expectedAuthType !== undefined && authType !== expectedAuthType) {
+    return false;
+  }
   if (authType !== "form" && authType !== "basic") return false;
   if (expectedUsername !== undefined && username !== expectedUsername) return false;
   if (!password) return false;
   return verifyBazarrPbkdf2Hash(adminPassword, password);
 }
 
+// Stringifier for YAML numeric scalars that fixes `yaml` v2's `/^\d/` check on
+// negative floats (`-1.0`, `-1.`, `-0.0`), preserves `bigint` precision for
+// large integers, and emits YAML 1.1/1.2-compatible scientific notation (`1.0e-7`).
+function stringifyYamlNumberSafe({ format, minFractionDigits, value }: Scalar): string {
+  if (typeof value === "bigint") return String(value);
+  const num = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(num)) return Number.isNaN(num) ? ".nan" : num < 0 ? "-.inf" : ".inf";
+  let n = Object.is(num, -0) ? "-0" : JSON.stringify(num);
+  if (!format && minFractionDigits) {
+    if (/^-?\d+(?:\.\d+)?$/.test(n)) {
+      let i = n.indexOf(".");
+      if (i < 0) {
+        i = n.length;
+        n += ".";
+      }
+      let d = minFractionDigits - (n.length - i - 1);
+      while (d-- > 0) n += "0";
+    } else {
+      n = n.replace(/^(-?\d+)([eE][+-]?\d+)$/, "$1.0$2");
+    }
+  }
+  return n;
+}
+
+const SIGNED_FLOAT_TAG: ScalarTag = {
+  identify: (value: unknown) => typeof value === "number",
+  default: true,
+  tag: "tag:yaml.org,2002:float",
+  test: /^[-+]?(?:\.[0-9]+|[0-9]+\.[0-9]*)$/,
+  resolve(str: string) {
+    const node = new Scalar(parseFloat(str));
+    const dot = str.indexOf(".");
+    if (dot !== -1) {
+      node.minFractionDigits = Math.max(str.length - dot - 1, 1);
+    }
+    return node;
+  },
+  stringify: stringifyYamlNumberSafe,
+};
+
 // Merge installer-owned wiring keys into an existing Bazarr+ config.yaml using
 // AST-preserving YAML.parseDocument edits so untouched user/provider keys keep
-// their quoting, comments, and float types (including `1.0` and `1.`).
+// their quoting, comments, large integer precision, and signed float types
+// (including `1.0`, `1.`, `0.`, `-1.0`, `-1.`, `-0.0`).
 // Preserves general.secrets_encryption_key, explicit auth.type: null (disabled
 // authentication), provider credentials, enabled_providers, and custom
 // general.trusted_proxy.
@@ -372,7 +423,22 @@ export function mergeBazarrConfig(
   opts: BazarrConfigOptions,
   mergeOpts: MergeBazarrConfigOptions = {},
 ): string {
-  const outDoc = YAML.parseDocument(existingYaml, { keepSourceTokens: true });
+  const outDoc = YAML.parseDocument(existingYaml, {
+    keepSourceTokens: true,
+    intAsBigInt: true,
+    customTags: (tags) => [
+      SIGNED_FLOAT_TAG,
+      ...tags.map((t) =>
+        typeof t === "object" &&
+        t !== null &&
+        !("collection" in t) &&
+        (t.tag === "tag:yaml.org,2002:int" || t.tag === "tag:yaml.org,2002:float") &&
+        !t.format
+          ? { ...t, stringify: stringifyYamlNumberSafe }
+          : t,
+      ),
+    ],
+  });
   if (outDoc.errors.length > 0 || !isMap(outDoc.contents)) {
     throw new Error("existing Bazarr config.yaml is not a YAML mapping");
   }
@@ -425,9 +491,11 @@ export function mergeBazarrConfig(
   if (loginChanged) {
     const rawGen = getVal("auth", "session_generation");
     const prevGen =
-      typeof rawGen === "number" && Number.isInteger(rawGen) && rawGen >= 0
-        ? rawGen
-        : 0;
+      typeof rawGen === "bigint" && rawGen >= 0n && rawGen <= BigInt(Number.MAX_SAFE_INTEGER)
+        ? Number(rawGen)
+        : typeof rawGen === "number" && Number.isInteger(rawGen) && rawGen >= 0
+          ? rawGen
+          : 0;
     const minNext =
       typeof opts.sessionGeneration === "number" &&
       Number.isInteger(opts.sessionGeneration) &&

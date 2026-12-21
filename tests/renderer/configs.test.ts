@@ -391,7 +391,8 @@ describe("bazarr config.yaml", () => {
       }
     }
 
-    // AST-preserving merge keeps untouched non-credential floats (1.0, 1., 0.) and quoted strings
+    // AST-preserving merge keeps untouched non-credential floats (1.0, 1., 0., -1.0, -1., -0.0,
+    // +1.0, 0.0000001), large integers (> MAX_SAFE_INTEGER), and quoted strings
     // ('2026-12-21', '1_000', '=', "yes") intact without clobbering their types or formatting.
     const preserveInput = [
       "auth:",
@@ -405,6 +406,13 @@ describe("bazarr config.yaml", () => {
       "  openrouter_temperature: 1.0",
       "  t_dot: 1.",
       "  t_zero_dot: 0.",
+      "  t_neg_one: -1.0",
+      "  t_neg_dot: -1.",
+      "  t_neg_zero: -0.0",
+      "  t_plus_one: +1.0",
+      "  t_tiny: 0.0000001",
+      "  t_neg_tiny: -0.0000001",
+      "  big_id: 12345678901234567890",
       "opensubtitles:",
       '  username: "yes"',
       "custom:",
@@ -417,6 +425,11 @@ describe("bazarr config.yaml", () => {
     expect(preservedMerged).toContain("openrouter_temperature: 1.0");
     expect(preservedMerged).toContain("t_dot: 1.0");
     expect(preservedMerged).toContain("t_zero_dot: 0.0");
+    expect(preservedMerged).toContain("t_neg_one: -1.0");
+    expect(preservedMerged).toContain("t_neg_dot: -1.0");
+    expect(preservedMerged).toContain("t_neg_zero: -0.0");
+    expect(preservedMerged).toContain("t_plus_one: 1.0");
+    expect(preservedMerged).toContain("big_id: 12345678901234567890");
     expect(preservedMerged).toContain("date_str: '2026-12-21'");
     expect(preservedMerged).toContain("num_str: '1_000'");
     expect(preservedMerged).toContain("eq_str: '='");
@@ -432,6 +445,13 @@ describe("bazarr config.yaml", () => {
             "assert type(d['translator']['openrouter_temperature']) is float and d['translator']['openrouter_temperature'] == 1.0",
             "assert type(d['translator']['t_dot']) is float and d['translator']['t_dot'] == 1.0",
             "assert type(d['translator']['t_zero_dot']) is float and d['translator']['t_zero_dot'] == 0.0",
+            "assert type(d['translator']['t_neg_one']) is float and d['translator']['t_neg_one'] == -1.0",
+            "assert type(d['translator']['t_neg_dot']) is float and d['translator']['t_neg_dot'] == -1.0",
+            "assert type(d['translator']['t_neg_zero']) is float and d['translator']['t_neg_zero'] == 0.0",
+            "assert type(d['translator']['t_plus_one']) is float and d['translator']['t_plus_one'] == 1.0",
+            "assert type(d['translator']['t_tiny']) is float and d['translator']['t_tiny'] == 1e-7",
+            "assert type(d['translator']['t_neg_tiny']) is float and d['translator']['t_neg_tiny'] == -1e-7",
+            "assert type(d['translator']['big_id']) is int and d['translator']['big_id'] == 12345678901234567890",
             "assert type(d['opensubtitles']['username']) is str and d['opensubtitles']['username'] == 'yes'",
             "assert type(d['custom']['date_str']) is str and d['custom']['date_str'] == '2026-12-21'",
             "assert type(d['custom']['num_str']) is str and d['custom']['num_str'] == '1_000'",
@@ -443,23 +463,31 @@ describe("bazarr config.yaml", () => {
       expect(pyPreserve.status, pyPreserve.stderr).toBe(0);
     }
 
-    // bazarrConfigMatchesPasswordHash enforces expectedAuthType and expectedUsername
-    // (never treating auth.type: null as a match when "form"/"basic" was written),
-    // and forceAuthType restores enabled auth during Step 10 re-apply.
+    // bazarrConfigMatchesPasswordHash and bazarrConfigMatchesAdminPassword enforce
+    // exact 64-hex PBKDF2 digests, expectedAuthType, and expectedUsername (failing
+    // closed on auth.type: null unless expectedAuthType === null), and forceAuthType
+    // restores enabled auth during Step 10 re-apply or resume.
     const realHash = bazarrPbkdf2Hash("Round51Pass!");
     expect(verifyBazarrPbkdf2Hash("Round51Pass!", realHash)).toBe(true);
     expect(verifyBazarrPbkdf2Hash("WrongPass!", realHash)).toBe(false);
+    expect(verifyBazarrPbkdf2Hash("Round51Pass!", realHash.slice(0, -2))).toBe(false);
+    expect(verifyBazarrPbkdf2Hash("Round51Pass!", `${realHash}aa`)).toBe(false);
     expect(verifyBazarrPbkdf2Hash("Round51Pass!", "pbkdf2:nothex:deadbeef")).toBe(false);
     const formCfg = `auth:\n  type: form\n  username: "admin"\n  password: "${realHash}"\n`;
+    const basicCfg = `auth:\n  type: basic\n  username: "admin"\n  password: "${realHash}"\n`;
     const nullCfg = "auth:\n  type: null\n";
     expect(bazarrConfigMatchesPasswordHash(formCfg, realHash, "form", "admin")).toBe(true);
     expect(bazarrConfigMatchesPasswordHash(formCfg, realHash, "form", "other")).toBe(false);
     expect(bazarrConfigMatchesPasswordHash(nullCfg, realHash, "form", "admin")).toBe(false);
     expect(bazarrConfigMatchesPasswordHash(nullCfg, realHash, null, "admin")).toBe(true);
-    expect(bazarrConfigMatchesAdminPassword(formCfg, "Round51Pass!", "admin")).toBe(true);
-    expect(bazarrConfigMatchesAdminPassword(formCfg, "WrongPass!", "admin")).toBe(false);
-    expect(bazarrConfigMatchesAdminPassword(formCfg, "Round51Pass!", "other")).toBe(false);
-    expect(bazarrConfigMatchesAdminPassword(nullCfg, "AnyPass!", "admin")).toBe(true);
+    expect(bazarrConfigMatchesAdminPassword(formCfg, "Round51Pass!", "admin", "form")).toBe(true);
+    expect(bazarrConfigMatchesAdminPassword(basicCfg, "Round51Pass!", "admin", "form")).toBe(false);
+    expect(bazarrConfigMatchesAdminPassword(formCfg, "WrongPass!", "admin", "form")).toBe(false);
+    expect(bazarrConfigMatchesAdminPassword(formCfg, "Round51Pass!", "other", "form")).toBe(false);
+    expect(bazarrConfigMatchesAdminPassword(nullCfg, "AnyPass!", "admin", "form")).toBe(false);
+    expect(bazarrConfigMatchesAdminPassword(nullCfg, "AnyPass!", "admin", undefined)).toBe(false);
+    expect(bazarrConfigMatchesAdminPassword(nullCfg, "AnyPass!", "admin", null)).toBe(true);
+    expect(bazarrConfigMatchesAdminPassword(formCfg, "Round51Pass!", "admin", null)).toBe(false);
     const restoredFromNull = mergeBazarrConfig(nullCfg, { ...opts, passwordHash: realHash }, {
       syncCredentials: true,
       forceAuthType: "form",

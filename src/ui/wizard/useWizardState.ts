@@ -222,6 +222,10 @@ export function buildStateFromWizard(
       : {}),
     ...(existing?.caddy_recreate_pending ? { caddy_recreate_pending: true } : {}),
     ...(existing?.bazarr_restart_pending ? { bazarr_restart_pending: true } : {}),
+    ...(existing?.bazarr_restart_pending &&
+    existing?.bazarr_restart_expected_auth_type !== undefined
+      ? { bazarr_restart_expected_auth_type: existing.bazarr_restart_expected_auth_type }
+      : {}),
     ...(existing?.bazarr_session_generation !== undefined
       ? { bazarr_session_generation: existing.bazarr_session_generation }
       : {}),

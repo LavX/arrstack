@@ -130,6 +130,13 @@ export const StateSchema = z.object({
   // config.yaml credentials and cleared only after restart or recreation succeeds,
   // so neither a resumed install nor a subsequent update can leave stale auth active.
   bazarr_restart_pending: z.boolean().optional(),
+  // Expected Bazarr+ auth.type persisted alongside bazarr_restart_pending so
+  // interrupted installs and subsequent updates verify that auth was not
+  // silently disabled (`null`) or switched to an unexpected mode before clearing
+  // the restart obligation.
+  bazarr_restart_expected_auth_type: z
+    .union([z.literal("form"), z.literal("basic"), z.null()])
+    .optional(),
   // Durable high-water mark for Bazarr+ auth.session_generation so recreating a
   // missing/empty config.yaml over an existing install strictly advances past
   // every previously issued generation even across clock rollbacks or retries.

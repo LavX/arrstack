@@ -28,6 +28,8 @@ Duration: 30 seconds to 5 minutes depending on image sizes and download speed. T
 
 `arrstack update` does not re-run the Jellyfin or Jellyseerr bootstrap. If those were never configured because an install failed early, use `arrstack install --resume`, or `arrstack install --resume --yes` to finish without the wizard.
 
+Before running Docker Compose, `arrstack update` also checks Bazarr+ safety invariants when Bazarr+ is enabled: it refuses to start if `config/bazarr/config/config.yaml` is missing, empty, or lacks a valid `auth.type`, and if an interrupted install left `bazarr_restart_pending` set, it verifies that `config.yaml` still matches the expected auth mode and credentials in `admin.txt` (failing before `docker compose up` with instructions to run `arrstack install --resume --install-dir ...` if they diverge).
+
 ## Image tag policy
 
 Every service image uses the `:latest` tag by default. Rationale:

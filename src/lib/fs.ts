@@ -18,7 +18,7 @@ import { randomBytes } from "node:crypto";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { shellQuote } from "./shell.js";
 
-const FSYNC_UNSUPPORTED_CODES = new Set(["EINVAL", "ENOTSUP", "EROFS"]);
+const FSYNC_UNSUPPORTED_CODES = new Set(["EINVAL", "ENOTSUP", "EOPNOTSUPP", "EROFS"]);
 
 /**
  * Thrown when a path under an installation directory traverses a symlink,
@@ -363,6 +363,27 @@ export function atomicWriteFileExclusive(
     fd = null;
     closeSync(toClose);
     renameSync(tmpOpPath, destOpPath);
+    created = false;
+    // Synchronize the containing directory so the renamed directory entry is
+    // durable across sudden power loss (not just process interruption).
+    let dirFdToSync = parentFd;
+    let tempDirFd: number | null = null;
+    try {
+      if (dirFdToSync === null) {
+        tempDirFd = openSync(
+          dirname(targetPath),
+          fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0),
+        );
+        dirFdToSync = tempDirFd;
+      }
+      syncFd(dirFdToSync);
+    } catch (dirSyncErr: any) {
+      if (!dirSyncErr || !FSYNC_UNSUPPORTED_CODES.has(String(dirSyncErr.code ?? ""))) {
+        throw dirSyncErr;
+      }
+    } finally {
+      if (tempDirFd !== null) safeClose(tempDirFd);
+    }
   } catch (err) {
     if (fd !== null) {
       const toClose = fd;

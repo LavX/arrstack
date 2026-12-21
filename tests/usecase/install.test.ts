@@ -2851,7 +2851,8 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         ).rejects.toThrow(/Invalid admin username/i);
         expect(existsSync(nonExistentInstallDir)).toBe(false);
 
-        // Corrupt existing state.json aborts immediately BEFORE creating install.log or overwriting state.json.
+        // Corrupt existing state.json aborts immediately with actionable recovery guidance
+        // BEFORE creating install.log or overwriting state.json.
         const corruptDir = mkdtempSync(join(tmpdir(), "arrstack-corrupt-state-"));
         const corruptStorage = mkdtempSync(join(tmpdir(), "arrstack-corrupt-storage-"));
         dirsToClean.push(corruptDir, corruptStorage);
@@ -2867,9 +2868,87 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
             "AdminPass123!",
             () => {},
           ),
-        ).rejects.toThrow();
+        ).rejects.toThrow(/Cannot load.*state\.json.*left untouched/i);
         expect(readFileSync(join(corruptDir, "state.json"), "utf-8")).toBe("{corrupt-json-content");
         expect(existsSync(join(corruptDir, "install.log"))).toBe(false);
+
+        // Interrupted username change (alice -> bob) with leading/trailing spaces in the
+        // password persists BOTH bob and the untrimmed password + bazarr_restart_expected_auth_type: "form"
+        // BEFORE Step 8 fails, so resuming never reverts to alice and never trims the password.
+        const renameDir = mkdtempSync(join(tmpdir(), "arrstack-rename-mid-fail-"));
+        const renameStorage = mkdtempSync(join(tmpdir(), "arrstack-rename-mid-data-"));
+        dirsToClean.push(renameDir, renameStorage);
+        const rnCfgDir = join(renameDir, "config", "bazarr", "config");
+        mkdirSync(rnCfgDir, { recursive: true });
+        writeFileSync(
+          join(rnCfgDir, "config.yaml"),
+          'auth:\n  type: form\n  username: "alice"\n  password: "pbkdf2:old:hash"\n  apikey: "rn-key"\n  session_generation: 1\ngeneral:\n  flask_secret_key: "plain-flask"\n',
+        );
+        const aliceState: State = {
+          ...baseState,
+          install_dir: renameDir,
+          storage_root: renameStorage,
+          admin: { username: "alice" },
+          services_enabled: ["bazarr"],
+          api_keys: { bazarr: "rn-key" },
+          install_completed_at: "2026-12-19T00:00:00.000Z",
+        };
+        writeState(renameDir, aliceState);
+        await expect(
+          runInstall({ ...aliceState, admin: { username: "bob" } }, "  Spaced Pass!  ", () => {}, {
+            getHostIpFn: async () => {
+              throw new Error("simulated Step 8 crash after rename");
+            },
+            waitForHealthFn: async () => {},
+            execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+          }),
+        ).rejects.toThrow(/simulated Step 8 crash after rename/);
+        expect(readAdminCredentials(renameDir)).toEqual({
+          username: "bob",
+          password: "  Spaced Pass!  ",
+        });
+        const rnSaved = readState(renameDir);
+        expect(rnSaved?.admin.username).toBe("bob");
+        expect(rnSaved?.bazarr_restart_pending).toBe(true);
+        expect(rnSaved?.bazarr_restart_expected_auth_type).toBe("form");
+
+        // If config.yaml is overwritten to auth.type: null while bazarr_restart_pending is set,
+        // runUpdate refuses BEFORE any Docker calls, and resuming via runInstall restores auth.type: form
+        // and clears BOTH bazarr_restart_pending and bazarr_restart_expected_auth_type.
+        writeFileSync(join(rnCfgDir, "config.yaml"), "auth:\n  type: null\n  apikey: rn-key\n");
+        let rnUpdateCalls = 0;
+        await expect(
+          runUpdate(renameDir, {
+            captureImages: async () => {
+              rnUpdateCalls += 1;
+              return new Map();
+            },
+            runStreaming: async () => {
+              rnUpdateCalls += 1;
+              return { ok: true, code: 0 };
+            },
+            execFn: async () => {
+              rnUpdateCalls += 1;
+              return { ok: true, code: 0, stdout: "", stderr: "" };
+            },
+          }),
+        ).rejects.toThrow(/install --resume/i);
+        expect(rnUpdateCalls).toBe(0);
+
+        const resumedCreds = readAdminCredentials(renameDir)!;
+        await runInstall(readState(renameDir)!, resumedCreds.password, () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: okInstallExec,
+        });
+        const restoredYaml = readFileSync(join(rnCfgDir, "config.yaml"), "utf-8");
+        expect(restoredYaml).toContain("type: form");
+        expect(restoredYaml).toContain('username: "bob"');
+        expect(readState(renameDir)?.bazarr_restart_pending).toBeUndefined();
+        expect(readState(renameDir)?.bazarr_restart_expected_auth_type).toBeUndefined();
       }
     } finally {
       globalThis.fetch = origFetch;

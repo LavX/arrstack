@@ -31,10 +31,12 @@ export function verifyBazarrPbkdf2Hash(password: string, storedHash: string): bo
   if (!/^[0-9a-f]+$/i.test(saltHex) || saltHex.length === 0 || saltHex.length % 2 !== 0) {
     return false;
   }
-  if (!/^[0-9a-f]+$/i.test(hashHex) || hashHex.length === 0 || hashHex.length % 2 !== 0) {
+  // Bazarr+ derives a fixed 32-byte SHA-256 PBKDF2 digest (64 hex chars) and
+  // rejects any digest of a different length (bazarr/utilities/helper.py:88-107).
+  if (!/^[0-9a-f]{64}$/i.test(hashHex)) {
     return false;
   }
   const expected = Buffer.from(hashHex, "hex");
-  const actual = pbkdf2Sync(password, Buffer.from(saltHex, "hex"), 600_000, expected.length, "sha256");
+  const actual = pbkdf2Sync(password, Buffer.from(saltHex, "hex"), 600_000, 32, "sha256");
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }

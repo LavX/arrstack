@@ -49,7 +49,7 @@ import { renderJellyfinEncoding } from "../renderer/jellyfin-encoding.js";
 import { renderFirstRun } from "../renderer/first-run.js";
 import { renderDnsmasqConf } from "../renderer/dnsmasq.js";
 import { getServicesByIds } from "../catalog/index.js";
-import { readState, writeAdminCredentials, writeState } from "../state/store.js";
+import { readStateOrExplain, writeAdminCredentials, writeState } from "../state/store.js";
 import { addProwlarrIndexers } from "../wiring/prowlarr-indexers.js";
 import { registerProwlarrApps } from "../wiring/prowlarr-apps.js";
 import {
@@ -424,14 +424,14 @@ export async function runInstall(
 
   // When installDir already exists, preflight root files and read existing
   // state.json BEFORE creating install.log or mutating any files. Abort
-  // immediately if an existing state.json is corrupt or unreadable so we never
-  // overwrite it.
+  // immediately with actionable recovery guidance if an existing state.json is
+  // corrupt or unreadable so we never overwrite it.
   let diskState: State | null = null;
   if (existsSync(installDir)) {
     for (const rootFile of rootFilesToPreflight) {
       assertSafeSubpathNoSymlinks(installDir, join(installDir, rootFile), { allowMissing: true });
     }
-    diskState = readState(installDir);
+    diskState = readStateOrExplain(installDir);
   }
   // Enforce ADMIN_USERNAME_RE on newly submitted usernames BEFORE creating
   // installDir or install.log, while allowing legacy installs to keep their
@@ -677,6 +677,10 @@ export async function runInstall(
   // recreations still force-recreate caddy on the next run to mount the new inode).
   let caddyRecreatePending = Boolean(state.caddy_recreate_pending ?? diskState?.caddy_recreate_pending);
   let bazarrRestartPending = Boolean(state.bazarr_restart_pending ?? diskState?.bazarr_restart_pending);
+  let bazarrRestartExpectedAuthType: "form" | "basic" | null | undefined =
+    state.bazarr_restart_expected_auth_type !== undefined
+      ? state.bazarr_restart_expected_auth_type
+      : diskState?.bazarr_restart_expected_auth_type;
   let bazarrSessionGen = Math.max(
     state.bazarr_session_generation ?? 0,
     diskState?.bazarr_session_generation ?? 0,
@@ -897,9 +901,27 @@ export async function runInstall(
       if (nextSessionGeneration > bazarrSessionGen) {
         bazarrSessionGen = nextSessionGeneration;
       }
+      const prevDiskAuthType =
+        existingBazarrYaml !== undefined
+          ? readExistingBazarrAuthType(existingBazarrYaml)
+          : undefined;
+      const forceAuthTypeOnResume =
+        bazarrRestartPending &&
+        (bazarrRestartExpectedAuthType === "form" || bazarrRestartExpectedAuthType === "basic") &&
+        prevDiskAuthType === null
+          ? bazarrRestartExpectedAuthType
+          : undefined;
+      const expectedAuthTypeForWrite: "form" | "basic" | null =
+        forceAuthTypeOnResume ??
+        (existingBazarrYaml !== undefined
+          ? prevDiskAuthType !== undefined
+            ? prevDiskAuthType
+            : "form"
+          : "form");
       if (existingBazarrLikelyRunning || bazarrSessionGen > 0) {
         if (existingBazarrLikelyRunning) {
           bazarrRestartPending = true;
+          bazarrRestartExpectedAuthType = expectedAuthTypeForWrite;
         }
         const freshBazarrHistory =
           diskState === null &&
@@ -914,8 +936,15 @@ export async function runInstall(
         };
         writeState(installDir, {
           ...baseForPreWrite,
+          // Keep state.json's admin.username synchronized with admin.txt before
+          // Step 7 rewrites Bazarr config.yaml so an interrupted username change
+          // resumes with the new username rather than reverting to diskState.
+          admin: { ...baseForPreWrite.admin, username: state.admin.username },
           ...(caddyRecreatePending ? { caddy_recreate_pending: true } : {}),
           ...(bazarrRestartPending ? { bazarr_restart_pending: true } : {}),
+          ...(bazarrRestartPending && bazarrRestartExpectedAuthType !== undefined
+            ? { bazarr_restart_expected_auth_type: bazarrRestartExpectedAuthType }
+            : {}),
           ...(bazarrSessionGen > 0 ? { bazarr_session_generation: bazarrSessionGen } : {}),
           install_started_at: installStartedAt,
           install_in_progress: true,
@@ -931,7 +960,11 @@ export async function runInstall(
         emptyEnabledProviders: isRecoveringExistingBazarrDb,
         sessionGeneration: nextSessionGeneration,
       };
-      const bazarrMergeOpts: MergeBazarrConfigOptions = { forceApiKey, syncCredentials: true };
+      const bazarrMergeOpts: MergeBazarrConfigOptions = {
+        forceApiKey,
+        syncCredentials: true,
+        ...(forceAuthTypeOnResume ? { forceAuthType: forceAuthTypeOnResume } : {}),
+      };
       lastBazarrWriteOpts = bazarrWriteOpts;
       lastBazarrMergeOpts = bazarrMergeOpts;
       const outcome = writeBazarrConfigFile(
@@ -1047,6 +1080,7 @@ export async function runInstall(
       install_in_progress: _prevInProg,
       caddy_recreate_pending: _prevCaddyPending,
       bazarr_restart_pending: _prevBazarrRestartPending,
+      bazarr_restart_expected_auth_type: _prevBazarrRestartAuthType,
       bazarr_session_generation: _prevBazarrSessionGen,
       ...baseState
     } = effectiveState;
@@ -1063,6 +1097,9 @@ export async function runInstall(
       ...(hasPendingJobs ? { bazarr_providers_pending_jobs: bazarrProvidersPendingJobs } : {}),
       ...(caddyRecreatePending ? { caddy_recreate_pending: true } : {}),
       ...(bazarrRestartPending ? { bazarr_restart_pending: true } : {}),
+      ...(bazarrRestartPending && bazarrRestartExpectedAuthType !== undefined
+        ? { bazarr_restart_expected_auth_type: bazarrRestartExpectedAuthType }
+        : {}),
       ...(bazarrSessionGen > 0 ? { bazarr_session_generation: bazarrSessionGen } : {}),
       api_keys: apiKeys,
       secrets,
@@ -1200,6 +1237,7 @@ export async function runInstall(
     // so an interrupted/failed restart cannot be bypassed by `arrstack update`.
     if (bazarrRestartPending && !state.services_enabled.includes("bazarr")) {
       bazarrRestartPending = false;
+      bazarrRestartExpectedAuthType = undefined;
       persistSnapshotState();
     } else if (
       (bazarrConfigWritten || bazarrRestartPending) &&
@@ -1228,6 +1266,7 @@ export async function runInstall(
         log.info("bazarr-restart", "bazarr started after config write; skipping redundant restart");
         if (bazarrRestartPending) {
           bazarrRestartPending = false;
+          bazarrRestartExpectedAuthType = undefined;
           persistSnapshotState();
         }
       } else if (
@@ -1239,6 +1278,9 @@ export async function runInstall(
       ) {
         if (!bazarrRestartPending) {
           bazarrRestartPending = true;
+          if (writtenBazarrAuthType !== undefined) {
+            bazarrRestartExpectedAuthType = writtenBazarrAuthType;
+          }
           persistSnapshotState();
         }
         if (!startedAtKnown) {
@@ -1311,6 +1353,7 @@ export async function runInstall(
           }
         }
         bazarrRestartPending = false;
+        bazarrRestartExpectedAuthType = undefined;
         persistSnapshotState();
       }
     }
@@ -1658,6 +1701,7 @@ export async function runInstall(
       install_in_progress: _prevInProg,
       caddy_recreate_pending: _prevCaddyPending,
       bazarr_restart_pending: _prevBazarrRestartPending,
+      bazarr_restart_expected_auth_type: _prevBazarrRestartAuthType,
       bazarr_session_generation: _prevBazarrSessionGen,
       ...baseState
     } = effectiveState;
@@ -1667,6 +1711,9 @@ export async function runInstall(
       ...baseState,
       ...(caddyRecreatePending ? { caddy_recreate_pending: true } : {}),
       ...(bazarrRestartPending ? { bazarr_restart_pending: true } : {}),
+      ...(bazarrRestartPending && bazarrRestartExpectedAuthType !== undefined
+        ? { bazarr_restart_expected_auth_type: bazarrRestartExpectedAuthType }
+        : {}),
       ...(bazarrSessionGen > 0 ? { bazarr_session_generation: bazarrSessionGen } : {}),
       ...(legacyConfirmPending ? { bazarr_legacy_translator_confirm_pending: true } : {}),
       ...(legacyConfirmPending && legacyRemovedAtIso

@@ -144,6 +144,33 @@ describe("atomicWriteFileExclusive", () => {
       },
     });
     expect(readFileSync(target, "utf-8")).toBe("updated-state");
+
+    // Atomic write syncs BOTH the temp file FD and the containing directory FD
+    // after rename (with or without rootDir), and propagates parent-dir EIO.
+    const syncedFds: number[] = [];
+    atomicWriteFileExclusive(target, "dir-synced-state", {
+      rootDir: dir,
+      fsyncFn: (fd) => {
+        syncedFds.push(fd);
+      },
+    });
+    expect(syncedFds.length).toBe(2);
+    expect(syncedFds[0]).not.toBe(syncedFds[1]);
+    expect(readFileSync(target, "utf-8")).toBe("dir-synced-state");
+
+    let callCount = 0;
+    expect(() =>
+      atomicWriteFileExclusive(target, "dir-eio-state", {
+        rootDir: dir,
+        fsyncFn: () => {
+          callCount += 1;
+          if (callCount === 2) {
+            throw Object.assign(new Error("EIO: parent dir sync failed"), { code: "EIO" });
+          }
+        },
+      }),
+    ).toThrow(/parent dir sync failed/);
+    expect(callCount).toBe(2);
   });
 });
 

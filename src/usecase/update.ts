@@ -196,6 +196,26 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
           `Bazarr configuration is incomplete or invalid at ${bazarrConfigPath} (${authCheck.reason}). Starting Bazarr+ without a valid auth.type would leave authentication disabled. ${bazarrBackupHint}`,
         );
       }
+      // When a prior install left bazarr_restart_pending set, verify that
+      // config.yaml matches admin.txt AND the persisted expected auth.type
+      // BEFORE invoking Compose deployment so stale or disabled credentials
+      // are never started by `docker compose up -d`.
+      if (state.bazarr_restart_pending) {
+        const preDeployAdminCreds = readAdminCredentials(installDir);
+        if (
+          !preDeployAdminCreds ||
+          !bazarrConfigMatchesAdminPassword(
+            bazarrYaml,
+            preDeployAdminCreds.password,
+            preDeployAdminCreds.username,
+            state.bazarr_restart_expected_auth_type,
+          )
+        ) {
+          throw new Error(
+            `Bazarr+ config.yaml credentials do not match admin.txt while bazarr_restart_pending is set. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+          );
+        }
+      }
       preDeployBazarrApiKey = readExistingBazarrApiKey(bazarrYaml);
     }
 
@@ -485,6 +505,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
             currentBazarrYaml,
             adminCreds.password,
             adminCreds.username,
+            activeState.bazarr_restart_expected_auth_type,
           )
         ) {
           throw new Error(
@@ -515,6 +536,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
               postRestartBazarrYaml,
               adminCreds.password,
               adminCreds.username,
+              activeState.bazarr_restart_expected_auth_type,
             )
           ) {
             throw new Error(
@@ -523,7 +545,11 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
           }
         }
       }
-      const { bazarr_restart_pending: _clearedBazarrRestart, ...rest } = activeState;
+      const {
+        bazarr_restart_pending: _clearedBazarrRestart,
+        bazarr_restart_expected_auth_type: _clearedBazarrRestartAuthType,
+        ...rest
+      } = activeState;
       activeState = rest;
       stateNeedsWrite = true;
     }

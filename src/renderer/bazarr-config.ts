@@ -242,19 +242,49 @@ function isPlainYamlMap(node: unknown): node is YAMLMap {
   return isMap(node) && node.tag !== "tag:yaml.org,2002:set";
 }
 
+// Exact Dynaconf 3.2.13 `Box._safe_attr` lowercase normalization
+// (`dynaconf/vendor/box/box.py:281-296`): non-`[A-Za-z0-9_]` runs between
+// valid identifier characters collapse to a single `_` (so `"session generation"`,
+// `"session-generation"`, `"  Session Generation  "`, and `["session", "generation"]`
+// all resolve to `session_generation` inside a `DynaBox`).
+function dynaconfBoxSafeAttrLower(raw: string): string {
+  let out = "";
+  let lastValid = -1;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (/[A-Za-z0-9_]/.test(ch)) {
+      lastValid = i;
+      out += ch;
+    } else if (out.length === 0) {
+      continue;
+    } else if (lastValid === i - 1) {
+      out += "_";
+    }
+  }
+  if (lastValid < raw.length - 1 && out.endsWith("_")) {
+    out = out.slice(0, -1);
+  }
+  return out.toLowerCase();
+}
+
 function findConflictingSectionsInDoc(doc: YAML.Document): string[] {
   if (!isPlainYamlMap(doc.contents)) return [];
   const topKeys = new Set<string>();
   collectTopLevelKeysWithMerge(doc, doc.contents, topKeys);
   const conflicts: string[] = [];
   for (const key of topKeys) {
-    // Dynaconf 3.2.13 (`Settings.set`) replaces `__` with `.`, splits dotted
-    // keys into nested assignments, strips surrounding whitespace, and upperfies
-    // the root segment. Any top-level key targeting a managed section other than
-    // the exact lowercase section name (`AUTH`, ` auth `, `auth.type`,
-    // `auth__type`, `GENERAL.x`, etc.) shadows or overrides that section.
+    // Dynaconf 3.2.13 (`Settings.set` + `Box._safe_attr`) replaces `__` with `.`,
+    // splits dotted keys into nested assignments, strips surrounding whitespace,
+    // collapses non-identifier runs to `_`, and compares case-insensitively.
+    // Any top-level key targeting a managed section other than the exact lowercase
+    // section name (`AUTH`, ` auth `, `--auth--`, `auth.type`, `auth__type`, etc.)
+    // shadows or overrides that section.
     const rootSegment = key.replaceAll("__", ".").split(".", 1)[0].trim().toLowerCase();
-    if (BAZARR_MANAGED_SECTIONS.has(rootSegment) && key !== rootSegment) {
+    const safeRoot = dynaconfBoxSafeAttrLower(key);
+    if (
+      (BAZARR_MANAGED_SECTIONS.has(rootSegment) && key !== rootSegment) ||
+      (BAZARR_MANAGED_SECTIONS.has(safeRoot) && key !== safeRoot)
+    ) {
       conflicts.push(key);
     }
   }
@@ -372,7 +402,8 @@ function isValidDynaconfBinaryString(raw: string): boolean {
 
 // Python 3.11+ default limit for decimal integer string conversion
 // (`sys.int_info.default_max_str_digits`). Applies to base-10 integers only.
-const PYTHON_MAX_INT_STR_DIGITS = 4300;
+export const BAZARR_MAX_SESSION_GENERATION_DIGITS = 4300;
+const PYTHON_MAX_INT_STR_DIGITS = BAZARR_MAX_SESSION_GENERATION_DIGITS;
 
 function isWithinPythonDecimalIntDigitLimit(node: Scalar): boolean {
   if (node.format === "HEX" || node.format === "OCT" || node.format === "BIN") {
@@ -1045,13 +1076,38 @@ function checkManagedSectionKeysInDoc(doc: YAML.Document): string | null {
       if (managedFields) {
         const keyVal = getYamlKeyValue(doc, pair.key);
         if (typeof keyVal === "string") {
-          const canonicalField = keyVal
+          const segmentField = keyVal
             .replaceAll("__", ".")
             .split(".", 1)[0]
             .trim()
             .toLowerCase();
-          if (managedFields.has(canonicalField) && keyVal !== canonicalField) {
-            return `config.yaml has non-canonical key (${JSON.stringify(keyVal)}) in ${contextName}; use lowercase ${canonicalField}`;
+          const safeAttrField = dynaconfBoxSafeAttrLower(keyVal);
+          const matchedField = managedFields.has(segmentField)
+            ? segmentField
+            : managedFields.has(safeAttrField)
+              ? safeAttrField
+              : undefined;
+          if (matchedField !== undefined && keyVal !== matchedField) {
+            return `config.yaml has non-canonical key (${JSON.stringify(keyVal)}) in ${contextName}; use lowercase ${matchedField}`;
+          }
+        } else if (isSeq(resolvedKey)) {
+          // Dynaconf's Box._safe_attr joins tuple keys with `_` (e.g.
+          // `[session, generation]` -> `session_generation`).
+          const parts: string[] = [];
+          let allScalar = true;
+          for (const item of resolvedKey.items) {
+            const r = resolveYamlNode(doc, item);
+            if (!isScalar(r)) {
+              allScalar = false;
+              break;
+            }
+            parts.push(String(r.value ?? ""));
+          }
+          if (allScalar && parts.length > 0) {
+            const tupleSafeAttr = dynaconfBoxSafeAttrLower(parts.join("_"));
+            if (managedFields.has(tupleSafeAttr)) {
+              return `config.yaml has non-canonical tuple key in ${contextName}; use lowercase ${tupleSafeAttr}`;
+            }
           }
         }
       }

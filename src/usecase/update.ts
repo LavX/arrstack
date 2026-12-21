@@ -32,6 +32,7 @@ import {
   bazarrConfigMatchesAdminPassword,
   readExistingBazarrApiKey,
   readExistingBazarrAuthType,
+  readExistingBazarrSessionGeneration,
   validateBazarrAuthConfig,
   validateExistingBazarrApiKeyForHttp,
 } from "../renderer/bazarr-config.js";
@@ -80,6 +81,35 @@ interface UpdateSummary {
   before: string;
   after: string;
   changed: boolean;
+}
+
+function parseOptionalSessionGenBigInt(raw: number | string | undefined): bigint | undefined {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
+    return BigInt(raw);
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw)) {
+    return BigInt(raw);
+  }
+  return undefined;
+}
+
+function resolveExpectedRestartSessionGen(s: State): bigint | undefined {
+  const explicit = parseOptionalSessionGenBigInt(s.bazarr_restart_expected_session_generation);
+  if (explicit !== undefined) return explicit > 0n ? explicit : undefined;
+  if (s.bazarr_restart_expected_auth_type !== null) {
+    const legacy = parseOptionalSessionGenBigInt(s.bazarr_session_generation);
+    return legacy !== undefined && legacy > 0n ? legacy : undefined;
+  }
+  return undefined;
+}
+
+function bazarrConfigMeetsExpectedSessionGen(
+  yamlText: string,
+  expectedGen: bigint | undefined,
+): boolean {
+  if (expectedGen === undefined || expectedGen <= 0n) return true;
+  const diskGen = readExistingBazarrSessionGeneration(yamlText);
+  return diskGen !== undefined && diskGen >= expectedGen;
 }
 
 export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>): Promise<void> {
@@ -223,6 +253,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
         const expectedPreDeployUser = preDeployAdminCreds
           ? reconcileAdminUsername(preDeployAdminCreds.username, state.admin.username)
           : undefined;
+        const expectedPreDeployGen = resolveExpectedRestartSessionGen(state);
         if (
           !preDeployAdminCreds ||
           !bazarrConfigMatchesAdminPassword(
@@ -230,10 +261,11 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
             preDeployAdminCreds.password,
             expectedPreDeployUser,
             state.bazarr_restart_expected_auth_type,
-          )
+          ) ||
+          !bazarrConfigMeetsExpectedSessionGen(bazarrYaml, expectedPreDeployGen)
         ) {
           throw new Error(
-            `Bazarr+ config.yaml credentials do not match admin.txt while bazarr_restart_pending is set. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+            `Bazarr+ config.yaml credentials or session_generation do not match pending recovery state while bazarr_restart_pending is set. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
           );
         }
       }
@@ -528,6 +560,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
         const expectedAdminUser = adminCreds
           ? reconcileAdminUsername(adminCreds.username, activeState.admin.username)
           : undefined;
+        const expectedPostDeployGen = resolveExpectedRestartSessionGen(activeState);
         const currentBazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
         if (
           !adminCreds ||
@@ -537,10 +570,11 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
             adminCreds.password,
             expectedAdminUser,
             activeState.bazarr_restart_expected_auth_type,
-          )
+          ) ||
+          !bazarrConfigMeetsExpectedSessionGen(currentBazarrYaml, expectedPostDeployGen)
         ) {
           throw new Error(
-            `Bazarr+ config.yaml credentials do not match admin.txt while bazarr_restart_pending is set. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+            `Bazarr+ config.yaml credentials or session_generation do not match pending recovery state while bazarr_restart_pending is set. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
           );
         }
         const bazarrStartedAtMs = await getBazarrContainerStartedAtMs(installDir, d.execFn);
@@ -568,10 +602,11 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
               adminCreds.password,
               expectedAdminUser,
               activeState.bazarr_restart_expected_auth_type,
-            )
+            ) ||
+            !bazarrConfigMeetsExpectedSessionGen(postRestartBazarrYaml, expectedPostDeployGen)
           ) {
             throw new Error(
-              `Bazarr+ config.yaml credentials were overwritten during restart. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+              `Bazarr+ config.yaml credentials or session_generation were overwritten during restart. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
             );
           }
         }
@@ -579,6 +614,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       const {
         bazarr_restart_pending: _clearedBazarrRestart,
         bazarr_restart_expected_auth_type: _clearedBazarrRestartAuthType,
+        bazarr_restart_expected_session_generation: _clearedBazarrRestartGen,
         ...rest
       } = activeState;
       activeState = rest;

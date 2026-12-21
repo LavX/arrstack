@@ -643,9 +643,17 @@ describe("bazarr config.yaml", () => {
       'auth:\n  type: "@str basic"\n  apikey: abc\n',
       'auth:\n  type: form\n  apikey: abc\nsonarr: \'@json {"port":9999,"ip":"custom"}\'\n',
       "auth:\n  type: form\n  apikey: abc\n  SESSION_GENERATION: 9999\n",
+      "auth:\n  type: form\n  apikey: abc\n  session generation: 9999\n",
+      "auth:\n  type: form\n  apikey: abc\n  session-generation: 9999\n",
       "auth:\n  type: form\n  apikey: abc\n  <<: {SESSION_GENERATION: 9999}\n",
+      "auth:\n  type: form\n  apikey: abc\n  <<: {session generation: 9999}\n",
       "k: &k SESSION_GENERATION\nauth:\n  type: form\n  apikey: abc\n  *k : 9999\n",
+      "k: &k session generation\nauth:\n  type: form\n  apikey: abc\n  *k : 9999\n",
+      "auth:\n  type: form\n  apikey: abc\n  [session, generation]: 9999\n",
+      "auth:\n  type: form\n  apikey: abc\ngeneral:\n  use sonarr: false\n",
+      "auth:\n  type: form\n  apikey: abc\ngeneral:\n  flask-secret-key: abc\n",
       "auth:\n  type: form\n  apikey: abc\nsonarr:\n  Port: 9999\n",
+      "auth:\n  type: form\n  apikey: abc\n\"--auth--\": {type: null}\n",
     ]) {
       expect(validateBazarrAuthConfig(rejectedNumericOrDirective).ok).toBe(false);
       expect(() =>

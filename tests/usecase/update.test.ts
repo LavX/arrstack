@@ -2038,6 +2038,82 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
   );
   expect(readState(clobberDir)?.bazarr_restart_pending).toBe(true);
 
+  // 4b. Rolled-back auth.session_generation with a previous PBKDF2 hash of the SAME plaintext
+  // password must NOT clear bazarr_restart_pending (neither pre-deploy nor post-restart).
+  const rollbackDir = makeInstallDir(true, false);
+  writeAdminCredentials(rollbackDir, "admin", "AdminPass123!");
+  const otherHashSamePass = bazarrPbkdf2Hash("AdminPass123!");
+  seedBazarrConfig(
+    rollbackDir,
+    `auth:\n  type: form\n  username: "admin"\n  password: "${otherHashSamePass}"\n  apikey: BZKEY\n  session_generation: 20\n`,
+  );
+  writeState(rollbackDir, {
+    ...VALID_STATE,
+    install_dir: rollbackDir,
+    services_enabled: ["bazarr", "flaresolverr"],
+    api_keys: { bazarr: "BZKEY" },
+    bazarr_restart_pending: true,
+    bazarr_restart_expected_auth_type: "form",
+    bazarr_restart_expected_session_generation: 21,
+    bazarr_session_generation: 21,
+    install_completed_at: "2026-12-19T00:00:00.000Z",
+  });
+  let rollbackDockerCalls = 0;
+  const { deps: rollbackDeps } = makeDeps({
+    execFn: async () => {
+      rollbackDockerCalls += 1;
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await expect(silently(() => runUpdate(rollbackDir, rollbackDeps))).rejects.toThrow(
+    /session_generation.*install --resume/i,
+  );
+  expect(rollbackDockerCalls).toBe(0);
+  expect(readState(rollbackDir)?.bazarr_restart_pending).toBe(true);
+
+  // If generation matches (21) before restart, then Bazarr+ flushes back to generation 20
+  // (still with a matching PBKDF2 hash of the same password) during restart, update aborts
+  // and keeps bazarr_restart_pending set.
+  seedBazarrConfig(
+    rollbackDir,
+    `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n  session_generation: 21\n`,
+  );
+  const { deps: rollbackClobberDeps } = makeDeps({
+    execFn: async (cmd) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      if (argv.includes("restart") && argv.includes("bazarr")) {
+        seedBazarrConfig(
+          rollbackDir,
+          `auth:\n  type: form\n  username: "admin"\n  password: "${otherHashSamePass}"\n  apikey: BZKEY\n  session_generation: 20\n`,
+        );
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await expect(silently(() => runUpdate(rollbackDir, rollbackClobberDeps))).rejects.toThrow(
+    /overwritten during restart/i,
+  );
+  expect(readState(rollbackDir)?.bazarr_restart_pending).toBe(true);
+
+  // Once generation 21 survives restart, update clears both pending markers cleanly.
+  seedBazarrConfig(
+    rollbackDir,
+    `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n  session_generation: 21\n`,
+  );
+  const origFetchRollback = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ data: [] }), { status: 200 })) as any;
+  try {
+    const { deps: rollbackOkDeps } = makeDeps();
+    await silently(() => runUpdate(rollbackDir, rollbackOkDeps));
+  } finally {
+    globalThis.fetch = origFetchRollback;
+  }
+  expect(readState(rollbackDir)?.bazarr_restart_pending).toBeUndefined();
+  expect(readState(rollbackDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
+
   // 5. Padded, whitespace-only, NBSP, or non-string HTTP-header-incompatible auth.apikey in
   // config.yaml aborts BEFORE any Docker calls with an actionable rotation diagnostic,
   // leaving config.yaml untouched.

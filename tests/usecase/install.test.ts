@@ -3697,4 +3697,82 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       }
     }
   });
+
+  test("Step 7 validates 4300-digit session_generation limit before mutating state.json or admin.txt and reports oversized persisted state", async () => {
+    const dirsToClean: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = makeMockBazarrFetch();
+    try {
+      const overflowDir = mkdtempSync(join(tmpdir(), "arrstack-gen-overflow-"));
+      const overflowStorage = mkdtempSync(join(tmpdir(), "arrstack-gen-overflow-data-"));
+      dirsToClean.push(overflowDir, overflowStorage);
+      const cfgPath = join(overflowDir, "config", "bazarr", "config", "config.yaml");
+      mkdirSync(join(overflowDir, "config", "bazarr", "config"), { recursive: true });
+      const nines4300 = "9".repeat(4300);
+      writeFileSync(
+        cfgPath,
+        `auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: ${nines4300}\ngeneral:\n  flask_secret_key: plain-flask\n`,
+      );
+      const baseOvState: State = {
+        ...makeBaseState(overflowDir, overflowStorage),
+        bazarr_session_generation: 5,
+        install_completed_at: "2026-12-19T00:00:00.000Z",
+      };
+      writeState(overflowDir, baseOvState);
+
+      await expect(
+        runInstall(baseOvState, "NewPass123!", () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        }),
+      ).rejects.toThrow(/4300-digit/);
+
+      // Persisted state.json must NOT be contaminated with a 4301-digit generation,
+      // and admin.txt must not have been written before validation failed.
+      expect(readState(overflowDir)?.bazarr_session_generation).toBe(5);
+      expect(existsSync(join(overflowDir, "admin.txt"))).toBe(false);
+
+      // Correcting config.yaml and resuming succeeds cleanly.
+      writeFileSync(
+        cfgPath,
+        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 10\ngeneral:\n  flask_secret_key: plain-flask\n",
+      );
+      await runInstall(baseOvState, "NewPass123!", () => {}, {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        execFn: async (cmd) => {
+          const argv = Array.isArray(cmd) ? cmd : [cmd];
+          if (argv.includes("config") && argv.includes("--format")) {
+            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+          }
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        },
+      });
+      expect(readState(overflowDir)?.bazarr_session_generation).toBe(11);
+      expect(readState(overflowDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
+
+      // Already-oversized bazarr_session_generation in state.json yields an actionable diagnostic.
+      const oversizedState: State = {
+        ...baseOvState,
+        bazarr_session_generation: "9".repeat(4301),
+      };
+      writeState(overflowDir, oversizedState);
+      await expect(
+        runInstall(oversizedState, "NewPass123!", () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        }),
+      ).rejects.toThrow(/persisted in state\.json.*4300-digit/i);
+    } finally {
+      globalThis.fetch = origFetch;
+      for (const d of dirsToClean) {
+        rmSync(d, { recursive: true, force: true });
+      }
+    }
+  });
 });

@@ -140,6 +140,13 @@ export const StateSchema = z.object({
   bazarr_restart_expected_auth_type: z
     .union([z.literal("form"), z.literal("basic"), z.null()])
     .optional(),
+  // Minimum Bazarr+ auth.session_generation required on disk before a pending
+  // restart obligation (`bazarr_restart_pending`) may be satisfied and cleared.
+  // Prevents `arrstack update` from accepting a config.yaml rolled back to an
+  // earlier generation with a previous PBKDF2 hash of the same password.
+  bazarr_restart_expected_session_generation: z
+    .union([z.number().int().nonnegative(), z.string().regex(/^\d+$/)])
+    .optional(),
   // Durable high-water mark for Bazarr+ auth.session_generation so recreating a
   // missing/empty config.yaml over an existing install strictly advances past
   // every previously issued generation even across clock rollbacks or retries.

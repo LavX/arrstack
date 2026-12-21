@@ -5,6 +5,7 @@ import {
   mergeBazarrConfig,
   readExistingBazarrApiKey,
   readExistingBazarrFlaskSecret,
+  validateBazarrAuthConfig,
 } from "../../src/renderer/bazarr-config";
 import { renderQbitConfig } from "../../src/renderer/qbit-config";
 import { renderRecyclarrConfig } from "../../src/renderer/recyclarr-config";
@@ -219,6 +220,45 @@ describe("bazarr config.yaml", () => {
         flaskEncrypted.replace("test-master-key-for-bazarr-283", "wrong-key"),
       ),
     ).toBeUndefined();
+
+    // mergeBazarrConfig replaces enc:v1:... flask_secret_key with opts.flaskSecretKey
+    // (recovered plaintext or newly generated fallback) while keeping valid plaintext.
+    const mergedRecovered = mergeBazarrConfig(flaskEncrypted, {
+      ...opts,
+      flaskSecretKey: readExistingBazarrFlaskSecret(flaskEncrypted)!,
+    });
+    expect(mergedRecovered).toContain("flask_secret_key: user-rotated-api-key-9876543210");
+    expect(mergedRecovered).not.toContain(`flask_secret_key: ${fernetToken}`);
+
+    const mergedFallback = mergeBazarrConfig(
+      flaskEncrypted.replace("test-master-key-for-bazarr-283", "wrong-key"),
+      { ...opts, flaskSecretKey: "fresh-plaintext-flask-secret" },
+    );
+    expect(mergedFallback).toContain("flask_secret_key: fresh-plaintext-flask-secret");
+    expect(mergedFallback).not.toContain("enc:v1:");
+
+    const mergedPlain = mergeBazarrConfig("general:\n  flask_secret_key: keep-my-plain-secret\n", {
+      ...opts,
+      flaskSecretKey: "other-secret",
+    });
+    expect(mergedPlain).toContain("flask_secret_key: keep-my-plain-secret");
+
+    // validateBazarrAuthConfig requires a YAML mapping with explicit form, basic, or null auth.type.
+    expect(validateBazarrAuthConfig("auth:\n  type: form\n").ok).toBe(true);
+    expect(validateBazarrAuthConfig("auth:\n  type: basic\n").ok).toBe(true);
+    expect(validateBazarrAuthConfig("auth:\n  type: null\n").ok).toBe(true);
+    for (const bad of [
+      "",
+      "# comment\n",
+      "null\n",
+      "{}\n",
+      "general:\n  setup_complete: true\n",
+      "auth:\n  apikey: only-key\n",
+      "auth:\n  type: bogus\n",
+      "auth:\n  type: ''\n",
+    ]) {
+      expect(validateBazarrAuthConfig(bad).ok).toBe(false);
+    }
   });
 
   test("drops the legacy 2.7 ai-subtitle-translator sidecar block (in-process in 2.8+)", () => {

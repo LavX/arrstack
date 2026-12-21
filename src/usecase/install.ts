@@ -536,8 +536,8 @@ export async function runInstall(
       ? secrets.bazarr_flask_secret
       : undefined;
   const bazarrFlaskSecret =
-    persistedFlaskSecret ??
     existingBazarrFlaskSecret ??
+    persistedFlaskSecret ??
     generateApiKey();
   secrets.bazarr_flask_secret = bazarrFlaskSecret;
 
@@ -1105,7 +1105,7 @@ export async function runInstall(
           { timeoutMs: 60_000 },
         );
         if (!restart.ok) {
-          log.warn("bazarr-restart", `could not restart bazarr after config write: ${restart.stderr}`);
+          throw new Error(`failed to restart bazarr after config write: ${restart.stderr}`);
         }
       }
     }

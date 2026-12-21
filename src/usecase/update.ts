@@ -23,7 +23,7 @@ import type { Service } from "../catalog/schema.js";
 import type { PendingHubJob, State } from "../state/schema.js";
 import { renderCaddyfile } from "../renderer/caddy.js";
 import { renderCompose } from "../renderer/compose.js";
-import { isEmptyBazarrYaml, readExistingBazarrApiKey } from "../renderer/bazarr-config.js";
+import { readExistingBazarrApiKey, validateBazarrAuthConfig } from "../renderer/bazarr-config.js";
 import { resolveVpnWireguardKey } from "../wiring/nordvpn.js";
 import {
   confirmLegacyTranslatorStopped,
@@ -155,36 +155,38 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
 
     const caddyfilePath = join(installDir, "Caddyfile");
     const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
-    // Validate Bazarr's config path and capture any live Bazarr API key
-    // (plaintext or Fernet-encrypted) BEFORE running any Docker/Compose command.
-    // Abort deployment if Bazarr is enabled and its config path traverses a
-    // symlink/non-regular file OR is missing/empty (starting Bazarr+ without
-    // config.yaml defaults auth.type to None and exposes the API key in UI).
-    // Deliberate non-empty configs (including explicit `auth.type: null`) are
-    // preserved. Fall back to stored API key only on ordinary read errors.
+    // Validate Bazarr's config path, authentication config, and capture any live
+    // Bazarr API key (plaintext or Fernet-encrypted) BEFORE running any Docker or
+    // Compose command. Abort deployment if Bazarr is enabled and its config path
+    // traverses a symlink/non-regular file, is unreadable, is missing/empty, or
+    // lacks an explicit valid `auth.type` ("form", "basic", or deliberate `null`),
+    // because Bazarr+ defaults missing `auth.type` to None and exposes the API
+    // key in the UI.
     let preDeployBazarrApiKey: string | undefined;
     if (state.services_enabled.includes("bazarr")) {
       let bazarrYaml: string | null = null;
-      let bazarrReadErr: unknown;
       try {
         bazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
       } catch (err: any) {
         if (err instanceof UnsafePathError) {
           throw err;
         }
-        bazarrReadErr = err;
-      }
-      if (bazarrReadErr !== undefined) {
-        logAndEcho(
-          `[update]   warning: could not read ${bazarrConfigPath} (${(bazarrReadErr as Error)?.message ?? bazarrReadErr}); using stored API key`,
-        );
-      } else if (bazarrYaml === null || isEmptyBazarrYaml(bazarrYaml)) {
         throw new Error(
-          `Bazarr configuration is missing or empty at ${bazarrConfigPath}. Starting Bazarr+ without config.yaml would leave authentication disabled. Restore from backup or run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+          `Cannot read Bazarr configuration at ${bazarrConfigPath} (${err?.message ?? err}). Fix permissions (for example: sudo chown $(id -u):$(id -g) ${shellQuote(bazarrConfigPath)}) or restore config.yaml from backup before updating.`,
         );
-      } else {
-        preDeployBazarrApiKey = readExistingBazarrApiKey(bazarrYaml);
       }
+      if (bazarrYaml === null) {
+        throw new Error(
+          `Bazarr configuration is missing at ${bazarrConfigPath}. Starting Bazarr+ without config.yaml would leave authentication disabled. Restore config.yaml from backup first (it holds secrets_encryption_key for database-stored credentials); only if no backup exists, run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+        );
+      }
+      const authCheck = validateBazarrAuthConfig(bazarrYaml);
+      if (!authCheck.ok) {
+        throw new Error(
+          `Bazarr configuration is incomplete or invalid at ${bazarrConfigPath} (${authCheck.reason}). Starting Bazarr+ without a valid auth.type would leave authentication disabled. Restore config.yaml from backup first (it holds secrets_encryption_key for database-stored credentials); only if no backup exists, run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+        );
+      }
+      preDeployBazarrApiKey = readExistingBazarrApiKey(bazarrYaml);
     }
 
     const prevCompose = readRegularFileNoFollow(installDir, composeFile);
@@ -722,7 +724,14 @@ async function regenerateInstallerConfig(
           ["docker", "compose", "-f", composePath, "ps", "-aq", "caddy"],
           { timeoutMs: 15_000 },
         );
-        needsRecreate = !psCaddy.ok || psCaddy.stdout.trim().length > 0;
+        if (!psCaddy.ok) {
+          log(
+            `[update]   warning: could not inspect existing caddy container (${psCaddy.stderr.trim() || `exit ${psCaddy.code}`}); scheduling caddy recreate defensively`,
+          );
+          needsRecreate = true;
+        } else {
+          needsRecreate = psCaddy.stdout.trim().length > 0;
+        }
       }
       if (needsRecreate) {
         beforeWriteCaddyfile?.();

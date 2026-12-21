@@ -166,7 +166,8 @@ test("runUninstall cleans Bazarr+ managed OCI resources before purging config/ a
   expect(removed).toEqual([ctrId]);
   expect(existsSync(join(okDir, "config"))).toBe(false);
 
-  // Case 2: OCI cleanup fails (daemon error) -> oci_owner_id is preserved across purge for recovery.
+  // Case 2: OCI cleanup fails (daemon error) -> other files purged, oci_owner_id preserved,
+  // and runUninstall --purge throws (nonzero exit) so full-wipe scripts abort before media deletion.
   const failDir = makeTempDir("arrstack-uninst-fail-");
   const failHub = join(failDir, "config", "bazarr", "provider_hub");
   mkdirSync(failHub, { recursive: true });
@@ -193,18 +194,20 @@ test("runUninstall cleans Bazarr+ managed OCI resources before purging config/ a
     secrets: {},
   });
 
-  await runUninstall(failDir, true, {
-    execFn: async (cmd) => {
-      const argv = Array.isArray(cmd) ? cmd : [cmd];
-      if (argv.includes("config") && argv.includes("--format")) {
-        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
-      }
-      if (argv[1] === "ps" && argv.includes("label=bazarr-plus.managed=true")) {
-        return { ok: false, code: 1, stdout: "", stderr: "daemon offline" };
-      }
-      return { ok: true, code: 0, stdout: "", stderr: "" };
-    },
-  });
+  await expect(
+    runUninstall(failDir, true, {
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
+        if (argv[1] === "ps" && argv.includes("label=bazarr-plus.managed=true")) {
+          return { ok: false, code: 1, stdout: "", stderr: "daemon offline" };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    }),
+  ).rejects.toThrow(/OCI cleanup was incomplete/i);
   expect(existsSync(join(failDir, "config", "bazarr", "other.txt"))).toBe(false);
   expect(readFileSync(join(failHub, "oci_owner_id"), "utf-8").trim()).toBe(ownerId);
 });

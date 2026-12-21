@@ -110,6 +110,44 @@ export function isEmptyBazarrYaml(yamlText: string): boolean {
   return doc.errors.length === 0 && doc.contents === null;
 }
 
+/**
+ * Validate that an existing Bazarr+ config.yaml is a readable YAML mapping with
+ * an explicit `auth.type` (`"form"`, `"basic"`, or deliberate `null`).
+ * Bazarr+ defaults missing `auth.type` to `None` (unauthenticated UI with API
+ * key exposed), so incomplete or malformed configs must not be deployed blindly.
+ */
+export function validateBazarrAuthConfig(
+  yamlText: string,
+): { ok: true } | { ok: false; reason: string } {
+  if (isEmptyBazarrYaml(yamlText)) {
+    return { ok: false, reason: "config.yaml is empty" };
+  }
+  let parsed: unknown;
+  try {
+    parsed = YAML.parse(yamlText);
+  } catch {
+    return { ok: false, reason: "config.yaml is not valid YAML" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { ok: false, reason: "config.yaml is not a YAML mapping" };
+  }
+  const auth = (parsed as Record<string, unknown>).auth;
+  if (!auth || typeof auth !== "object" || Array.isArray(auth)) {
+    return { ok: false, reason: "config.yaml is missing the auth section" };
+  }
+  if (!Object.prototype.hasOwnProperty.call(auth, "type")) {
+    return { ok: false, reason: "config.yaml is missing an explicit auth.type" };
+  }
+  const authType = (auth as Record<string, unknown>).type;
+  if (authType !== "form" && authType !== "basic" && authType !== null) {
+    return {
+      ok: false,
+      reason: `config.yaml has invalid auth.type (${JSON.stringify(authType)})`,
+    };
+  }
+  return { ok: true };
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -214,7 +252,9 @@ export function mergeBazarrConfig(
   doc.auth = auth;
 
   const general = asRecord(doc.general);
-  if (!general.flask_secret_key) general.flask_secret_key = opts.flaskSecretKey;
+  if (!general.flask_secret_key || isEncryptedBazarrSecret(general.flask_secret_key)) {
+    general.flask_secret_key = opts.flaskSecretKey;
+  }
   if (general.setup_complete === undefined) general.setup_complete = true;
   if (general.trusted_proxy === undefined) general.trusted_proxy = "127.0.0.1";
   doc.general = general;

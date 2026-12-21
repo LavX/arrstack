@@ -1,6 +1,6 @@
 import { test, expect, afterEach } from "bun:test";
 import { createServer } from "node:net";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, statSync, symlinkSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, statSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runUpdate, type UpdateDeps } from "../../src/usecase/update.js";
@@ -350,7 +350,7 @@ test("runUpdate captures a user-rotated plaintext Bazarr API key before deploy e
   const { mkdirSync } = await import("node:fs");
   mkdirSync(bzCfgDir, { recursive: true });
   const bzCfgPath = join(bzCfgDir, "config.yaml");
-  writeFileSync(bzCfgPath, "auth:\n  apikey: rotated-live-key\n");
+  writeFileSync(bzCfgPath, "auth:\n  type: form\n  apikey: rotated-live-key\n");
   writeState(dir, {
     ...VALID_STATE,
     install_dir: dir,
@@ -372,7 +372,7 @@ test("runUpdate captures a user-rotated plaintext Bazarr API key before deploy e
       runStreaming: async (argv) => {
         // Simulate Bazarr+ 2.8+ encrypting auth.apikey on first boot during `compose up`.
         if (argv.includes("up")) {
-          writeFileSync(bzCfgPath, "auth:\n  apikey: enc:v1:boot-encrypted-ciphertext\n");
+          writeFileSync(bzCfgPath, "auth:\n  type: form\n  apikey: enc:v1:boot-encrypted-ciphertext\n");
         }
         return { ok: true, code: 0 };
       },
@@ -394,7 +394,7 @@ test("runUpdate decrypts a Fernet-encrypted UI-rotated Bazarr API key from confi
     "enc:v1:gAAAAABrJ9ltT3o92aJaZZGmYy3LlkC2EXw1ax78e7CKVBNos8Rx8IXgpHskrnESgygna_2Cto3UCmLcASv17UkNTKIOwdgNBXAaA389N_0dZMlw041nxPk=";
   writeFileSync(
     join(bzCfgDir, "config.yaml"),
-    `auth:\n  apikey: ${fernetToken}\ngeneral:\n  secrets_encryption_key: test-master-key-for-bazarr-283\n`,
+    `auth:\n  type: form\n  apikey: ${fernetToken}\ngeneral:\n  secrets_encryption_key: test-master-key-for-bazarr-283\n`,
   );
   writeState(dir, {
     ...VALID_STATE,
@@ -1482,6 +1482,9 @@ test("runUpdate persists caddy_recreate_pending before replacing Caddyfile and p
   expect(failedPsPendingBeforeBuild).toBe(true);
   expect(failedPsRecreates).toBe(1);
   expect(readState(failedPsCaddyDir)?.caddy_recreate_pending).toBeUndefined();
+  expect(readFileSync(join(failedPsCaddyDir, "update.log"), "utf-8")).toContain(
+    "could not inspect existing caddy container",
+  );
 
   // Case F: Stale caddy_recreate_pending is cleared without invoking
   // --force-recreate when caddy is disabled.
@@ -1510,10 +1513,22 @@ test("runUpdate persists caddy_recreate_pending before replacing Caddyfile and p
   expect(readState(disabledCaddyDir)?.caddy_recreate_pending).toBeUndefined();
 });
 
-test("runUpdate rejects missing or empty Bazarr config.yaml with ZERO Docker calls while preserving deliberate auth.type: null", async () => {
-  // Missing config.yaml, 0-byte file, and comment-only file on a completed install
-  // must all abort BEFORE captureImages or any Docker/Compose command.
-  for (const variant of ["missing", "", "# comment-only\n   \n"] as const) {
+test("runUpdate rejects missing, incomplete, invalid, or unreadable Bazarr config.yaml with ZERO Docker calls while preserving deliberate auth.type: null", async () => {
+  // Missing config.yaml, empty/comment/null files, incomplete YAML mappings, and
+  // invalid auth.type on a completed install must all abort BEFORE captureImages
+  // or any Docker/Compose command.
+  const badVariants = [
+    "missing",
+    "",
+    "# comment-only\n   \n",
+    "null\n",
+    "{}\n",
+    "general:\n  setup_complete: true\n",
+    "auth:\n  apikey: existing-key\n",
+    "auth:\n  type: bogus\n",
+    "auth:\n  type: ''\n",
+  ] as const;
+  for (const variant of badVariants) {
     const dir = makeInstallDir(true, false);
     writeState(dir, {
       ...VALID_STATE,
@@ -1538,14 +1553,51 @@ test("runUpdate rejects missing or empty Bazarr config.yaml with ZERO Docker cal
       },
     });
     await expect(silently(() => runUpdate(dir, deps))).rejects.toThrow(
-      /missing or empty.*arrstack install --resume/i,
+      /(missing|incomplete or invalid).*secrets_encryption_key.*arrstack install --resume/i,
     );
     expect(captureCount).toBe(0);
     expect(execCount).toBe(0);
     expect(calls).toHaveLength(0);
   }
 
-  // Deliberate auth.type: null in a non-empty config.yaml is preserved and updates normally.
+  // Unreadable config.yaml (mode 000 when non-root) must also abort with zero Docker calls.
+  if (typeof process.getuid === "function" && process.getuid() !== 0) {
+    const unreadableDir = makeInstallDir(true, false);
+    seedBazarrConfig(unreadableDir, "auth:\n  type: form\n  apikey: BZKEY\n");
+    writeState(unreadableDir, {
+      ...VALID_STATE,
+      install_dir: unreadableDir,
+      services_enabled: ["sonarr", "bazarr", "flaresolverr"],
+      api_keys: { bazarr: "BZKEY" },
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    const cfgPath = join(unreadableDir, "config", "bazarr", "config", "config.yaml");
+    chmodSync(cfgPath, 0o000);
+    let captureCount = 0;
+    let execCount = 0;
+    const { deps, calls } = makeDeps({
+      captureImages: async () => {
+        captureCount += 1;
+        return new Map();
+      },
+      execFn: async () => {
+        execCount += 1;
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    try {
+      await expect(silently(() => runUpdate(unreadableDir, deps))).rejects.toThrow(
+        /Cannot read Bazarr configuration/i,
+      );
+      expect(captureCount).toBe(0);
+      expect(execCount).toBe(0);
+      expect(calls).toHaveLength(0);
+    } finally {
+      chmodSync(cfgPath, 0o600);
+    }
+  }
+
+  // Deliberate auth.type: null (and basic) in a non-empty config.yaml are preserved and update normally.
   const authNullDir = makeInstallDir(true, false);
   seedBazarrConfig(authNullDir, "auth:\n  type: null\n  apikey: keep-null-auth-key\n");
   writeState(authNullDir, {

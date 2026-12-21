@@ -143,12 +143,13 @@ The installer never deletes your media directory for you. If you want to wipe th
   [[ "$CONFIRM" = "DELETE" ]] || { echo "Aborted." >&2; exit 1; }
 
   # 3. Stop containers, remove Bazarr+ OCI resources, and purge installer files and config/
-  #    (because set -e is active, a failed uninstall aborts before any media deletion)
+  #    (uninstall --purge exits nonzero if OCI cleanup is incomplete, so set -e aborts before any media deletion)
   arrstack uninstall --purge
 
-  # 4. Abort before wiping media if Bazarr+ OCI cleanup was incomplete (oci_owner_id preserved)
-  if [[ -e "$INSTALL_DIR/config/bazarr/provider_hub/oci_owner_id" ]]; then
-    echo "Bazarr+ OCI cleanup was incomplete; resolve remaining OCI resources before wiping media." >&2
+  # 4. Defense-in-depth: abort before wiping media if any config/ path or symlink was preserved
+  #    (covers preserved oci_owner_id, unreadable directories, or dangling symlinks)
+  if [[ -e "$INSTALL_DIR/config" || -L "$INSTALL_DIR/config" ]]; then
+    echo "Purge left $INSTALL_DIR/config behind (for example incomplete OCI cleanup or root-owned files); resolve it before wiping media." >&2
     exit 1
   fi
 

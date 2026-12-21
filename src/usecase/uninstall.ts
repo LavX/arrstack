@@ -130,6 +130,11 @@ export async function runUninstall(
         );
       }
       console.log(`Preserved: ${state.storage_root} (media data not deleted)`);
+      if (ociCleanup.incomplete) {
+        throw new Error(
+          `Bazarr+ managed OCI cleanup was incomplete (${ociCleanup.errors.join("; ")}). Preserved ${ownerPath} so remaining OCI resources can be inspected and removed before deleting media.`,
+        );
+      }
     } else {
       console.log(`Containers removed. Config and media data preserved.`);
       console.log(`  Config: ${join(installDir, "config")}`);

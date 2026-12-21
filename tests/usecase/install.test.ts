@@ -2269,6 +2269,130 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       expect(updateCaptureCalls).toBe(0);
       expect(updateStreamCalls).toBe(0);
       expect(updateDockerCalls).toBe(0);
+
+      // Encrypted enc:v1:... flask_secret_key in state.secrets and/or existing config.yaml
+      // is replaced with plaintext in BOTH config.yaml and persisted state.json, and a failed
+      // required `restart bazarr` aborts install without recording install_completed_at.
+      const fernetToken =
+        "enc:v1:gAAAAABrJ9ltT3o92aJaZZGmYy3LlkC2EXw1ax78e7CKVBNos8Rx8IXgpHskrnESgygna_2Cto3UCmLcASv17UkNTKIOwdgNBXAaA389N_0dZMlw041nxPk=";
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (url: any) => {
+        const u = String(url);
+        if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+        if (u.endsWith("/api/system/languages/profiles")) return new Response(JSON.stringify([]), { status: 200 });
+        if (u.includes("/api/system/languages")) return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+        if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
+        if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+        if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+        if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+        return new Response("{}", { status: 200 });
+      }) as any;
+      try {
+        // Case A: stale enc:v1:... in state.secrets with NO config.yaml -> replaced with fresh plaintext.
+        const staleSecretDir = mkdtempSync(join(tmpdir(), "arrstack-stale-flask-"));
+        const staleSecretStorage = mkdtempSync(join(tmpdir(), "arrstack-stale-flask-data-"));
+        dirsToClean.push(staleSecretDir, staleSecretStorage);
+        await runInstall(
+          {
+            ...baseState,
+            install_dir: staleSecretDir,
+            storage_root: staleSecretStorage,
+            services_enabled: ["bazarr"],
+            secrets: { bazarr_flask_secret: fernetToken },
+          },
+          "AdminPass123!",
+          () => {},
+          {
+            getHostIpFn: async () => "127.0.0.1",
+            waitForHealthFn: async () => {},
+            legacyConfirmTimeoutMs: 20,
+            legacyConfirmIntervalMs: 5,
+            bazarrPingWaitMs: 20,
+            execFn: async (cmd) => {
+              const argv = Array.isArray(cmd) ? cmd : [cmd];
+              if (argv.includes("config") && argv.includes("--format")) {
+                return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+              }
+              return { ok: true, code: 0, stdout: "", stderr: "" };
+            },
+          },
+        );
+        const savedPlain = readState(staleSecretDir)?.secrets?.bazarr_flask_secret ?? "";
+        expect(savedPlain.length).toBeGreaterThan(0);
+        expect(savedPlain.startsWith("enc:v1:")).toBe(false);
+        const renderedPlain = readFileSync(
+          join(staleSecretDir, "config", "bazarr", "config", "config.yaml"),
+          "utf-8",
+        );
+        expect(renderedPlain).toContain(`flask_secret_key: ${savedPlain}`);
+        expect(renderedPlain).not.toContain("enc:v1:");
+
+        // Case B: existing config.yaml with enc:v1:... + matching master key -> decrypted plaintext
+        // replaces ciphertext in BOTH config.yaml and state.json; failing required `restart bazarr`
+        // aborts install without setting install_completed_at.
+        const restartFailDir = mkdtempSync(join(tmpdir(), "arrstack-restart-fail-"));
+        const restartFailStorage = mkdtempSync(join(tmpdir(), "arrstack-restart-fail-data-"));
+        dirsToClean.push(restartFailDir, restartFailStorage);
+        const rfCfgDir = join(restartFailDir, "config", "bazarr", "config");
+        mkdirSync(rfCfgDir, { recursive: true });
+        writeFileSync(
+          join(rfCfgDir, "config.yaml"),
+          [
+            "auth:",
+            "  type: form",
+            "  apikey: keep-existing-key",
+            "general:",
+            `  flask_secret_key: ${fernetToken}`,
+            "  secrets_encryption_key: test-master-key-for-bazarr-283",
+            "",
+          ].join("\n"),
+        );
+        await expect(
+          runInstall(
+            {
+              ...baseState,
+              install_dir: restartFailDir,
+              storage_root: restartFailStorage,
+              services_enabled: ["bazarr"],
+              secrets: { bazarr_flask_secret: fernetToken },
+            },
+            "AdminPass123!",
+            () => {},
+            {
+              getHostIpFn: async () => "127.0.0.1",
+              waitForHealthFn: async () => {},
+              legacyConfirmTimeoutMs: 20,
+              legacyConfirmIntervalMs: 5,
+              bazarrPingWaitMs: 20,
+              execFn: async (cmd) => {
+                const argv = Array.isArray(cmd) ? cmd : [cmd];
+                if (argv.includes("config") && argv.includes("--format")) {
+                  return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+                }
+                if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+                  return { ok: true, code: 0, stdout: "bz-old-cid\n", stderr: "" };
+                }
+                if (argv.includes("inspect") && argv.includes("bz-old-cid")) {
+                  return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
+                }
+                if (argv.includes("restart") && argv.includes("bazarr")) {
+                  return { ok: false, code: 1, stdout: "", stderr: "restart failed" };
+                }
+                return { ok: true, code: 0, stdout: "", stderr: "" };
+              },
+            },
+          ),
+        ).rejects.toThrow(/failed to restart bazarr/);
+        const mergedCfg = readFileSync(join(rfCfgDir, "config.yaml"), "utf-8");
+        expect(mergedCfg).toContain("flask_secret_key: user-rotated-api-key-9876543210");
+        expect(mergedCfg).not.toContain(`flask_secret_key: ${fernetToken}`);
+        const rfState = readState(restartFailDir);
+        expect(rfState?.secrets?.bazarr_flask_secret).toBe("user-rotated-api-key-9876543210");
+        expect(rfState?.install_completed_at).toBeUndefined();
+        expect(rfState?.install_in_progress).toBe(true);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
     } finally {
       for (const d of dirsToClean) {
         rmSync(d, { recursive: true, force: true });

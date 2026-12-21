@@ -550,15 +550,45 @@ describe("bazarr config.yaml", () => {
       }
     }
 
-    // YAML anchors on auth.session_generation and explicit non-string tags on auth.type
-    // (`!!bool false`, `!!int 1`) merge cleanly without crashing or retaining invalid tags.
+    // YAML anchors on auth.session_generation rescue external aliases with their pre-edit value
+    // before advancing session_generation (so sibling service ports and custom refs stay intact).
     const anchoredYaml = mergeBazarrConfig(
-      "auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: &gen_anchor 7\ncustom:\n  ref: *gen_anchor\n",
+      "auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: &gen_anchor 9999\nsonarr:\n  port: *gen_anchor\ncustom:\n  ref: *gen_anchor\n",
       opts,
       { syncCredentials: true },
     );
-    expect(anchoredYaml).toContain("session_generation: &gen_anchor 8");
-    expect(anchoredYaml).toContain("ref: *gen_anchor");
+    expect(validateBazarrAuthConfig(anchoredYaml).ok).toBe(true);
+    const parsedAnchoredGen = YAML.parse(anchoredYaml, { merge: true });
+    expect(parsedAnchoredGen.auth.session_generation).toBe(10000);
+    expect(parsedAnchoredGen.sonarr.port).toBe(9999);
+    expect(parsedAnchoredGen.custom.ref).toBe(9999);
+    expect(readExistingBazarrSessionGeneration(anchoredYaml)).toBe(10000n);
+
+    // Invalid tagged Sonarr/Radarr/auth string fields (`!!binary YWJj`, `@int 1`) are replaced
+    // cleanly rather than preserved as bytes or converter directives.
+    const binaryServiceFieldsYaml = mergeBazarrConfig(
+      "auth:\n  type: form\n  apikey: keep-key\n  username: !!binary YWJj\n  password: !!binary YWJj\nsonarr:\n  ip: !!binary YWJj\n  apikey: !!binary YWJj\nradarr:\n  ip: \"@int 1\"\n  apikey: !!binary YWJj\n",
+      opts,
+      { syncCredentials: false },
+    );
+    expect(validateBazarrAuthConfig(binaryServiceFieldsYaml).ok).toBe(true);
+    expect(binaryServiceFieldsYaml).not.toContain("!!binary");
+    const parsedBinaryServiceFields = YAML.parse(binaryServiceFieldsYaml, { merge: true });
+    expect(parsedBinaryServiceFields.auth.username).toBe(opts.username);
+    expect(parsedBinaryServiceFields.auth.password).toBe(opts.passwordHash);
+    expect(parsedBinaryServiceFields.sonarr.ip).toBe("sonarr");
+    expect(parsedBinaryServiceFields.sonarr.apikey).toBe(opts.sonarrApiKey);
+    expect(parsedBinaryServiceFields.radarr.ip).toBe("radarr");
+    expect(parsedBinaryServiceFields.radarr.apikey).toBe(opts.radarrApiKey);
+
+    // Recursive alias materialization during merge expansion preserves inline alias comments.
+    const recursiveAliasCommentYaml = mergeBazarrConfig(
+      "auth:\n  type: form\n  apikey: abc\n  <<:\n    seed: &u old\n    note: *u # keep me\n",
+      opts,
+      { syncCredentials: true },
+    );
+    expect(validateBazarrAuthConfig(recursiveAliasCommentYaml).ok).toBe(true);
+    expect(recursiveAliasCommentYaml).toContain("note: old # keep me");
 
     for (const taggedBadType of ["!!bool false", "!!int 1"]) {
       const fixedAuthYaml = mergeBazarrConfig(

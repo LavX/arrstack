@@ -1451,7 +1451,9 @@ function cloneMaterialized(
     }
     active.add(node);
     try {
-      return cloneMaterialized(doc, resolved, active);
+      const cloned = cloneMaterialized(doc, resolved, active);
+      copyYamlNodePresentation(node, cloned);
+      return cloned;
     } finally {
       active.delete(node);
     }
@@ -2196,11 +2198,17 @@ export function mergeBazarrConfig(
   for (const sec of targetSections) {
     ensureSection(sec);
   }
-  const isNonEmptyString = (val: unknown): val is string =>
-    typeof val === "string" && val.trim().length > 0;
-  const isValidDynaconfNonEmptyString = (section: string, key: string): boolean => {
+  const getValidDynaconfString = (section: string, key: string): string | undefined => {
     const res = resolveDynaconfStringScalar(outDoc, getSectionFieldNode(section, key));
-    return res.kind === "string" && res.value.trim().length > 0;
+    if (res.kind !== "string") return undefined;
+    if (!isEncryptedBazarrSecret(res.value) && isDynaconfConverterDirective(res.value)) {
+      return undefined;
+    }
+    return res.value;
+  };
+  const isValidDynaconfNonEmptyString = (section: string, key: string): boolean => {
+    const val = getValidDynaconfString(section, key);
+    return val !== undefined && val.trim().length > 0;
   };
   // Bazarr+ validates Sonarr/Radarr ports as integers in 1..65535
   // (bazarr/app/config.py:1110, 1194).
@@ -2217,24 +2225,19 @@ export function mergeBazarrConfig(
     const secMap = getSectionMap(section);
     return secMap !== undefined && findStringPair(secMap, key) !== undefined;
   };
-  const replaceScalarClean = (
-    path: [string, string],
-    nextValue: unknown,
-    preserveAnchorRef = false,
-  ): void => {
+  const replaceScalarClean = (path: [string, string], nextValue: unknown): void => {
     const [section, key] = path;
     const existing = getSectionFieldNode(section, key);
     const fresh = new Scalar(nextValue);
     if (isScalar(existing)) {
       if (existing.comment) fresh.comment = existing.comment;
       if (existing.commentBefore) fresh.commentBefore = existing.commentBefore;
-      if (existing.anchor && preserveAnchorRef) {
-        fresh.anchor = existing.anchor;
-      } else if (existing.anchor) {
+      if (existing.anchor) {
         // Materialize aliases referencing this anchored scalar with its
-        // original pre-edit value before overwriting so edits to one service
-        // (e.g. `sonarr.ip: &host ""`, `sonarr.apikey: &key ""`) never leak
-        // into sibling sections (`radarr.ip: *host`, `radarr.apikey: *key`).
+        // original pre-edit value before overwriting so edits to one field
+        // (e.g. `auth.session_generation: &g 9999`, `sonarr.ip: &host ""`)
+        // never leak into sibling sections (`sonarr.port: *g`, `radarr.ip: *host`)
+        // or unrelated provider entries.
         rescueAliasesToNodes(outDoc, new Set([existing]), existing);
       }
     } else if (existing !== undefined) {
@@ -2264,8 +2267,8 @@ export function mergeBazarrConfig(
   // (whether via credential sync, repairing an invalid auth.type, or filling
   // missing credentials).
   const prevAuthType = resolveBazarrAuthTypeNode(outDoc, getSectionFieldNode("auth", "type"));
-  const prevAuthUsername = getVal("auth", "username");
-  const prevAuthPassword = getVal("auth", "password");
+  const prevAuthUsername = getValidDynaconfString("auth", "username");
+  const prevAuthPassword = getValidDynaconfString("auth", "password");
   if (opts.authType === null && (prevAuthType === "form" || prevAuthType === "basic")) {
     throw new Error(
       `Refusing to downgrade existing Bazarr auth.type (${JSON.stringify(prevAuthType)}) to null during config merge; ` +
@@ -2283,17 +2286,17 @@ export function mergeBazarrConfig(
   const nextAuthType = resolveBazarrAuthTypeNode(outDoc, getSectionFieldNode("auth", "type"));
   const authDisabled = nextAuthType === null;
   if (!authDisabled) {
-    if (mergeOpts.syncCredentials || !isNonEmptyString(getVal("auth", "username"))) {
+    if (mergeOpts.syncCredentials || !isValidDynaconfNonEmptyString("auth", "username")) {
       replaceScalarClean(["auth", "username"], opts.username);
     }
-    if (mergeOpts.syncCredentials || !isNonEmptyString(getVal("auth", "password"))) {
+    if (mergeOpts.syncCredentials || !isValidDynaconfNonEmptyString("auth", "password")) {
       replaceScalarClean(["auth", "password"], opts.passwordHash);
     }
   }
   const loginChanged =
     prevAuthType !== nextAuthType ||
-    prevAuthUsername !== getVal("auth", "username") ||
-    prevAuthPassword !== getVal("auth", "password");
+    prevAuthUsername !== getValidDynaconfString("auth", "username") ||
+    prevAuthPassword !== getValidDynaconfString("auth", "password");
   if (loginChanged) {
     const prevGen =
       parseBazarrNonNegativeIntNode(getSectionFieldNode("auth", "session_generation"), outDoc) ??
@@ -2307,15 +2310,12 @@ export function mergeBazarrConfig(
           ? BigInt(opts.sessionGeneration)
           : 0n;
     const minNext = requestedGen > prevGen ? requestedGen : prevGen + 1n;
-    // Always replace auth.session_generation with a fresh plain integer Scalar
-    // (preserving comments and YAML anchors only) so any previously malformed
-    // float, EXP, or `!!str`-tagged scalar metadata cannot leak onto the new
-    // integer value.
-    replaceScalarClean(
-      ["auth", "session_generation"],
-      minNext > BigInt(Number.MAX_SAFE_INTEGER) ? minNext : Number(minNext),
-      true,
-    );
+    // Always replace auth.session_generation with a fresh plain bigint integer
+    // Scalar (rescuing any external aliases with the pre-edit value first) so
+    // any previously malformed float, EXP, or `!!str`-tagged scalar metadata
+    // cannot leak onto the new integer value and external aliases keep their
+    // original values.
+    replaceScalarClean(["auth", "session_generation"], minNext);
   }
 
   ensureSection("general");
@@ -2335,11 +2335,11 @@ export function mergeBazarrConfig(
 
   if (opts.sonarrApiKey) {
     ensureSection("sonarr");
-    if (!isNonEmptyString(getVal("sonarr", "apikey"))) {
+    if (!isValidDynaconfNonEmptyString("sonarr", "apikey")) {
       replaceScalarClean(["sonarr", "apikey"], opts.sonarrApiKey);
     }
-    if (!isNonEmptyString(getVal("sonarr", "ip"))) replaceScalarClean(["sonarr", "ip"], "sonarr");
-    if (!isValidBazarrPort("sonarr", "port")) replaceScalarClean(["sonarr", "port"], 8989);
+    if (!isValidDynaconfNonEmptyString("sonarr", "ip")) replaceScalarClean(["sonarr", "ip"], "sonarr");
+    if (!isValidBazarrPort("sonarr", "port")) replaceScalarClean(["sonarr", "port"], 8989n);
     if (!hasKey("general", "use_sonarr") || getVal("general", "use_sonarr") === undefined) {
       replaceScalarClean(["general", "use_sonarr"], true);
     }
@@ -2347,11 +2347,11 @@ export function mergeBazarrConfig(
 
   if (opts.radarrApiKey) {
     ensureSection("radarr");
-    if (!isNonEmptyString(getVal("radarr", "apikey"))) {
+    if (!isValidDynaconfNonEmptyString("radarr", "apikey")) {
       replaceScalarClean(["radarr", "apikey"], opts.radarrApiKey);
     }
-    if (!isNonEmptyString(getVal("radarr", "ip"))) replaceScalarClean(["radarr", "ip"], "radarr");
-    if (!isValidBazarrPort("radarr", "port")) replaceScalarClean(["radarr", "port"], 7878);
+    if (!isValidDynaconfNonEmptyString("radarr", "ip")) replaceScalarClean(["radarr", "ip"], "radarr");
+    if (!isValidBazarrPort("radarr", "port")) replaceScalarClean(["radarr", "port"], 7878n);
     if (!hasKey("general", "use_radarr") || getVal("general", "use_radarr") === undefined) {
       replaceScalarClean(["general", "use_radarr"], true);
     }
@@ -2368,7 +2368,11 @@ export function mergeBazarrConfig(
   ];
   for (const [section, key] of quotedPaths) {
     const node = getSectionFieldNode(section, key);
-    if (isScalar(node) && typeof node.value === "string") {
+    if (
+      isScalar(node) &&
+      typeof node.value === "string" &&
+      (!node.tag || node.tag === "tag:yaml.org,2002:str")
+    ) {
       node.type = Scalar.QUOTE_DOUBLE;
     } else if (typeof node === "string") {
       const scalar = new Scalar(node);

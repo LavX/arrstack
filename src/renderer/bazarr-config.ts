@@ -35,9 +35,9 @@ export interface MergeBazarrConfigOptions {
   // Sync auth.username and auth.password when auth is enabled (non-null) so an
   // admin password rotation during reconfigure keeps Bazarr+ in sync with
   // admin.txt. Never re-enables explicitly disabled auth (auth.type === null)
-  // unless forceAuthType is set during Step 10 re-apply of our own Step 7 write.
+  // unless forceAuthType is set during Step 7 resume or Step 10 re-apply.
   syncCredentials?: boolean;
-  forceAuthType?: "form" | "basic";
+  forceAuthType?: "form" | "basic" | null;
 }
 
 // Bazarr+ 2.8+ encrypts stored secrets in config.yaml with a versioned prefix
@@ -93,10 +93,12 @@ export function decryptBazarrFernetSecret(
     const iv = raw.subarray(9, 25);
     const ciphertext = raw.subarray(25, raw.length - 32);
     const decipher = createDecipheriv("aes-128-cbc", encryptionKey, iv);
-    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()])
-      .toString("utf-8")
-      .trim();
-    if (!plaintext || isEncryptedBazarrSecret(plaintext)) return undefined;
+    // Preserve decrypted plaintext verbatim (matching Bazarr+'s
+    // secret_store/crypto.py:181,216); callers apply key-specific trimming.
+    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString(
+      "utf-8",
+    );
+    if (plaintext.length === 0 || isEncryptedBazarrSecret(plaintext)) return undefined;
     return plaintext;
   } catch {
     return undefined;
@@ -219,7 +221,8 @@ export function readExistingBazarrApiKey(existingYaml: string): string | undefin
     if (typeof masterKey !== "string" || !masterKey.trim()) {
       return undefined;
     }
-    return decryptBazarrFernetSecret(trimmed, masterKey);
+    const decrypted = decryptBazarrFernetSecret(trimmed, masterKey)?.trim();
+    return decrypted ? decrypted : undefined;
   } catch {
     return undefined;
   }
@@ -267,23 +270,51 @@ export function readExistingBazarrFlaskSecret(existingYaml: string): string | un
     if (typeof masterKey !== "string" || !masterKey.trim()) {
       return undefined;
     }
-    return decryptBazarrFernetSecret(rawSecret, masterKey);
+    const decrypted = decryptBazarrFernetSecret(rawSecret, masterKey);
+    return decrypted !== undefined && decrypted.trim().length > 0 ? decrypted : undefined;
   } catch {
     return undefined;
   }
 }
 
+function parseBazarrSessionGenerationNode(node: unknown): bigint | undefined {
+  if (!isScalar(node)) return undefined;
+  const raw = node.value;
+  if (typeof raw === "bigint") return raw >= 0n ? raw : undefined;
+  if (typeof raw === "number") {
+    return Number.isInteger(raw) && raw >= 0 ? BigInt(raw) : undefined;
+  }
+  // Dynaconf 3.2.13's vendored ruamel loader also resolves plain (unquoted)
+  // YAML 1.1 integer forms (`1_000`, `0b1101`, `0o77`, `0x1_0`, `0755`) that
+  // `yaml` v2 leaves as plain strings. Quoted strings are rejected just as
+  // Bazarr+ rejects non-int values.
+  if (typeof raw === "string" && (node.type === Scalar.PLAIN || node.type === undefined)) {
+    const s = raw.startsWith("+") ? raw.slice(1) : raw;
+    if (/^0b[01_]+$/i.test(s)) {
+      const digits = s.slice(2).replace(/_/g, "");
+      return digits.length > 0 ? BigInt(`0b${digits}`) : undefined;
+    }
+    if (/^0o[0-7_]+$/i.test(s)) {
+      const digits = s.slice(2).replace(/_/g, "");
+      return digits.length > 0 ? BigInt(`0o${digits}`) : undefined;
+    }
+    if (/^0x[0-9a-f_]+$/i.test(s)) {
+      const digits = s.slice(2).replace(/_/g, "");
+      return digits.length > 0 ? BigInt(`0x${digits}`) : undefined;
+    }
+    if (/^[0-9][0-9_]*$/.test(s)) {
+      const digits = s.replace(/_/g, "");
+      return digits.length > 0 ? BigInt(digits) : undefined;
+    }
+  }
+  return undefined;
+}
+
 export function readExistingBazarrSessionGeneration(existingYaml: string): bigint | undefined {
   try {
-    const parsed = YAML.parse(existingYaml, { intAsBigInt: true }) as {
-      auth?: { session_generation?: unknown };
-    } | null;
-    const rawGen = parsed?.auth?.session_generation;
-    if (typeof rawGen === "bigint" && rawGen >= 0n) return rawGen;
-    if (typeof rawGen === "number" && Number.isInteger(rawGen) && rawGen >= 0) {
-      return BigInt(rawGen);
-    }
-    return undefined;
+    const doc = YAML.parseDocument(existingYaml, { intAsBigInt: true });
+    if (doc.errors.length > 0 || !isMap(doc.contents)) return undefined;
+    return parseBazarrSessionGenerationNode(doc.getIn(["auth", "session_generation"], true));
   } catch {
     return undefined;
   }
@@ -487,7 +518,7 @@ export function mergeBazarrConfig(
   const prevAuthPassword = getVal("auth", "password");
   const isValidAuthType =
     prevAuthType === "form" || prevAuthType === "basic" || prevAuthType === null;
-  if (mergeOpts.forceAuthType) {
+  if (mergeOpts.forceAuthType !== undefined) {
     outDoc.setIn(["auth", "type"], mergeOpts.forceAuthType);
   } else if (!isValidAuthType) {
     outDoc.setIn(["auth", "type"], "form");
@@ -507,13 +538,8 @@ export function mergeBazarrConfig(
     prevAuthUsername !== getVal("auth", "username") ||
     prevAuthPassword !== getVal("auth", "password");
   if (loginChanged) {
-    const rawGen = getVal("auth", "session_generation");
     const prevGen =
-      typeof rawGen === "bigint" && rawGen >= 0n
-        ? rawGen
-        : typeof rawGen === "number" && Number.isInteger(rawGen) && rawGen >= 0
-          ? BigInt(rawGen)
-          : 0n;
+      parseBazarrSessionGenerationNode(outDoc.getIn(["auth", "session_generation"], true)) ?? 0n;
     const requestedGen =
       typeof opts.sessionGeneration === "bigint" && opts.sessionGeneration >= 0n
         ? opts.sessionGeneration

@@ -2,7 +2,7 @@ import { useState, useEffect } from "react";
 import os from "node:os";
 import { statfsSync } from "node:fs";
 import { resolve } from "node:path";
-import { readAdminCredentials } from "../../state/store.js";
+import { readAdminCredentials, reconcileAdminUsername } from "../../state/store.js";
 import { UnsafePathError } from "../../lib/fs.js";
 import { detectGpus, type GpuInfo } from "../../platform/gpu.js";
 import { resolveRenderVideoGids } from "../../platform/groups.js";
@@ -324,7 +324,9 @@ export function useWizardState(
   );
   const [savedAdminCreds] = useState(() => readExistingAdminCreds(targetInstallDir));
   const [adminUsername, setAdminUsername] = useState(
-    savedAdminCreds?.username ?? existingState?.admin?.username ?? "admin"
+    savedAdminCreds
+      ? reconcileAdminUsername(savedAdminCreds.username, existingState?.admin?.username)
+      : existingState?.admin?.username ?? "admin"
   );
   const [adminPassword, setAdminPassword] = useState(() => {
     // Reuse the password from a prior install/attempt so reconfigure and

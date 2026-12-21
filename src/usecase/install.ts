@@ -381,6 +381,20 @@ export function prepareCaddyAutosaveDir(
   }
 }
 
+function parseSessionGenBigInt(raw: number | string | undefined): bigint {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
+    return BigInt(raw);
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw)) {
+    return BigInt(raw);
+  }
+  return 0n;
+}
+
+function serializeSessionGen(gen: bigint): number | string {
+  return gen <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(gen) : gen.toString();
+}
+
 export async function runInstall(
   rawState: State,
   adminPassword: string,
@@ -672,20 +686,6 @@ export async function runInstall(
     });
   });
 
-function parseSessionGenBigInt(raw: number | string | undefined): bigint {
-  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
-    return BigInt(raw);
-  }
-  if (typeof raw === "string" && /^\d+$/.test(raw)) {
-    return BigInt(raw);
-  }
-  return 0n;
-}
-
-function serializeSessionGen(gen: bigint): number | string {
-  return gen <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(gen) : gen.toString();
-}
-
   // Step 6: Render Caddyfile (atomic no-follow; persist caddy_recreate_pending
   // before replacing an existing Caddyfile so interrupted runs or failed
   // recreations still force-recreate caddy on the next run to mount the new inode).
@@ -898,6 +898,18 @@ function serializeSessionGen(gen: bigint): number | string {
             `before re-running: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
         );
       }
+      if (
+        bazarrRestartPending &&
+        bazarrRestartExpectedAuthType === null &&
+        prevDiskAuthType !== undefined &&
+        prevDiskAuthType !== null
+      ) {
+        throw new Error(
+          `Bazarr+ config.yaml has auth.type: ${JSON.stringify(prevDiskAuthType)} while bazarr_restart_pending expects auth.type: null. ` +
+            `To keep authentication enabled, update "bazarr_restart_expected_auth_type" to ${JSON.stringify(prevDiskAuthType)} in ${join(installDir, "state.json")}; ` +
+            `otherwise set auth.type: null in ${bazarrConfigPath} before re-running: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+        );
+      }
       // Persist admin.txt, reserve the next bazarr_session_generation durably,
       // AND persist bazarr_restart_pending BEFORE rewriting Bazarr config.yaml
       // so a failure anywhere between Step 7 and Step 8b can never leave
@@ -940,11 +952,13 @@ function serializeSessionGen(gen: bigint): number | string {
           ? bazarrRestartExpectedAuthType
           : undefined;
       if (forceAuthTypeOnResume !== undefined) {
+        const diskSummary =
+          existingBazarrYaml === undefined
+            ? "missing or empty config.yaml"
+            : `on-disk auth.type ${prevDiskAuthType === undefined ? "(missing/invalid)" : JSON.stringify(prevDiskAuthType)}`;
         log.warn(
           "bazarr-config",
-          `restoring pending expected auth.type "${forceAuthTypeOnResume}" over on-disk ${
-            prevDiskAuthType === undefined ? "missing/invalid" : JSON.stringify(prevDiskAuthType)
-          } auth.type during resume`,
+          `restoring pending expected auth.type ${JSON.stringify(forceAuthTypeOnResume)} over ${diskSummary}`,
         );
       }
       const expectedAuthTypeForWrite: "form" | "basic" | null =
@@ -1364,7 +1378,7 @@ function serializeSessionGen(gen: bigint): number | string {
               state.pgid,
               {
                 ...lastBazarrMergeOpts,
-                ...(writtenBazarrAuthType === "form" || writtenBazarrAuthType === "basic"
+                ...(writtenBazarrAuthType !== undefined
                   ? { forceAuthType: writtenBazarrAuthType }
                   : {}),
               },

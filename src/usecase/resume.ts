@@ -1,4 +1,4 @@
-import { readStateOrExplain, readAdminCredentials } from "../state/store.js";
+import { readStateOrExplain, readAdminCredentials, reconcileAdminUsername } from "../state/store.js";
 import { shellQuote } from "../lib/shell.js";
 import { runInstall, type InstallResult, type StepUpdate } from "./install.js";
 import { VERSION } from "../version.js";
@@ -54,7 +54,10 @@ export async function runResume(
       // prior reconfigure crashed after committing admin.txt and before updating
       // state.json, adopt admin.txt's username so resume never pairs the new
       // password with the old username or reverts the rename.
-      admin: { ...state.admin, username: creds.username },
+      admin: {
+        ...state.admin,
+        username: reconcileAdminUsername(creds.username, state.admin.username),
+      },
       install_dir: installDir,
       installer_version: VERSION,
     },

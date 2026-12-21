@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { createCipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import YAML from "yaml";
 import { renderServarrConfig } from "../../src/renderer/servarr-config";
@@ -500,6 +501,69 @@ describe("bazarr config.yaml", () => {
     expect(nullFresh).toContain("type: null");
     expect(nullFresh).not.toContain('username: "admin"');
     expect(nullFresh).toContain("session_generation: 5");
+
+    // Dynaconf/YAML 1.1 plain integer forms (`1_000`, `0b1101`, `0o77`, `0x1_0`, `0755`)
+    // parse without regressing session_generation, while quoted strings are ignored.
+    expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 1_000\n")).toBe(1000n);
+    expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 0b1101\n")).toBe(13n);
+    expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 0o77\n")).toBe(63n);
+    expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 0x1_0\n")).toBe(16n);
+    expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 0o755\n")).toBe(493n);
+    expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 0755\n")).toBe(755n);
+    expect(readExistingBazarrSessionGeneration('auth:\n  session_generation: "1_000"\n')).toBeUndefined();
+    expect(
+      mergeBazarrConfig(
+        "auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: 1_000\n",
+        opts,
+        { syncCredentials: true },
+      ),
+    ).toContain("session_generation: 1001");
+    expect(
+      mergeBazarrConfig(
+        "auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: 0b1101\n",
+        opts,
+        { syncCredentials: true },
+      ),
+    ).toContain("session_generation: 14");
+
+    // Fernet-encrypted legacy username with leading/trailing spaces preserves whitespace verbatim.
+    const encryptFernet = (plaintext: string, masterKey: string): string => {
+      const derived = createHash("sha256").update(masterKey, "utf-8").digest();
+      const signingKey = derived.subarray(0, 16);
+      const encryptionKey = derived.subarray(16, 32);
+      const iv = randomBytes(16);
+      const cipher = createCipheriv("aes-128-cbc", encryptionKey, iv);
+      const ciphertext = Buffer.concat([cipher.update(plaintext, "utf-8"), cipher.final()]);
+      const ts = Buffer.alloc(8);
+      ts.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 1000)));
+      const payload = Buffer.concat([Buffer.from([0x80]), ts, iv, ciphertext]);
+      const mac = createHmac("sha256", signingKey).update(payload).digest();
+      return (
+        "enc:v1:" +
+        Buffer.concat([payload, mac])
+          .toString("base64")
+          .replace(/\+/g, "-")
+          .replace(/\//g, "_")
+      );
+    };
+    const mk = "test-master-key-whitespace-check";
+    const paddedHash = bazarrPbkdf2Hash("  Spaced Pass!  ");
+    const encUserYaml = [
+      "auth:",
+      "  type: form",
+      `  username: "${encryptFernet("  legacy user  ", mk)}"`,
+      `  password: "${encryptFernet(paddedHash, mk)}"`,
+      "general:",
+      `  secrets_encryption_key: "${mk}"`,
+      "",
+    ].join("\n");
+    expect(bazarrConfigMatchesPasswordHash(encUserYaml, paddedHash, "form", "  legacy user  ")).toBe(true);
+    expect(bazarrConfigMatchesPasswordHash(encUserYaml, paddedHash, "form", "legacy user")).toBe(false);
+    expect(bazarrConfigMatchesAdminPassword(encUserYaml, "  Spaced Pass!  ", "  legacy user  ", "form")).toBe(true);
+    expect(bazarrConfigMatchesAdminPassword(encUserYaml, "  Spaced Pass!  ", "legacy user", "form")).toBe(false);
+    expect(
+      mergeBazarrConfig("auth:\n  type: basic\n", opts, { forceAuthType: null }),
+    ).toContain("type: null");
 
     // bazarrConfigMatchesPasswordHash and bazarrConfigMatchesAdminPassword enforce
     // exact 64-hex PBKDF2 digests, expectedAuthType, and expectedUsername (failing

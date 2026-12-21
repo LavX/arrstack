@@ -6,7 +6,12 @@ import {
   rmSync,
 } from "node:fs";
 import { join } from "node:path";
-import { readStateOrExplain, writeState, readAdminCredentials } from "../state/store.js";
+import {
+  readStateOrExplain,
+  writeState,
+  readAdminCredentials,
+  reconcileAdminUsername,
+} from "../state/store.js";
 import { reconcileServices } from "../state/reconcile.js";
 import { exec } from "../lib/exec.js";
 import {
@@ -214,12 +219,15 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
           );
         }
         const preDeployAdminCreds = readAdminCredentials(installDir);
+        const expectedPreDeployUser = preDeployAdminCreds
+          ? reconcileAdminUsername(preDeployAdminCreds.username, state.admin.username)
+          : undefined;
         if (
           !preDeployAdminCreds ||
           !bazarrConfigMatchesAdminPassword(
             bazarrYaml,
             preDeployAdminCreds.password,
-            preDeployAdminCreds.username,
+            expectedPreDeployUser,
             state.bazarr_restart_expected_auth_type,
           )
         ) {
@@ -509,6 +517,9 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
           stateNeedsWrite = false;
         }
         const adminCreds = readAdminCredentials(installDir);
+        const expectedAdminUser = adminCreds
+          ? reconcileAdminUsername(adminCreds.username, activeState.admin.username)
+          : undefined;
         const currentBazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
         if (
           !adminCreds ||
@@ -516,7 +527,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
           !bazarrConfigMatchesAdminPassword(
             currentBazarrYaml,
             adminCreds.password,
-            adminCreds.username,
+            expectedAdminUser,
             activeState.bazarr_restart_expected_auth_type,
           )
         ) {
@@ -547,7 +558,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
             !bazarrConfigMatchesAdminPassword(
               postRestartBazarrYaml,
               adminCreds.password,
-              adminCreds.username,
+              expectedAdminUser,
               activeState.bazarr_restart_expected_auth_type,
             )
           ) {

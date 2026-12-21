@@ -2966,6 +2966,46 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           execFn: okInstallExec,
         });
         expect(readFileSync(join(rnCfgDir, "config.yaml"), "utf-8")).toContain("type: basic");
+        expect(readFileSync(join(renameDir, "install.log"), "utf-8")).toContain(
+          'restoring pending expected auth.type \\"basic\\" over on-disk auth.type \\"form\\"',
+        );
+        expect(readState(renameDir)?.bazarr_restart_pending).toBeUndefined();
+        expect(readState(renameDir)?.bazarr_restart_expected_auth_type).toBeUndefined();
+
+        // Explicit bazarr_restart_expected_auth_type: null with a conflicting existing config.yaml
+        // (`type: basic`) MUST fail closed BEFORE modifying admin.txt or config.yaml.
+        writeState(renameDir, {
+          ...readState(renameDir)!,
+          bazarr_restart_pending: true,
+          bazarr_restart_expected_auth_type: null,
+        });
+        await expect(
+          runInstall(readState(renameDir)!, "ShouldNotOverwriteOnNullConflict!", () => {}, {
+            getHostIpFn: async () => "127.0.0.1",
+            waitForHealthFn: async () => {},
+            execFn: okInstallExec,
+          }),
+        ).rejects.toThrow(/expects auth\.type: null/i);
+        expect(readAdminCredentials(renameDir)?.password).toBe("  Spaced Pass!  ");
+        expect(readFileSync(join(rnCfgDir, "config.yaml"), "utf-8")).toContain("type: basic");
+        expect(readState(renameDir)?.bazarr_restart_pending).toBe(true);
+        expect(readState(renameDir)?.bazarr_restart_expected_auth_type).toBeNull();
+
+        // Missing config.yaml while bazarr_restart_pending + explicit expected `null` is set
+        // recreates config.yaml with `type: null` (no username/password), passes Step 7 & Step 10
+        // checks, and clears both markers.
+        rmSync(join(rnCfgDir, "config.yaml"));
+        await runInstall(readState(renameDir)!, resumedCreds.password, () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: okInstallExec,
+        });
+        const recreatedNullYaml = readFileSync(join(rnCfgDir, "config.yaml"), "utf-8");
+        expect(recreatedNullYaml).toContain("type: null");
+        expect(recreatedNullYaml).not.toContain('username: "bob"');
         expect(readState(renameDir)?.bazarr_restart_pending).toBeUndefined();
         expect(readState(renameDir)?.bazarr_restart_expected_auth_type).toBeUndefined();
 

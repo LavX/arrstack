@@ -148,6 +148,27 @@ export function readAdminCredentials(installDir: string): AdminCredentials | nul
 }
 
 /**
+ * Reconcile an `admin.txt` username against a persisted `state.json` username.
+ * Preserves intentional leading/trailing spaces on legacy usernames (when they
+ * already match `state.json`) and genuine interrupted renames, while forgiving
+ * stray edge whitespace or tabs introduced by hand-editing `admin.txt` when
+ * the trimmed value matches `state.json`.
+ */
+export function reconcileAdminUsername(
+  credsUsername: string,
+  stateUsername?: string,
+): string {
+  if (
+    stateUsername !== undefined &&
+    credsUsername !== stateUsername &&
+    credsUsername.trim() === stateUsername
+  ) {
+    return stateUsername;
+  }
+  return credsUsername;
+}
+
+/**
  * Atomically write admin.txt (mode 0600) pinned to `installDir` without
  * following symlinks, tightening permissions even when replacing an existing file.
  */

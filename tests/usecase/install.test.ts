@@ -1,5 +1,5 @@
 import { describe, test, expect, afterEach } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, statSync, symlinkSync, existsSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, statSync, symlinkSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -2900,6 +2900,43 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         expect(existsSync(join(badKeyDir, "install.log"))).toBe(false);
         expect(existsSync(join(badKeyDir, ".env"))).toBe(false);
         expect(readState(badKeyDir)?.install_in_progress).toBeUndefined();
+
+        // Unreadable existing Bazarr config.yaml (EACCES) also aborts runInstall in preflight
+        // BEFORE creating install.log, mutating .env/compose/state, or invoking Docker.
+        if (process.getuid?.() !== 0) {
+          const unreadableDir = mkdtempSync(join(tmpdir(), "arrstack-unreadable-preflight-"));
+          const unreadableStorage = mkdtempSync(join(tmpdir(), "arrstack-unreadable-storage-"));
+          dirsToClean.push(unreadableDir, unreadableStorage);
+          const urCfgDir = join(unreadableDir, "config", "bazarr", "config");
+          mkdirSync(urCfgDir, { recursive: true });
+          const urCfgPath = join(urCfgDir, "config.yaml");
+          writeFileSync(urCfgPath, "auth:\n  type: form\n  apikey: valid-key\n");
+          writeState(unreadableDir, {
+            ...baseState,
+            install_dir: unreadableDir,
+            storage_root: unreadableStorage,
+            services_enabled: ["bazarr"],
+            install_completed_at: "2026-12-19T00:00:00.000Z",
+          });
+          chmodSync(urCfgPath, 0o000);
+          let urDockerCalls = 0;
+          try {
+            await expect(
+              runInstall(readState(unreadableDir)!, "AdminPass123!", () => {}, {
+                execFn: async () => {
+                  urDockerCalls += 1;
+                  return { ok: true, code: 0, stdout: "", stderr: "" };
+                },
+              }),
+            ).rejects.toThrow(/Cannot read Bazarr configuration.*sudo chown/i);
+          } finally {
+            chmodSync(urCfgPath, 0o600);
+          }
+          expect(urDockerCalls).toBe(0);
+          expect(existsSync(join(unreadableDir, "install.log"))).toBe(false);
+          expect(existsSync(join(unreadableDir, ".env"))).toBe(false);
+          expect(readState(unreadableDir)?.install_in_progress).toBeUndefined();
+        }
       }
     } finally {
       globalThis.fetch = origFetch;

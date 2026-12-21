@@ -11,6 +11,7 @@ import {
   readExistingBazarrFlaskSecret,
   readExistingBazarrSessionGeneration,
   validateBazarrAuthConfig,
+  validateExistingBazarrApiKeyForHttp,
   bazarrConfigMatchesPasswordHash,
   bazarrConfigMatchesAdminPassword,
 } from "../../src/renderer/bazarr-config";
@@ -828,6 +829,63 @@ describe("bazarr config.yaml", () => {
     expect(parsedSplicedScopeSec.sonarr.base_url).toBe("S");
     expect(parsedSplicedScopeSec.sonarr.extra).toBe("X");
 
+    // Reused anchor names between source and merge consumer, inside a merge value,
+    // or between an aliased section source and consumer keep every inner alias bound
+    // to its original source-position anchor without creating alias cycles.
+    const redefinedBetweenMergeYaml = [
+      "first: &k original",
+      "defaults: &d { apikey: *k }",
+      "other: &k replacement",
+      "auth: { <<: *d, type: form }",
+      "",
+    ].join("\n");
+    const parsedRedefinedBetweenMerge = YAML.parse(
+      mergeBazarrConfig(redefinedBetweenMergeYaml, opts, { syncCredentials: true }),
+      { merge: true },
+    );
+    expect(parsedRedefinedBetweenMerge.auth.apikey).toBe("original");
+    expect(parsedRedefinedBetweenMerge.other).toBe("replacement");
+
+    const redefinedInsideSectionMergeYaml = [
+      "auth: {type: form, apikey: inside-sec-k}",
+      "sonarr: {<<: {base_url: &p /sonarr, ip: *p, extra: &p other}}",
+      "",
+    ].join("\n");
+    const parsedRedefinedInsideSec = YAML.parse(
+      mergeBazarrConfig(redefinedInsideSectionMergeYaml, opts, { syncCredentials: true }),
+      { merge: true },
+    );
+    expect(parsedRedefinedInsideSec.sonarr.ip).toBe("/sonarr");
+    expect(parsedRedefinedInsideSec.sonarr.extra).toBe("other");
+
+    const redefinedInsideRootMergeYaml = [
+      "auth: {type: form, apikey: inside-root-k}",
+      "<<: {sonarr: {ip: &h remote, apikey: sk}, radarr: {ip: *h, apikey: rk}, x: &h later}",
+      "",
+    ].join("\n");
+    const parsedRedefinedInsideRoot = YAML.parse(
+      mergeBazarrConfig(redefinedInsideRootMergeYaml, opts, { syncCredentials: true }),
+      { merge: true },
+    );
+    expect(parsedRedefinedInsideRoot.sonarr.ip).toBe("remote");
+    expect(parsedRedefinedInsideRoot.radarr.ip).toBe("remote");
+    expect(parsedRedefinedInsideRoot.x).toBe("later");
+
+    const redefinedAliasedSectionYaml = [
+      "auth: {type: form, apikey: alias-sec-k}",
+      "h0: &h ONE",
+      "base: &b {ip: *h}",
+      "z: &h TWO",
+      "sonarr: *b",
+      "",
+    ].join("\n");
+    const parsedRedefinedAliasedSec = YAML.parse(
+      mergeBazarrConfig(redefinedAliasedSectionYaml, opts, { syncCredentials: true }),
+      { merge: true },
+    );
+    expect(parsedRedefinedAliasedSec.sonarr.ip).toBe("ONE");
+    expect(parsedRedefinedAliasedSec.z).toBe("TWO");
+
     // Anchored scalar values (`sonarr: { ip: &host "", apikey: &key "" }` aliased by `radarr`)
     // rescue dependent aliases before replacing so Sonarr values never leak into Radarr.
     const anchoredScalarSiblingYaml = [
@@ -853,6 +911,24 @@ describe("bazarr config.yaml", () => {
     expect(isHttpHeaderSafeBazarrApiKey("a東b")).toBe(false);
     expect(isHttpHeaderSafeBazarrApiKey("ключ")).toBe(false);
     expect(isHttpHeaderSafeBazarrApiKey("abc\u00a0")).toBe(false);
+
+    // validateExistingBazarrApiKeyForHttp distinguishes absent/null/undecryptable keys
+    // from whitespace-only, non-string, padded, control, or non-ASCII existing keys.
+    expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n").ok).toBe(true);
+    expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: null\n").ok).toBe(true);
+    expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: valid-key-123\n").ok).toBe(true);
+    expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: enc:v1:undecryptable\n").ok).toBe(true);
+    for (const badYaml of [
+      'auth:\n  type: form\n  apikey: ""\n',
+      'auth:\n  type: form\n  apikey: "   "\n',
+      'auth:\n  type: form\n  apikey: "\u00a0"\n',
+      'auth:\n  type: form\n  apikey: "  padded  "\n',
+      'auth:\n  type: form\n  apikey: "a東b"\n',
+      "auth:\n  type: form\n  apikey: !!int 123\n",
+      "auth:\n  type: form\n  apikey: !!bool true\n",
+    ]) {
+      expect(validateExistingBazarrApiKeyForHttp(badYaml).ok).toBe(false);
+    }
 
     // Port validation enforces Bazarr+'s 1..65535 integer range (preserving `9_999`, replacing `65536`),
     // and whitespace-only credentials are replaced even when syncCredentials is false.
@@ -937,6 +1013,16 @@ describe("bazarr config.yaml", () => {
     expect(bazarrConfigMatchesPasswordHash(encUserYaml, paddedHash, "form", "  legacy user  ")).toBe(true);
     expect(bazarrConfigMatchesPasswordHash(encUserYaml, paddedHash, "form", "legacy user")).toBe(false);
     expect(bazarrConfigMatchesAdminPassword(encUserYaml, "  Spaced Pass!  ", "  legacy user  ", "form")).toBe(true);
+    expect(
+      validateExistingBazarrApiKeyForHttp(
+        `auth:\n  type: form\n  apikey: "${encryptFernet("   ", mk)}"\ngeneral:\n  secrets_encryption_key: "${mk}"\n`,
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateExistingBazarrApiKeyForHttp(
+        `auth:\n  type: form\n  apikey: "${encryptFernet("valid-fernet-key-123", mk)}"\ngeneral:\n  secrets_encryption_key: "${mk}"\n`,
+      ).ok,
+    ).toBe(true);
     expect(bazarrConfigMatchesAdminPassword(encUserYaml, "  Spaced Pass!  ", "legacy user", "form")).toBe(false);
     // mergeBazarrConfig refuses to downgrade an enabled auth.type to null even on a TOCTOU race.
     expect(() =>

@@ -2038,40 +2038,45 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
   );
   expect(readState(clobberDir)?.bazarr_restart_pending).toBe(true);
 
-  // 5. Padded HTTP-header-incompatible auth.apikey in config.yaml aborts BEFORE any Docker calls
-  // with an actionable rotation diagnostic, leaving config.yaml untouched.
-  const paddedKeyDir = makeInstallDir(true, false);
-  seedBazarrConfig(
-    paddedKeyDir,
+  // 5. Padded, whitespace-only, NBSP, or non-string HTTP-header-incompatible auth.apikey in
+  // config.yaml aborts BEFORE any Docker calls with an actionable rotation diagnostic,
+  // leaving config.yaml untouched.
+  for (const invalidApiKeyYaml of [
     'auth:\n  type: form\n  apikey: "  padded-key  "\n',
-  );
-  writeState(paddedKeyDir, {
-    ...VALID_STATE,
-    install_dir: paddedKeyDir,
-    services_enabled: ["bazarr", "flaresolverr"],
-    api_keys: { bazarr: "  padded-key  " },
-    install_completed_at: "2026-12-19T00:00:00.000Z",
-  });
-  let paddedKeyDockerCalls = 0;
-  const { deps: paddedKeyDeps } = makeDeps({
-    captureImages: async () => {
-      paddedKeyDockerCalls += 1;
-      return new Map();
-    },
-    runStreaming: async () => {
-      paddedKeyDockerCalls += 1;
-      return { ok: true, code: 0 };
-    },
-    execFn: async () => {
-      paddedKeyDockerCalls += 1;
-      return { ok: true, code: 0, stdout: "", stderr: "" };
-    },
-  });
-  await expect(silently(() => runUpdate(paddedKeyDir, paddedKeyDeps))).rejects.toThrow(
-    /X-API-KEY HTTP header.*32-character hex/i,
-  );
-  expect(paddedKeyDockerCalls).toBe(0);
-  expect(
-    readFileSync(join(paddedKeyDir, "config", "bazarr", "config", "config.yaml"), "utf-8"),
-  ).toContain('"  padded-key  "');
+    'auth:\n  type: form\n  apikey: "   "\n',
+    'auth:\n  type: form\n  apikey: "\u00a0"\n',
+    "auth:\n  type: form\n  apikey: !!int 123\n",
+  ]) {
+    const paddedKeyDir = makeInstallDir(true, false);
+    seedBazarrConfig(paddedKeyDir, invalidApiKeyYaml);
+    writeState(paddedKeyDir, {
+      ...VALID_STATE,
+      install_dir: paddedKeyDir,
+      services_enabled: ["bazarr", "flaresolverr"],
+      api_keys: { bazarr: "stored-key" },
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    let paddedKeyDockerCalls = 0;
+    const { deps: paddedKeyDeps } = makeDeps({
+      captureImages: async () => {
+        paddedKeyDockerCalls += 1;
+        return new Map();
+      },
+      runStreaming: async () => {
+        paddedKeyDockerCalls += 1;
+        return { ok: true, code: 0 };
+      },
+      execFn: async () => {
+        paddedKeyDockerCalls += 1;
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await expect(silently(() => runUpdate(paddedKeyDir, paddedKeyDeps))).rejects.toThrow(
+      /X-API-KEY HTTP header.*32-character hex/i,
+    );
+    expect(paddedKeyDockerCalls).toBe(0);
+    expect(
+      readFileSync(join(paddedKeyDir, "config", "bazarr", "config", "config.yaml"), "utf-8"),
+    ).toBe(invalidApiKeyYaml);
+  }
 });

@@ -475,8 +475,13 @@ export async function runInstall(
       let preflightBazarrRaw: string | null = null;
       try {
         preflightBazarrRaw = readRegularFileNoFollow(installDir, preflightBazarrPath);
-      } catch (err) {
+      } catch (err: any) {
         if (err instanceof UnsafePathError) throw err;
+        throw new Error(
+          `Cannot read Bazarr configuration at ${preflightBazarrPath} (${err?.message ?? err}). ` +
+            `Fix ownership to match PUID:PGID (for example: sudo chown ${state.puid}:${state.pgid} ${shellQuote(preflightBazarrPath)}) ` +
+            `and re-run as that user.`,
+        );
       }
       if (preflightBazarrRaw !== null && !isEmptyBazarrYaml(preflightBazarrRaw)) {
         const preflightKey = readExistingBazarrApiKey(preflightBazarrRaw);

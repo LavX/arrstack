@@ -30,10 +30,10 @@ import { renderCaddyfile } from "../renderer/caddy.js";
 import { renderCompose } from "../renderer/compose.js";
 import {
   bazarrConfigMatchesAdminPassword,
-  isHttpHeaderSafeBazarrApiKey,
   readExistingBazarrApiKey,
   readExistingBazarrAuthType,
   validateBazarrAuthConfig,
+  validateExistingBazarrApiKeyForHttp,
 } from "../renderer/bazarr-config.js";
 import { resolveVpnWireguardKey } from "../wiring/nordvpn.js";
 import {
@@ -237,13 +237,14 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
           );
         }
       }
-      preDeployBazarrApiKey = readExistingBazarrApiKey(bazarrYaml);
-      if (preDeployBazarrApiKey && !isHttpHeaderSafeBazarrApiKey(preDeployBazarrApiKey)) {
+      const apiKeyCheck = validateExistingBazarrApiKeyForHttp(bazarrYaml);
+      if (!apiKeyCheck.ok) {
         throw new Error(
-          `Bazarr+ auth.apikey in ${bazarrConfigPath} contains whitespace, control, or non-ASCII characters that cannot be sent reliably in an X-API-KEY HTTP header. ` +
+          `Bazarr+ auth.apikey in ${bazarrConfigPath} is invalid (${apiKeyCheck.reason}) and cannot be sent reliably in an X-API-KEY HTTP header. ` +
             `While Bazarr+ is stopped, replace auth.apikey in ${bazarrConfigPath} with a new 32-character hex value (for example: openssl rand -hex 16), then re-run.`,
         );
       }
+      preDeployBazarrApiKey = readExistingBazarrApiKey(bazarrYaml);
     }
 
     const prevCompose = readRegularFileNoFollow(installDir, composeFile);

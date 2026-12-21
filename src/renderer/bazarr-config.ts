@@ -2,13 +2,15 @@ import { createDecipheriv, createHash, createHmac, timingSafeEqual } from "node:
 import YAML, {
   Pair,
   Scalar,
+  YAMLMap,
+  YAMLSeq,
   isAlias,
   isMap,
+  isPair,
   isScalar,
   isSeq,
   visit,
   type ScalarTag,
-  type YAMLMap,
 } from "yaml";
 import { verifyBazarrPbkdf2Hash } from "../auth/hash.js";
 import { renderFile } from "./engine.js";
@@ -256,6 +258,57 @@ export function isHttpHeaderSafeBazarrApiKey(value: string): boolean {
   }
 }
 
+// Validate that any existing auth.apikey in config.yaml (plaintext or
+// Fernet-decrypted) is HTTP-header-safe for X-API-KEY. Used by `update`
+// pre-deploy (which does not rewrite or repair blank/non-string keys in
+// config.yaml). Missing/null keys and undecryptable ciphertexts pass so
+// normal bootstrap or encrypted-key recovery handles them.
+export function validateExistingBazarrApiKeyForHttp(
+  existingYaml: string,
+): { ok: true } | { ok: false; reason: string } {
+  try {
+    const parsed = YAML.parse(existingYaml, { merge: true }) as {
+      auth?: { apikey?: unknown };
+      general?: { secrets_encryption_key?: unknown };
+    } | null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: true };
+    }
+    const rawKey = parsed.auth?.apikey;
+    if (rawKey === undefined || rawKey === null) {
+      return { ok: true };
+    }
+    if (typeof rawKey !== "string") {
+      return { ok: false, reason: "auth.apikey is not a string" };
+    }
+    if (!isEncryptedBazarrSecret(rawKey)) {
+      if (!isHttpHeaderSafeBazarrApiKey(rawKey)) {
+        return {
+          ok: false,
+          reason:
+            "auth.apikey is empty or contains whitespace, control, or non-ASCII characters",
+        };
+      }
+      return { ok: true };
+    }
+    const masterKey = parsed.general?.secrets_encryption_key;
+    if (typeof masterKey !== "string" || !masterKey.trim()) {
+      return { ok: true };
+    }
+    const decrypted = decryptBazarrFernetSecret(rawKey, masterKey);
+    if (decrypted !== undefined && !isHttpHeaderSafeBazarrApiKey(decrypted)) {
+      return {
+        ok: false,
+        reason:
+          "decrypted auth.apikey contains whitespace, control, or non-ASCII characters",
+      };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: true };
+  }
+}
+
 export function hasEncryptedBazarrApiKey(existingYaml: string): boolean {
   try {
     const parsed = YAML.parse(existingYaml, { merge: true }) as { auth?: { apikey?: unknown } } | null;
@@ -321,15 +374,83 @@ function isYamlMergeKey(key: unknown): boolean {
   return key.value === "<<" && (key.type === Scalar.PLAIN || key.type === undefined);
 }
 
-function stripAnchorsRecursive(node: unknown): void {
-  if (!node || typeof node !== "object") return;
-  visit(node as any, {
-    Node(_key, n) {
-      if (n && typeof n === "object" && "anchor" in n) {
-        (n as { anchor?: string }).anchor = undefined;
-      }
-    },
-  });
+function getYamlKeyValue(doc: YAML.Document, key: unknown): unknown {
+  const resolved = resolveYamlNode(doc, key);
+  return isScalar(resolved) ? resolved.value : resolved;
+}
+
+// Deep-clone a YAML AST node while resolving every inner `Alias` at its exact
+// original position in `doc` and stripping all anchors on cloned nodes. Because
+// `alias.resolve(doc)` runs on the original attached `Alias` node before the
+// clone is inserted elsewhere, reused anchor names elsewhere in the document
+// can never hijack relocated pairs, rescued aliases, or materialized sections,
+// and no new alias cycles can be introduced.
+function cloneMaterialized(
+  doc: YAML.Document,
+  node: unknown,
+  active = new Set<unknown>(),
+): any {
+  if (isAlias(node)) {
+    const resolved = node.resolve(doc);
+    if (!resolved) {
+      return node.clone();
+    }
+    if (active.has(node) || active.has(resolved)) {
+      if (isMap(resolved)) return new YAMLMap(resolved.schema);
+      if (isSeq(resolved)) return new YAMLSeq(resolved.schema);
+      return new Scalar(null);
+    }
+    active.add(node);
+    try {
+      return cloneMaterialized(doc, resolved, active);
+    } finally {
+      active.delete(node);
+    }
+  }
+  if (isPair(node)) {
+    return new Pair(
+      cloneMaterialized(doc, node.key, active),
+      cloneMaterialized(doc, node.value, active),
+    );
+  }
+  if (isMap(node)) {
+    if (active.has(node)) return new YAMLMap(node.schema);
+    active.add(node);
+    try {
+      const cloned = Object.create(
+        Object.getPrototypeOf(node),
+        Object.getOwnPropertyDescriptors(node),
+      ) as typeof node;
+      cloned.anchor = undefined;
+      if (node.range) cloned.range = [...node.range];
+      cloned.items = node.items.map((item) => cloneMaterialized(doc, item, active));
+      return cloned;
+    } finally {
+      active.delete(node);
+    }
+  }
+  if (isSeq(node)) {
+    if (active.has(node)) return new YAMLSeq(node.schema);
+    active.add(node);
+    try {
+      const cloned = Object.create(
+        Object.getPrototypeOf(node),
+        Object.getOwnPropertyDescriptors(node),
+      ) as typeof node;
+      cloned.anchor = undefined;
+      if (node.range) cloned.range = [...node.range];
+      cloned.items = node.items.map((item) => cloneMaterialized(doc, item, active));
+      return cloned;
+    } finally {
+      active.delete(node);
+    }
+  }
+  if (isScalar(node)) {
+    const cloned = node.clone() as Scalar;
+    cloned.anchor = undefined;
+    return cloned;
+  }
+  return node;
 }
 
 // Look up a key in a YAMLMap, following YAML 1.1 `<<` merge keys (single alias
@@ -370,29 +491,38 @@ function rescueAliasesToNodes(
   skipNode?: unknown,
 ): void {
   if (targetNodes.size === 0) return;
-  for (let pass = 0; pass < 8; pass += 1) {
-    let replacedAny = false;
-    visit(doc, {
-      Pair(_key, pair) {
-        if (skipNode !== undefined && pair === skipNode) return visit.SKIP;
+  const replacements: Array<{ parent: unknown; key: unknown; replacement: any }> = [];
+  visit(doc, {
+    Pair(_key, pair) {
+      if (skipNode !== undefined && pair === skipNode) return visit.SKIP;
+      return undefined;
+    },
+    Node(_key, node) {
+      if (skipNode !== undefined && node === skipNode) return visit.SKIP;
+      return undefined;
+    },
+    Alias(key, alias, path) {
+      const resolved = alias.resolve(doc);
+      if (!resolved || !targetNodes.has(resolved)) {
         return undefined;
-      },
-      Node(_key, node) {
-        if (skipNode !== undefined && node === skipNode) return visit.SKIP;
-        return undefined;
-      },
-      Alias(_key, alias) {
-        const resolved = alias.resolve(doc);
-        if (!resolved || !targetNodes.has(resolved) || typeof resolved.clone !== "function") {
-          return undefined;
-        }
-        const cloned = resolved.clone();
-        stripAnchorsRecursive(cloned);
-        replacedAny = true;
-        return cloned as any;
-      },
-    });
-    if (!replacedAny) break;
+      }
+      replacements.push({
+        parent: path[path.length - 1],
+        key,
+        replacement: cloneMaterialized(doc, resolved),
+      });
+      return undefined;
+    },
+  });
+  for (const { parent, key, replacement } of replacements) {
+    if (isPair(parent)) {
+      if (key === "key") parent.key = replacement;
+      else parent.value = replacement;
+    } else if (isSeq(parent) && typeof key === "number") {
+      parent.items[key] = replacement;
+    } else if (parent === doc) {
+      doc.contents = replacement;
+    }
   }
 }
 
@@ -429,8 +559,7 @@ function expandMergeKeysInMap(
   const existingKeys = new Set<unknown>();
   for (const pair of map.items) {
     if (isYamlMergeKey(pair.key)) continue;
-    const k = isScalar(pair.key) ? pair.key.value : pair.key;
-    existingKeys.add(k);
+    existingKeys.add(getYamlKeyValue(doc, pair.key));
   }
 
   const collectMergedPairs = (src: YAMLMap, seen: Set<unknown>): Pair[] => {
@@ -455,10 +584,10 @@ function expandMergeKeysInMap(
     return collected;
   };
 
-  // Process each `<<` merge pair at its exact original index in `map.items` so
-  // spliced cloned pairs stay in their original anchor scope BEFORE any later
-  // redefinition of the same anchor name (`other: &arr`), then rescue aliases
-  // to the removed merge pair's inline anchors by exact node identity.
+  // Process each `<<` merge pair at its exact original index in `map.items`,
+  // materializing inner aliases against their original source scope in `doc`
+  // before splicing, then rescuing any external aliases to removed inline
+  // anchors by exact node identity.
   for (let i = 0; i < map.items.length; i += 1) {
     const mergePair = map.items[i];
     if (!isYamlMergeKey(mergePair.key)) continue;
@@ -468,19 +597,16 @@ function expandMergeKeysInMap(
     for (const target of targets) {
       if (!isMap(target)) continue;
       for (const pair of collectMergedPairs(target, new Set(visited))) {
-        const k = isScalar(pair.key) ? pair.key.value : pair.key;
+        const k = getYamlKeyValue(doc, pair.key);
         if (existingKeys.has(k)) continue;
         existingKeys.add(k);
-        const clonedPair = pair.clone();
-        stripAnchorsRecursive(clonedPair.key);
-        stripAnchorsRecursive(clonedPair.value);
-        toAdd.push(clonedPair);
+        toAdd.push(cloneMaterialized(doc, pair) as Pair);
       }
     }
     if (toAdd.length > 0) {
       map.items.splice(i + 1, 0, ...toAdd);
     }
-    const removedAnchors = collectAnchoredNodes(mergePair.value);
+    const removedAnchors = collectAnchoredNodes(mergePair);
     rescueAliasesToNodes(doc, removedAnchors, mergePair);
     map.items.splice(i, 1);
     i += toAdd.length - 1;
@@ -720,9 +846,8 @@ export function mergeBazarrConfig(
     if (isAlias(existing)) {
       const resolved = resolveYamlNode(outDoc, existing);
       if (isMap(resolved)) {
-        const cloned = resolved.clone();
+        const cloned = cloneMaterialized(outDoc, resolved);
         if (isMap(cloned)) {
-          stripAnchorsRecursive(cloned);
           expandMergeKeysInMap(outDoc, cloned);
           outDoc.set(name, cloned);
           return;

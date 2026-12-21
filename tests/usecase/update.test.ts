@@ -1916,6 +1916,92 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
     globalThis.fetch = origFetch;
   }
 
+  // 3b. Hand-edited admin.txt with trailing space on username reconciles cleanly in BOTH
+  // runUpdate's pending credential check and the Provider Hub password-confirmation request.
+  const handEditedDir = makeInstallDir(true, false);
+  writeFileSync(
+    join(handEditedDir, "admin.txt"),
+    "username: admin \npassword: AdminPass123!\ngenerated: now\n",
+    { mode: 0o600 },
+  );
+  seedBazarrConfig(
+    handEditedDir,
+    `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n`,
+  );
+  writeState(handEditedDir, {
+    ...VALID_STATE,
+    install_dir: handEditedDir,
+    admin: { username: "admin" },
+    services_enabled: ["bazarr", "flaresolverr"],
+    api_keys: { bazarr: "BZKEY" },
+    bazarr_restart_pending: true,
+    bazarr_restart_expected_auth_type: "form",
+    bazarr_providers_provisioned: [],
+    install_completed_at: "2026-12-19T00:00:00.000Z",
+  });
+  let hubAccountBody = "";
+  let installAttempts = 0;
+  let installedOpenSub = false;
+  globalThis.fetch = (async (url: any, init?: any) => {
+    const u = String(url);
+    if (u.endsWith("/provider-hub/catalog")) {
+      return new Response(
+        JSON.stringify({
+          entries: [
+            {
+              provider_id: "opensubtitles",
+              name: "OpenSubtitles",
+              source: "official",
+              version: "1.0.0",
+              trusted: true,
+              manifest: { provider_id: "opensubtitles", name: "OpenSubtitles" },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith("/provider-hub/providers")) {
+      return new Response(
+        JSON.stringify({
+          data: installedOpenSub
+            ? [{ id: "opensubtitles", name: "opensubtitles", enabled: true }]
+            : [],
+        }),
+        { status: 200 },
+      );
+    }
+    if (u.endsWith("/provider-hub/installations") && init?.method === "POST") {
+      installAttempts += 1;
+      if (installAttempts === 1) {
+        return new Response(
+          JSON.stringify({ code: "confirm_password", auth_type: "basic" }),
+          { status: 403 },
+        );
+      }
+      installedOpenSub = true;
+      return new Response(JSON.stringify({ status: "installed" }), { status: 200 });
+    }
+    if (u.endsWith("/api/system/account/confirm") && init?.method === "POST") {
+      hubAccountBody = String(init.body ?? "");
+      return new Response("{}", { status: 200 });
+    }
+    if (u.endsWith("/api/system/announcements")) {
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    }
+    return new Response("{}", { status: 200 });
+  }) as any;
+  try {
+    const { deps: handEditedDeps } = makeDeps();
+    await silently(() => runUpdate(handEditedDir, handEditedDeps));
+    expect(readState(handEditedDir)?.bazarr_restart_pending).toBeUndefined();
+    expect(hubAccountBody).toContain("username=admin");
+    expect(hubAccountBody).not.toContain("username=admin+");
+    expect(hubAccountBody).not.toContain("username=admin%20");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
   // 4. Credentials match before restart, then Bazarr+ clobbers config.yaml during restart ->
   // abort with overwritten-during-restart error and keep bazarr_restart_pending: true.
   const clobberDir = makeInstallDir(true, false);

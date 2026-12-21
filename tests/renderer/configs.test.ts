@@ -511,6 +511,32 @@ describe("bazarr config.yaml", () => {
     expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 0o755\n")).toBe(493n);
     expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 0755\n")).toBe(755n);
     expect(readExistingBazarrSessionGeneration('auth:\n  session_generation: "1_000"\n')).toBeUndefined();
+    expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 0X10\n")).toBeUndefined();
+    expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: 0B11\n")).toBeUndefined();
+    expect(readExistingBazarrSessionGeneration("auth:\n  session_generation: !!str 5\n")).toBeUndefined();
+
+    // Advancing a previously malformed float, EXP, quoted, or !!str-tagged session_generation
+    // replaces the scalar with a fresh plain integer so Bazarr+ never resets it to 0.
+    for (const malformedGen of ["1.0", "1.5", "1e3", '"1.0"', "!!str 123", "0.0"]) {
+      const fixedGenYaml = mergeBazarrConfig(
+        `auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: ${malformedGen}\n`,
+        { ...opts, sessionGeneration: 2000n },
+        { syncCredentials: true },
+      );
+      expect(fixedGenYaml).toMatch(/^\s+session_generation: 2000$/m);
+      expect(readExistingBazarrSessionGeneration(fixedGenYaml)).toBe(2000n);
+      if (hasPyYaml) {
+        const pyGen = spawnSync(
+          "python3",
+          [
+            "-c",
+            "import sys, yaml; d = yaml.safe_load(sys.stdin.read()); assert type(d['auth']['session_generation']) is int and d['auth']['session_generation'] == 2000",
+          ],
+          { input: fixedGenYaml, encoding: "utf-8" },
+        );
+        expect(pyGen.status, pyGen.stderr).toBe(0);
+      }
+    }
     expect(
       mergeBazarrConfig(
         "auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: 1_000\n",

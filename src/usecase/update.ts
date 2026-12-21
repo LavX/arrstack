@@ -664,7 +664,9 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
           previouslyProvisioned: activeState.bazarr_providers_provisioned,
           pendingJobs: activeState.bazarr_providers_pending_jobs,
           onProgress: (p) => persistHubState(p.provisioned, p.pendingJobs),
-          username: creds?.username ?? activeState.admin.username,
+          username: creds
+            ? reconcileAdminUsername(creds.username, activeState.admin.username)
+            : activeState.admin.username,
           password: creds?.password,
           log: (m) => logAndEcho(`[update]   ${m}`),
         });

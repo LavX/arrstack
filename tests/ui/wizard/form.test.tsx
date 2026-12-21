@@ -4,8 +4,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import React from "react";
+import { Text } from "ink";
 import { render } from "ink-testing-library";
 import { Form } from "../../../src/ui/wizard/Form.js";
+import { useWizardState } from "../../../src/ui/wizard/useWizardState.js";
 import { readAdminCredentials, writeAdminCredentials } from "../../../src/state/store.js";
 
 describe("Form", () => {
@@ -41,6 +43,18 @@ describe("Form", () => {
       expect(frame).toContain("bob");
       expect(frame).not.toContain("alice");
       unmount();
+
+      // Hand-edited admin.txt with trailing space reconciles back to state.json username in useWizardState.
+      writeAdminCredentials(dir, "alice ", "NewPass123!");
+      let capturedUsername = "";
+      function Probe() {
+        const ws = useWizardState({ admin: { username: "alice" }, install_dir: dir }, dir);
+        capturedUsername = ws.adminUsername;
+        return <Text>{ws.adminUsername}</Text>;
+      }
+      const reconciled = render(<Probe />);
+      expect(capturedUsername).toBe("alice");
+      reconciled.unmount();
 
       // Legacy username with leading/trailing spaces survives readAdminCredentials verbatim.
       writeAdminCredentials(dir, "  legacy user  ", "  spaced pass  ");

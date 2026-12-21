@@ -960,6 +960,16 @@ export async function runInstall(
           "bazarr-config",
           `restoring pending expected auth.type ${JSON.stringify(forceAuthTypeOnResume)} over ${diskSummary}`,
         );
+      } else if (
+        bazarrRestartPending &&
+        bazarrRestartExpectedAuthType === null &&
+        existingBazarrYaml !== undefined &&
+        prevDiskAuthType === undefined
+      ) {
+        log.warn(
+          "bazarr-config",
+          'pending restart expected auth.type null, but existing config.yaml has a missing or invalid auth.type; normalizing to "form" for safety',
+        );
       }
       const expectedAuthTypeForWrite: "form" | "basic" | null =
         forceAuthTypeOnResume ??
@@ -1363,6 +1373,20 @@ export async function runInstall(
               state.admin.username,
             )
           ) {
+            const preRestartDiskAuthType =
+              preRestartYaml !== null ? readExistingBazarrAuthType(preRestartYaml) : undefined;
+            // Never silently downgrade an enabled auth mode back to `null` if
+            // authentication was enabled in the Bazarr+ UI while Compose ran.
+            if (
+              writtenBazarrAuthType === null &&
+              (preRestartDiskAuthType === "form" || preRestartDiskAuthType === "basic")
+            ) {
+              throw new Error(
+                `Bazarr+ config.yaml auth.type changed to ${JSON.stringify(preRestartDiskAuthType)} during deploy while pending restart expected auth.type: null. ` +
+                  `To keep authentication enabled, update "bazarr_restart_expected_auth_type" to ${JSON.stringify(preRestartDiskAuthType)} in ${join(installDir, "state.json")}; ` +
+                  `otherwise set auth.type: null in ${bazarrConfigPathForRestart} before re-running: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+              );
+            }
             const reapplyEpoch = BigInt(Math.max(Math.floor(d.now() / 1000), 1));
             const reapplyGen =
               bazarrSessionGen + 1n > reapplyEpoch ? bazarrSessionGen + 1n : reapplyEpoch;

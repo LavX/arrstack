@@ -3240,6 +3240,57 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         expect(rcConfigAtRestart).toContain("type: form");
         expect(rcConfigAtRestart).toContain('username: "admin"');
         expect(readState(recreatedClobberDir)?.bazarr_restart_pending).toBeUndefined();
+
+        // Case K: When Step 7 intentionally preserved auth.type: null and the user enables
+        // auth.type: form during compose pull/up, Step 10 MUST fail closed instead of silently
+        // downgrading auth back to null.
+        const nullToFormDir = mkdtempSync(join(tmpdir(), "arrstack-null-to-form-"));
+        const nullToFormStorage = mkdtempSync(join(tmpdir(), "arrstack-null-to-form-data-"));
+        dirsToClean.push(nullToFormDir, nullToFormStorage);
+        const ntfCfgDir = join(nullToFormDir, "config", "bazarr", "config");
+        mkdirSync(ntfCfgDir, { recursive: true });
+        const ntfCfgPath = join(ntfCfgDir, "config.yaml");
+        writeFileSync(ntfCfgPath, "auth:\n  type: null\n  apikey: ntf-key\ngeneral:\n  flask_secret_key: plain-flask\n");
+        const ntfState: State = {
+          ...baseState,
+          install_dir: nullToFormDir,
+          storage_root: nullToFormStorage,
+          services_enabled: ["bazarr"],
+          api_keys: { bazarr: "ntf-key" },
+          install_completed_at: "2026-12-19T00:00:00.000Z",
+        };
+        writeState(nullToFormDir, ntfState);
+        await expect(
+          runInstall(ntfState, "SomePass123!", () => {}, {
+            getHostIpFn: async () => "127.0.0.1",
+            waitForHealthFn: async () => {},
+            legacyConfirmTimeoutMs: 20,
+            legacyConfirmIntervalMs: 5,
+            bazarrPingWaitMs: 20,
+            execFn: async (cmd) => {
+              const argv = Array.isArray(cmd) ? cmd : [cmd];
+              if (argv.includes("config") && argv.includes("--format")) {
+                return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+              }
+              if (argv.includes("pull")) {
+                // User enables form auth while pull/up runs!
+                writeFileSync(
+                  ntfCfgPath,
+                  'auth:\n  type: form\n  username: "alice"\n  password: "pbkdf2:aa:bb"\n  apikey: "ntf-key"\n',
+                );
+              }
+              if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+                return { ok: true, code: 0, stdout: "bz-old-cid\n", stderr: "" };
+              }
+              if (argv.includes("inspect") && argv.includes("bz-old-cid")) {
+                return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
+              }
+              return { ok: true, code: 0, stdout: "", stderr: "" };
+            },
+          }),
+        ).rejects.toThrow(/auth\.type changed to "form".*expected auth\.type: null/i);
+        expect(readFileSync(ntfCfgPath, "utf-8")).toContain("type: form");
+        expect(readState(nullToFormDir)?.bazarr_restart_pending).toBe(true);
       }
     } finally {
       globalThis.fetch = origFetch;

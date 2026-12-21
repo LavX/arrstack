@@ -279,26 +279,29 @@ export function readExistingBazarrFlaskSecret(existingYaml: string): string | un
 
 function parseBazarrSessionGenerationNode(node: unknown): bigint | undefined {
   if (!isScalar(node)) return undefined;
+  // Reject explicit non-int YAML tags (e.g. `!!str 5`), matching Bazarr+'s
+  // integer validator.
+  if (node.tag && node.tag !== "tag:yaml.org,2002:int") return undefined;
   const raw = node.value;
   if (typeof raw === "bigint") return raw >= 0n ? raw : undefined;
   if (typeof raw === "number") {
     return Number.isInteger(raw) && raw >= 0 ? BigInt(raw) : undefined;
   }
   // Dynaconf 3.2.13's vendored ruamel loader also resolves plain (unquoted)
-  // YAML 1.1 integer forms (`1_000`, `0b1101`, `0o77`, `0x1_0`, `0755`) that
-  // `yaml` v2 leaves as plain strings. Quoted strings are rejected just as
-  // Bazarr+ rejects non-int values.
+  // lowercase-prefix YAML integer forms (`1_000`, `0b1101`, `0o77`, `0x1_0`)
+  // that `yaml` v2 leaves as plain strings. Quoted strings and uppercase
+  // prefixes (`0X10`, `0B11`) are rejected just as Bazarr+ rejects them.
   if (typeof raw === "string" && (node.type === Scalar.PLAIN || node.type === undefined)) {
     const s = raw.startsWith("+") ? raw.slice(1) : raw;
-    if (/^0b[01_]+$/i.test(s)) {
+    if (/^0b[01_]+$/.test(s)) {
       const digits = s.slice(2).replace(/_/g, "");
       return digits.length > 0 ? BigInt(`0b${digits}`) : undefined;
     }
-    if (/^0o[0-7_]+$/i.test(s)) {
+    if (/^0o[0-7_]+$/.test(s)) {
       const digits = s.slice(2).replace(/_/g, "");
       return digits.length > 0 ? BigInt(`0o${digits}`) : undefined;
     }
-    if (/^0x[0-9a-f_]+$/i.test(s)) {
+    if (/^0x[0-9a-fA-F_]+$/.test(s)) {
       const digits = s.slice(2).replace(/_/g, "");
       return digits.length > 0 ? BigInt(`0x${digits}`) : undefined;
     }
@@ -549,10 +552,20 @@ export function mergeBazarrConfig(
           ? BigInt(opts.sessionGeneration)
           : 0n;
     const minNext = requestedGen > prevGen ? requestedGen : prevGen + 1n;
-    outDoc.setIn(
-      ["auth", "session_generation"],
+    // Always replace auth.session_generation with a fresh plain integer Scalar
+    // (preserving comments only) so any previously malformed float, EXP, or
+    // `!!str`-tagged scalar metadata cannot leak onto the new integer value.
+    const existingGenNode = outDoc.getIn(["auth", "session_generation"], true);
+    const freshGenScalar = new Scalar(
       minNext > BigInt(Number.MAX_SAFE_INTEGER) ? minNext : Number(minNext),
     );
+    if (isScalar(existingGenNode)) {
+      if (existingGenNode.comment) freshGenScalar.comment = existingGenNode.comment;
+      if (existingGenNode.commentBefore) {
+        freshGenScalar.commentBefore = existingGenNode.commentBefore;
+      }
+    }
+    outDoc.setIn(["auth", "session_generation"], freshGenScalar);
   }
 
   ensureSection("general");

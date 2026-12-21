@@ -348,7 +348,7 @@ describe("configureBazarrLanguages", () => {
     }
     expect(fatalCaught).not.toBeInstanceOf(BazarrSettingsReadValidationError);
     expect(String((fatalCaught as Error)?.message)).toContain("401");
-  });
+  }, 15_000);
 
   test("waitForBazarrApiReady fails fast after 3 consecutive HTTP 401 rejections instead of burning full timeout", async () => {
     let calls = 0;

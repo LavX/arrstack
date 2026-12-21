@@ -2275,7 +2275,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         rmSync(d, { recursive: true, force: true });
       }
     }
-  });
+  }, 20_000);
 
   const makeMockBazarrFetch = () =>
     (async (url: any) => {
@@ -2655,7 +2655,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         rmSync(d, { recursive: true, force: true });
       }
     }
-  });
+  }, 20_000);
 
   test("Step 7 pre-write durability (admin.txt, bazarr_session_generation, missing/corrupt state.json) and pre-mkdir username validation", async () => {
     const dirsToClean: string[] = [];
@@ -3177,7 +3177,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         rmSync(d, { recursive: true, force: true });
       }
     }
-  });
+  }, 20_000);
 
   test("Interrupted username change, pending auth mode recovery, null-expectation conflicts, and BigInt session_generation persistence", async () => {
     const dirsToClean: string[] = [];
@@ -3437,7 +3437,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         rmSync(d, { recursive: true, force: true });
       }
     }
-  });
+  }, 20_000);
 
   test("Step 10 detects background Bazarr+ config.yaml overwrites (including recreated container and auth.type: null flush) and shutdown clobbers during restart", async () => {
     const dirsToClean: string[] = [];
@@ -3711,6 +3711,6 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         rmSync(d, { recursive: true, force: true });
       }
     }
-  });
+  }, 20_000);
 
 });

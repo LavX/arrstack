@@ -1743,6 +1743,12 @@ function parseBazarrNonNegativeIntNode(node: unknown, doc?: YAML.Document): bigi
   // every float (`1.0`, `1e3`, `1.5`, `1e30`) resolves to `number`. Reject
   // floats to match Bazarr+'s strict `isinstance(v, int)` validator.
   if (typeof raw === "bigint") return raw >= 0n ? raw : undefined;
+  // Explicit `!!int` tags override scalar quoting in Dynaconf 3.2.13
+  // (e.g. `!!int "9_999"`, `!!int "0x1_0"`).
+  if (resolved.tag === "tag:yaml.org,2002:int" && typeof raw === "string") {
+    const bi = parseDynaconfBigIntValue(raw);
+    return bi !== undefined && bi >= 0n ? bi : undefined;
+  }
   // Dynaconf 3.2.13's vendored ruamel loader also resolves plain (unquoted)
   // lowercase-prefix YAML integer forms (`1_000`, `0b1101`, `0o77`, `0x1_0`)
   // that `yaml` v2 leaves as plain strings. Quoted strings and uppercase
@@ -2225,13 +2231,25 @@ export function mergeBazarrConfig(
     const secMap = getSectionMap(section);
     return secMap !== undefined && findStringPair(secMap, key) !== undefined;
   };
+  const quotedPaths: Array<[string, string]> = [
+    ["auth", "apikey"],
+    ["auth", "username"],
+    ["auth", "password"],
+    ["general", "flask_secret_key"],
+    ["general", "secrets_encryption_key"],
+    ["sonarr", "apikey"],
+    ["radarr", "apikey"],
+  ];
+  const quotedPathSet = new Set(quotedPaths.map(([s, k]) => `${s}.${k}`));
   const replaceScalarClean = (path: [string, string], nextValue: unknown): void => {
     const [section, key] = path;
     const existing = getSectionFieldNode(section, key);
     const fresh = new Scalar(nextValue);
+    if (typeof nextValue === "string" && quotedPathSet.has(`${section}.${key}`)) {
+      fresh.type = Scalar.QUOTE_DOUBLE;
+    }
     if (isScalar(existing)) {
-      if (existing.comment) fresh.comment = existing.comment;
-      if (existing.commentBefore) fresh.commentBefore = existing.commentBefore;
+      copyYamlNodePresentation(existing, fresh);
       if (existing.anchor) {
         // Materialize aliases referencing this anchored scalar with its
         // original pre-edit value before overwriting so edits to one field
@@ -2241,6 +2259,7 @@ export function mergeBazarrConfig(
         rescueAliasesToNodes(outDoc, new Set([existing]), existing);
       }
     } else if (existing !== undefined) {
+      copyYamlNodePresentation(existing, fresh);
       // Replacing a malformed anchored collection (e.g. `apikey: &a [foo]`)
       // must rescue every anchor inside that subtree before overwriting so
       // external aliases never become dangling references.
@@ -2357,15 +2376,6 @@ export function mergeBazarrConfig(
     }
   }
 
-  const quotedPaths: Array<[string, string]> = [
-    ["auth", "apikey"],
-    ["auth", "username"],
-    ["auth", "password"],
-    ["general", "flask_secret_key"],
-    ["general", "secrets_encryption_key"],
-    ["sonarr", "apikey"],
-    ["radarr", "apikey"],
-  ];
   for (const [section, key] of quotedPaths) {
     const node = getSectionFieldNode(section, key);
     if (

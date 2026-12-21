@@ -590,6 +590,44 @@ describe("bazarr config.yaml", () => {
     expect(validateBazarrAuthConfig(recursiveAliasCommentYaml).ok).toBe(true);
     expect(recursiveAliasCommentYaml).toContain("note: old # keep me");
 
+    // Explicitly tagged quoted integers (`!!int "9_999"`) are recognized for both
+    // auth.session_generation monotonicity and custom Sonarr/Radarr ports.
+    const taggedQuotedIntYaml =
+      'auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: &g !!int "9_999"\nsonarr:\n  port: *g\ncustom:\n  ref: *g\n';
+    expect(readExistingBazarrSessionGeneration(taggedQuotedIntYaml)).toBe(9999n);
+    const mergedTaggedInt = mergeBazarrConfig(taggedQuotedIntYaml, opts, { syncCredentials: true });
+    expect(validateBazarrAuthConfig(mergedTaggedInt).ok).toBe(true);
+    expect(readExistingBazarrSessionGeneration(mergedTaggedInt)).toBe(10000n);
+    expect(mergedTaggedInt).toMatch(/^\s+port: !!int 9_999$/m);
+    expect(mergedTaggedInt).toMatch(/^\s+ref: !!int 9_999$/m);
+
+    // Numeric-looking and date-looking replacement usernames (`"1234"`, `"2024-01-01"`) are
+    // quoted before loginChanged evaluation so generation increments on repair and stays stable
+    // when unchanged.
+    for (const trickyUser of ["1234", "2024-01-01"]) {
+      const repairedUserYaml = mergeBazarrConfig(
+        `auth:\n  type: form\n  username: !!binary YWJj\n  password: "${opts.passwordHash}"\n  session_generation: 20\n`,
+        { ...opts, username: trickyUser },
+        { syncCredentials: true },
+      );
+      expect(readExistingBazarrSessionGeneration(repairedUserYaml)).toBe(21n);
+      const unchangedUserYaml = mergeBazarrConfig(
+        `auth:\n  type: form\n  username: "${trickyUser}"\n  password: "${opts.passwordHash}"\n  session_generation: 20\n`,
+        { ...opts, username: trickyUser },
+        { syncCredentials: true },
+      );
+      expect(readExistingBazarrSessionGeneration(unchangedUserYaml)).toBe(20n);
+    }
+
+    // Directly replaced alias values preserve inline comments (`username: *u # keep me`).
+    const directAliasCommentYaml = mergeBazarrConfig(
+      "custom:\n  name: &u admin\nauth:\n  type: form\n  username: *u # keep me\n  password: old\n",
+      opts,
+      { syncCredentials: true },
+    );
+    expect(validateBazarrAuthConfig(directAliasCommentYaml).ok).toBe(true);
+    expect(directAliasCommentYaml).toContain(`username: "${opts.username}" # keep me`);
+
     for (const taggedBadType of ["!!bool false", "!!int 1"]) {
       const fixedAuthYaml = mergeBazarrConfig(
         `auth:\n  type: ${taggedBadType}\n  apikey: keep-key\n`,

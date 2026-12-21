@@ -239,11 +239,21 @@ export function readExistingBazarrApiKey(existingYaml: string): string | undefin
   }
 }
 
-// HTTP/1.1 Fetch/Bun Headers normalize leading/trailing ASCII whitespace and
-// reject CR/LF/NUL bytes, while Bazarr+'s _safe_apikey_compare checks X-API-KEY
-// byte-for-byte. Reject keys that cannot survive HTTP header transport cleanly.
+// HTTP/1.1 field-value safety for X-API-KEY: visible ASCII (0x21..0x7E) or
+// internal ASCII spaces only, verified against runtime Fetch/Bun Headers.
+// Rejects leading/trailing whitespace, control characters (0x00..0x1F, 0x7F),
+// and non-ASCII/non-Latin-1 characters that HTTP headers strip, drop, or throw
+// TypeError on while Bazarr+'s _safe_apikey_compare checks bytes verbatim.
 export function isHttpHeaderSafeBazarrApiKey(value: string): boolean {
-  return value.length > 0 && value === value.trim() && !/[\r\n\0]/.test(value);
+  if (value.length === 0 || value !== value.trim()) return false;
+  if (!/^[\x21-\x7e](?:[\x20-\x7e]*[\x21-\x7e])?$/.test(value)) return false;
+  try {
+    const h = new Headers();
+    h.set("X-API-KEY", value);
+    return h.get("X-API-KEY") === value;
+  } catch {
+    return false;
+  }
 }
 
 export function hasEncryptedBazarrApiKey(existingYaml: string): boolean {
@@ -445,8 +455,14 @@ function expandMergeKeysInMap(
     return collected;
   };
 
-  const toAdd: Pair[] = [];
-  for (const mergePair of mergePairs) {
+  // Process each `<<` merge pair at its exact original index in `map.items` so
+  // spliced cloned pairs stay in their original anchor scope BEFORE any later
+  // redefinition of the same anchor name (`other: &arr`), then rescue aliases
+  // to the removed merge pair's inline anchors by exact node identity.
+  for (let i = 0; i < map.items.length; i += 1) {
+    const mergePair = map.items[i];
+    if (!isYamlMergeKey(mergePair.key)) continue;
+    const toAdd: Pair[] = [];
     const val = resolveYamlNode(doc, mergePair.value);
     const targets = isSeq(val) ? val.items.map((item) => resolveYamlNode(doc, item)) : [val];
     for (const target of targets) {
@@ -461,19 +477,14 @@ function expandMergeKeysInMap(
         toAdd.push(clonedPair);
       }
     }
-  }
-  // Attach cloned pairs BEFORE rescuing inline anchors so intra-pair aliases
-  // inside `toAdd` (e.g. `radarr: { <<: *arr }` or `extra: *b` referencing an
-  // anchor defined inside the same removed `<<` pair) resolve and materialize
-  // before `mergePairs` are deleted.
-  for (const pair of toAdd) {
-    map.items.push(pair);
-  }
-  for (const mergePair of mergePairs) {
+    if (toAdd.length > 0) {
+      map.items.splice(i + 1, 0, ...toAdd);
+    }
     const removedAnchors = collectAnchoredNodes(mergePair.value);
     rescueAliasesToNodes(doc, removedAnchors, mergePair);
+    map.items.splice(i, 1);
+    i += toAdd.length - 1;
   }
-  map.items = map.items.filter((pair) => !isYamlMergeKey(pair.key));
 }
 
 function parseBazarrNonNegativeIntNode(node: unknown, doc?: YAML.Document): bigint | undefined {
@@ -755,13 +766,27 @@ export function mergeBazarrConfig(
     return isScalar(resolved) ? resolved.value : outDoc.getIn([section, key]);
   };
   const hasKey = (section: string, key: string): boolean => outDoc.hasIn([section, key]);
-  const replaceScalarClean = (path: string[], nextValue: unknown): void => {
+  const replaceScalarClean = (
+    path: string[],
+    nextValue: unknown,
+    preserveAnchorRef = false,
+  ): void => {
     const existing = outDoc.getIn(path, true);
     const fresh = new Scalar(nextValue);
     if (isScalar(existing)) {
       if (existing.comment) fresh.comment = existing.comment;
       if (existing.commentBefore) fresh.commentBefore = existing.commentBefore;
-      if (existing.anchor) fresh.anchor = existing.anchor;
+      if (existing.anchor) {
+        if (preserveAnchorRef) {
+          fresh.anchor = existing.anchor;
+        } else {
+          // Materialize aliases referencing this anchored scalar with its
+          // original pre-edit value before overwriting so edits to one service
+          // (e.g. `sonarr.ip: &host ""`, `sonarr.apikey: &key ""`) never leak
+          // into sibling sections (`radarr.ip: *host`, `radarr.apikey: *key`).
+          rescueAliasesToNodes(outDoc, new Set([existing]), existing);
+        }
+      }
     }
     outDoc.setIn(path, fresh);
   };
@@ -832,6 +857,7 @@ export function mergeBazarrConfig(
     replaceScalarClean(
       ["auth", "session_generation"],
       minNext > BigInt(Number.MAX_SAFE_INTEGER) ? minNext : Number(minNext),
+      true,
     );
   }
 

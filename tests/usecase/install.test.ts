@@ -2871,6 +2871,35 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         ).rejects.toThrow(/Cannot load.*state\.json.*left untouched/i);
         expect(readFileSync(join(corruptDir, "state.json"), "utf-8")).toBe("{corrupt-json-content");
         expect(existsSync(join(corruptDir, "install.log"))).toBe(false);
+
+        // HTTP-header-incompatible Bazarr auth.apikey aborts runInstall BEFORE creating
+        // install.log, mutating .env/compose/state, or invoking Docker.
+        const badKeyDir = mkdtempSync(join(tmpdir(), "arrstack-bad-apikey-preflight-"));
+        const badKeyStorage = mkdtempSync(join(tmpdir(), "arrstack-bad-apikey-storage-"));
+        dirsToClean.push(badKeyDir, badKeyStorage);
+        const bkCfgDir = join(badKeyDir, "config", "bazarr", "config");
+        mkdirSync(bkCfgDir, { recursive: true });
+        writeFileSync(join(bkCfgDir, "config.yaml"), 'auth:\n  type: form\n  apikey: "a東b"\n');
+        writeState(badKeyDir, {
+          ...baseState,
+          install_dir: badKeyDir,
+          storage_root: badKeyStorage,
+          services_enabled: ["bazarr"],
+          install_completed_at: "2026-12-19T00:00:00.000Z",
+        });
+        let badKeyDockerCalls = 0;
+        await expect(
+          runInstall(readState(badKeyDir)!, "AdminPass123!", () => {}, {
+            execFn: async () => {
+              badKeyDockerCalls += 1;
+              return { ok: true, code: 0, stdout: "", stderr: "" };
+            },
+          }),
+        ).rejects.toThrow(/X-API-KEY HTTP header.*32-character hex/i);
+        expect(badKeyDockerCalls).toBe(0);
+        expect(existsSync(join(badKeyDir, "install.log"))).toBe(false);
+        expect(existsSync(join(badKeyDir, ".env"))).toBe(false);
+        expect(readState(badKeyDir)?.install_in_progress).toBeUndefined();
       }
     } finally {
       globalThis.fetch = origFetch;

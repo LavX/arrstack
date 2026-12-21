@@ -240,8 +240,8 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       preDeployBazarrApiKey = readExistingBazarrApiKey(bazarrYaml);
       if (preDeployBazarrApiKey && !isHttpHeaderSafeBazarrApiKey(preDeployBazarrApiKey)) {
         throw new Error(
-          `Bazarr+ auth.apikey in ${bazarrConfigPath} contains leading/trailing whitespace or control characters that HTTP headers strip or reject. ` +
-            `Rotate the API key in Bazarr+ (Settings -> General -> Security) or remove the surrounding whitespace while Bazarr+ is stopped, then re-run.`,
+          `Bazarr+ auth.apikey in ${bazarrConfigPath} contains whitespace, control, or non-ASCII characters that cannot be sent reliably in an X-API-KEY HTTP header. ` +
+            `While Bazarr+ is stopped, replace auth.apikey in ${bazarrConfigPath} with a new 32-character hex value (for example: openssl rand -hex 16), then re-run.`,
         );
       }
     }

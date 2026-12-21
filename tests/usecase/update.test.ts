@@ -2068,7 +2068,7 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
     },
   });
   await expect(silently(() => runUpdate(paddedKeyDir, paddedKeyDeps))).rejects.toThrow(
-    /leading\/trailing whitespace.*Rotate the API key/i,
+    /X-API-KEY HTTP header.*32-character hex/i,
   );
   expect(paddedKeyDockerCalls).toBe(0);
   expect(

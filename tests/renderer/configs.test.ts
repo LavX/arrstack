@@ -797,10 +797,62 @@ describe("bazarr config.yaml", () => {
     expect(parsedReusedAnchor.sonarr.ip).toBe("remote");
     expect(parsedReusedAnchor.other2).toEqual({ ip: "OTHER" });
 
-    // HTTP-header safety check catches padded or control-character API keys.
+    // Reused anchor name AFTER a root/section merge pair (`<<: { sonarr: &arr ..., radarr: { <<: *arr } }`
+    // followed by `other: &arr { ip: OTHER }` and `other2: *arr`) keeps each alias bound to its
+    // original preceding anchor because cloned pairs are spliced in-place at the merge pair's index.
+    const splicedScopeRootYaml = [
+      "auth: {type: form, apikey: scope-k}",
+      "<<: {sonarr: &arr {ip: remote}, radarr: {<<: *arr}}",
+      "other: &arr {ip: OTHER}",
+      "other2: *arr",
+      "",
+    ].join("\n");
+    const parsedSplicedScopeRoot = YAML.parse(
+      mergeBazarrConfig(splicedScopeRootYaml, opts, { syncCredentials: true }),
+      { merge: true },
+    );
+    expect(parsedSplicedScopeRoot.sonarr.ip).toBe("remote");
+    expect(parsedSplicedScopeRoot.radarr.ip).toBe("remote");
+    expect(parsedSplicedScopeRoot.other2).toEqual({ ip: "OTHER" });
+
+    const splicedScopeSecYaml = [
+      "auth: {type: form, apikey: scope-sec-k}",
+      "sonarr: {<<: {ip: &h S, base_url: *h}, extra: &h X}",
+      "",
+    ].join("\n");
+    const parsedSplicedScopeSec = YAML.parse(
+      mergeBazarrConfig(splicedScopeSecYaml, opts, { syncCredentials: true }),
+      { merge: true },
+    );
+    expect(parsedSplicedScopeSec.sonarr.ip).toBe("S");
+    expect(parsedSplicedScopeSec.sonarr.base_url).toBe("S");
+    expect(parsedSplicedScopeSec.sonarr.extra).toBe("X");
+
+    // Anchored scalar values (`sonarr: { ip: &host "", apikey: &key "" }` aliased by `radarr`)
+    // rescue dependent aliases before replacing so Sonarr values never leak into Radarr.
+    const anchoredScalarSiblingYaml = [
+      "auth: {type: form, apikey: scalar-sib-k}",
+      'sonarr: {ip: &host "", apikey: &key ""}',
+      "radarr: {ip: *host, apikey: *key}",
+      "",
+    ].join("\n");
+    const parsedAnchoredScalarSibling = YAML.parse(
+      mergeBazarrConfig(anchoredScalarSiblingYaml, opts, { syncCredentials: true }),
+      { merge: true },
+    );
+    expect(parsedAnchoredScalarSibling.sonarr.ip).toBe("sonarr");
+    expect(parsedAnchoredScalarSibling.sonarr.apikey).toBe(opts.sonarrApiKey);
+    expect(parsedAnchoredScalarSibling.radarr.ip).toBe("radarr");
+    expect(parsedAnchoredScalarSibling.radarr.apikey).toBe(opts.radarrApiKey);
+
+    // HTTP-header safety check catches padded, control-char, and non-ASCII/non-Latin-1 API keys.
     expect(isHttpHeaderSafeBazarrApiKey("valid-key-123")).toBe(true);
     expect(isHttpHeaderSafeBazarrApiKey("  padded  ")).toBe(false);
     expect(isHttpHeaderSafeBazarrApiKey("bad\nkey")).toBe(false);
+    expect(isHttpHeaderSafeBazarrApiKey("a\u0001b")).toBe(false);
+    expect(isHttpHeaderSafeBazarrApiKey("a東b")).toBe(false);
+    expect(isHttpHeaderSafeBazarrApiKey("ключ")).toBe(false);
+    expect(isHttpHeaderSafeBazarrApiKey("abc\u00a0")).toBe(false);
 
     // Port validation enforces Bazarr+'s 1..65535 integer range (preserving `9_999`, replacing `65536`),
     // and whitespace-only credentials are replaced even when syncCredentials is false.

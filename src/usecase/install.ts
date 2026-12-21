@@ -467,6 +467,27 @@ export async function runInstall(
       assertSafeSubpathNoSymlinks(installDir, join(installDir, rootFile), { allowMissing: true });
     }
     diskState = readStateOrExplain(installDir);
+    // Preflight any existing Bazarr auth.apikey BEFORE creating install.log or
+    // mutating .env/compose/state so an HTTP-header-incompatible key fails
+    // cleanly without leaving a partially modified installation.
+    if (state.services_enabled.includes("bazarr")) {
+      const preflightBazarrPath = join(installDir, "config", "bazarr", "config", "config.yaml");
+      let preflightBazarrRaw: string | null = null;
+      try {
+        preflightBazarrRaw = readRegularFileNoFollow(installDir, preflightBazarrPath);
+      } catch (err) {
+        if (err instanceof UnsafePathError) throw err;
+      }
+      if (preflightBazarrRaw !== null && !isEmptyBazarrYaml(preflightBazarrRaw)) {
+        const preflightKey = readExistingBazarrApiKey(preflightBazarrRaw);
+        if (preflightKey && !isHttpHeaderSafeBazarrApiKey(preflightKey)) {
+          throw new Error(
+            `Bazarr+ auth.apikey in ${preflightBazarrPath} contains whitespace, control, or non-ASCII characters that cannot be sent reliably in an X-API-KEY HTTP header. ` +
+              `While Bazarr+ is stopped, replace auth.apikey in ${preflightBazarrPath} with a new 32-character hex value (for example: openssl rand -hex 16), then re-run.`,
+          );
+        }
+      }
+    }
   }
   // Enforce ADMIN_USERNAME_RE on newly submitted usernames BEFORE creating
   // installDir or install.log, while allowing legacy installs to keep their
@@ -858,8 +879,8 @@ export async function runInstall(
       if (existingBazarrApiKey) {
         if (!isHttpHeaderSafeBazarrApiKey(existingBazarrApiKey)) {
           throw new Error(
-            `Bazarr+ auth.apikey in ${bazarrConfigPath} contains leading/trailing whitespace or control characters that HTTP headers strip or reject. ` +
-              `Rotate the API key in Bazarr+ (Settings -> General -> Security) or remove the surrounding whitespace while Bazarr+ is stopped, then re-run.`,
+            `Bazarr+ auth.apikey in ${bazarrConfigPath} contains whitespace, control, or non-ASCII characters that cannot be sent reliably in an X-API-KEY HTTP header. ` +
+              `While Bazarr+ is stopped, replace auth.apikey in ${bazarrConfigPath} with a new 32-character hex value (for example: openssl rand -hex 16), then re-run.`,
           );
         }
         // Prefer the live key from config.yaml (plaintext or decrypted Fernet

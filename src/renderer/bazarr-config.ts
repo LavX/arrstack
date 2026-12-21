@@ -1,5 +1,6 @@
 import { createDecipheriv, createHash, createHmac, timingSafeEqual } from "node:crypto";
 import YAML, { Scalar, isMap, isScalar, visit } from "yaml";
+import { verifyBazarrPbkdf2Hash } from "../auth/hash.js";
 import { renderFile } from "./engine.js";
 
 export interface BazarrConfigOptions {
@@ -29,8 +30,10 @@ export interface MergeBazarrConfigOptions {
   forceApiKey?: boolean;
   // Sync auth.username and auth.password when auth is enabled (non-null) so an
   // admin password rotation during reconfigure keeps Bazarr+ in sync with
-  // admin.txt. Never re-enables explicitly disabled auth (auth.type === null).
+  // admin.txt. Never re-enables explicitly disabled auth (auth.type === null)
+  // unless forceAuthType is set during Step 10 re-apply of our own Step 7 write.
   syncCredentials?: boolean;
+  forceAuthType?: "form" | "basic";
 }
 
 // Bazarr+ 2.8+ encrypts stored secrets in config.yaml with a versioned prefix
@@ -275,38 +278,92 @@ export function readExistingBazarrSessionGeneration(existingYaml: string): numbe
   }
 }
 
-// Verify whether `existingYaml` matches `expectedHash` for `auth.password`
-// (supporting both plaintext PBKDF2 hashes and Bazarr+ 2.8+ Fernet-encrypted
-// values when general.secrets_encryption_key is present). Returns true when
-// authentication is deliberately disabled (`auth.type === null`).
-export function bazarrConfigMatchesPasswordHash(
+export function readExistingBazarrAuthType(
   existingYaml: string,
-  expectedHash: string,
-): boolean {
+): "form" | "basic" | null | undefined {
   try {
-    const parsed = YAML.parse(existingYaml) as {
-      auth?: { type?: unknown; password?: unknown };
-      general?: { secrets_encryption_key?: unknown };
-    } | null;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
-    if (parsed.auth?.type === null) return true;
-    const rawPw = parsed.auth?.password;
-    if (typeof rawPw !== "string") return false;
-    if (!isEncryptedBazarrSecret(rawPw)) {
-      return rawPw === expectedHash;
-    }
-    const masterKey = parsed.general?.secrets_encryption_key;
-    if (typeof masterKey !== "string" || !masterKey.trim()) return false;
-    return decryptBazarrFernetSecret(rawPw, masterKey) === expectedHash;
+    const parsed = YAML.parse(existingYaml) as { auth?: { type?: unknown } } | null;
+    const t = parsed?.auth?.type;
+    if (t === "form" || t === "basic" || t === null) return t;
+    return undefined;
   } catch {
-    return false;
+    return undefined;
   }
 }
 
+function readPlaintextOrDecryptedBazarrAuth(existingYaml: string): {
+  authType: "form" | "basic" | null | undefined;
+  username: string | undefined;
+  password: string | undefined;
+} {
+  try {
+    const parsed = YAML.parse(existingYaml) as {
+      auth?: { type?: unknown; username?: unknown; password?: unknown };
+      general?: { secrets_encryption_key?: unknown };
+    } | null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { authType: undefined, username: undefined, password: undefined };
+    }
+    const rawType = parsed.auth?.type;
+    const authType =
+      rawType === "form" || rawType === "basic" || rawType === null ? rawType : undefined;
+    const masterKey = parsed.general?.secrets_encryption_key;
+    const resolveSecret = (raw: unknown): string | undefined => {
+      if (typeof raw !== "string") return undefined;
+      if (!isEncryptedBazarrSecret(raw)) return raw;
+      if (typeof masterKey !== "string" || !masterKey.trim()) return undefined;
+      return decryptBazarrFernetSecret(raw, masterKey);
+    };
+    return {
+      authType,
+      username: resolveSecret(parsed.auth?.username),
+      password: resolveSecret(parsed.auth?.password),
+    };
+  } catch {
+    return { authType: undefined, username: undefined, password: undefined };
+  }
+}
+
+// Verify whether `existingYaml` matches `expectedHash` (and `expectedAuthType` /
+// `expectedUsername` when specified) for `auth.password` and `auth.username`
+// (supporting both plaintext values and Bazarr+ 2.8+ Fernet-encrypted values
+// when general.secrets_encryption_key is present). Treats `auth.type === null`
+// as a match ONLY when `expectedAuthType` is `null` or unspecified.
+export function bazarrConfigMatchesPasswordHash(
+  existingYaml: string,
+  expectedHash: string,
+  expectedAuthType?: "form" | "basic" | null,
+  expectedUsername?: string,
+): boolean {
+  const { authType, username, password } = readPlaintextOrDecryptedBazarrAuth(existingYaml);
+  if (expectedAuthType !== undefined && authType !== expectedAuthType) {
+    return false;
+  }
+  if (authType === null) return true;
+  if (authType !== "form" && authType !== "basic") return false;
+  if (expectedUsername !== undefined && username !== expectedUsername) return false;
+  return password === expectedHash;
+}
+
+// Verify whether `existingYaml`'s stored auth credentials (plaintext or
+// Fernet-encrypted) match `adminPassword` (and `expectedUsername` when given),
+// or authentication is deliberately disabled via `auth.type: null`.
+export function bazarrConfigMatchesAdminPassword(
+  existingYaml: string,
+  adminPassword: string,
+  expectedUsername?: string,
+): boolean {
+  const { authType, username, password } = readPlaintextOrDecryptedBazarrAuth(existingYaml);
+  if (authType === null) return true;
+  if (authType !== "form" && authType !== "basic") return false;
+  if (expectedUsername !== undefined && username !== expectedUsername) return false;
+  if (!password) return false;
+  return verifyBazarrPbkdf2Hash(adminPassword, password);
+}
+
 // Merge installer-owned wiring keys into an existing Bazarr+ config.yaml using
-// AST-preserving YAML.parseDocument edits so untouched user/provider values
-// keep their exact original quoting, comments, and float formatting (e.g.
-// `openrouter_temperature: 1.0`, quoted `'2026-12-21'`, `'1_000'`, `'='`).
+// AST-preserving YAML.parseDocument edits so untouched user/provider keys keep
+// their quoting, comments, and float types (including `1.0` and `1.`).
 // Preserves general.secrets_encryption_key, explicit auth.type: null (disabled
 // authentication), provider credentials, enabled_providers, and custom
 // general.trusted_proxy.
@@ -315,7 +372,7 @@ export function mergeBazarrConfig(
   opts: BazarrConfigOptions,
   mergeOpts: MergeBazarrConfigOptions = {},
 ): string {
-  const outDoc = YAML.parseDocument(existingYaml);
+  const outDoc = YAML.parseDocument(existingYaml, { keepSourceTokens: true });
   if (outDoc.errors.length > 0 || !isMap(outDoc.contents)) {
     throw new Error("existing Bazarr config.yaml is not a YAML mapping");
   }
@@ -346,7 +403,9 @@ export function mergeBazarrConfig(
   const prevAuthPassword = getVal("auth", "password");
   const isValidAuthType =
     prevAuthType === "form" || prevAuthType === "basic" || prevAuthType === null;
-  if (!isValidAuthType) {
+  if (mergeOpts.forceAuthType) {
+    outDoc.setIn(["auth", "type"], mergeOpts.forceAuthType);
+  } else if (!isValidAuthType) {
     outDoc.setIn(["auth", "type"], "form");
   }
   const nextAuthType = getVal("auth", "type");
@@ -432,6 +491,13 @@ export function mergeBazarrConfig(
     Scalar(_key, node) {
       if (typeof node.value === "string" && YAML_UNSAFE_CTRL_TEST_RE.test(node.value)) {
         node.type = Scalar.QUOTE_DOUBLE;
+      } else if (typeof node.value === "number") {
+        // Preserve float type for untouched integral-valued floats like `1.` or
+        // `0.` so YAML loaders (ruamel / PyYAML) still parse them as float.
+        const raw = (node as { srcToken?: { source?: string } }).srcToken?.source ?? "";
+        if (raw.includes(".")) {
+          node.minFractionDigits = Math.max(node.minFractionDigits ?? 0, 1);
+        }
       }
     },
   });

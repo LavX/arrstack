@@ -8,7 +8,10 @@ import {
   readExistingBazarrApiKey,
   readExistingBazarrFlaskSecret,
   validateBazarrAuthConfig,
+  bazarrConfigMatchesPasswordHash,
+  bazarrConfigMatchesAdminPassword,
 } from "../../src/renderer/bazarr-config";
+import { bazarrPbkdf2Hash, verifyBazarrPbkdf2Hash } from "../../src/auth/hash";
 import { renderQbitConfig } from "../../src/renderer/qbit-config";
 import { renderRecyclarrConfig } from "../../src/renderer/recyclarr-config";
 import { renderJellyfinEncoding } from "../../src/renderer/jellyfin-encoding";
@@ -388,7 +391,7 @@ describe("bazarr config.yaml", () => {
       }
     }
 
-    // AST-preserving merge keeps untouched non-credential floats (1.0) and quoted strings
+    // AST-preserving merge keeps untouched non-credential floats (1.0, 1., 0.) and quoted strings
     // ('2026-12-21', '1_000', '=', "yes") intact without clobbering their types or formatting.
     const preserveInput = [
       "auth:",
@@ -400,6 +403,8 @@ describe("bazarr config.yaml", () => {
       '  flask_secret_key: "keep-flask"',
       "translator:",
       "  openrouter_temperature: 1.0",
+      "  t_dot: 1.",
+      "  t_zero_dot: 0.",
       "opensubtitles:",
       '  username: "yes"',
       "custom:",
@@ -410,6 +415,8 @@ describe("bazarr config.yaml", () => {
     ].join("\n");
     const preservedMerged = mergeBazarrConfig(preserveInput, opts, { syncCredentials: true });
     expect(preservedMerged).toContain("openrouter_temperature: 1.0");
+    expect(preservedMerged).toContain("t_dot: 1.0");
+    expect(preservedMerged).toContain("t_zero_dot: 0.0");
     expect(preservedMerged).toContain("date_str: '2026-12-21'");
     expect(preservedMerged).toContain("num_str: '1_000'");
     expect(preservedMerged).toContain("eq_str: '='");
@@ -423,6 +430,8 @@ describe("bazarr config.yaml", () => {
             "import sys, yaml",
             "d = yaml.safe_load(sys.stdin.read())",
             "assert type(d['translator']['openrouter_temperature']) is float and d['translator']['openrouter_temperature'] == 1.0",
+            "assert type(d['translator']['t_dot']) is float and d['translator']['t_dot'] == 1.0",
+            "assert type(d['translator']['t_zero_dot']) is float and d['translator']['t_zero_dot'] == 0.0",
             "assert type(d['opensubtitles']['username']) is str and d['opensubtitles']['username'] == 'yes'",
             "assert type(d['custom']['date_str']) is str and d['custom']['date_str'] == '2026-12-21'",
             "assert type(d['custom']['num_str']) is str and d['custom']['num_str'] == '1_000'",
@@ -433,6 +442,29 @@ describe("bazarr config.yaml", () => {
       );
       expect(pyPreserve.status, pyPreserve.stderr).toBe(0);
     }
+
+    // bazarrConfigMatchesPasswordHash enforces expectedAuthType and expectedUsername
+    // (never treating auth.type: null as a match when "form"/"basic" was written),
+    // and forceAuthType restores enabled auth during Step 10 re-apply.
+    const realHash = bazarrPbkdf2Hash("Round51Pass!");
+    expect(verifyBazarrPbkdf2Hash("Round51Pass!", realHash)).toBe(true);
+    expect(verifyBazarrPbkdf2Hash("WrongPass!", realHash)).toBe(false);
+    expect(verifyBazarrPbkdf2Hash("Round51Pass!", "pbkdf2:nothex:deadbeef")).toBe(false);
+    const formCfg = `auth:\n  type: form\n  username: "admin"\n  password: "${realHash}"\n`;
+    const nullCfg = "auth:\n  type: null\n";
+    expect(bazarrConfigMatchesPasswordHash(formCfg, realHash, "form", "admin")).toBe(true);
+    expect(bazarrConfigMatchesPasswordHash(formCfg, realHash, "form", "other")).toBe(false);
+    expect(bazarrConfigMatchesPasswordHash(nullCfg, realHash, "form", "admin")).toBe(false);
+    expect(bazarrConfigMatchesPasswordHash(nullCfg, realHash, null, "admin")).toBe(true);
+    expect(bazarrConfigMatchesAdminPassword(formCfg, "Round51Pass!", "admin")).toBe(true);
+    expect(bazarrConfigMatchesAdminPassword(formCfg, "WrongPass!", "admin")).toBe(false);
+    expect(bazarrConfigMatchesAdminPassword(formCfg, "Round51Pass!", "other")).toBe(false);
+    expect(bazarrConfigMatchesAdminPassword(nullCfg, "AnyPass!", "admin")).toBe(true);
+    const restoredFromNull = mergeBazarrConfig(nullCfg, { ...opts, passwordHash: realHash }, {
+      syncCredentials: true,
+      forceAuthType: "form",
+    });
+    expect(bazarrConfigMatchesPasswordHash(restoredFromNull, realHash, "form", "admin")).toBe(true);
 
     // validateBazarrAuthConfig requires a YAML mapping with explicit form, basic, or null auth.type.
     expect(validateBazarrAuthConfig("auth:\n  type: form\n").ok).toBe(true);

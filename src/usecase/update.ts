@@ -23,7 +23,11 @@ import type { Service } from "../catalog/schema.js";
 import type { PendingHubJob, State } from "../state/schema.js";
 import { renderCaddyfile } from "../renderer/caddy.js";
 import { renderCompose } from "../renderer/compose.js";
-import { readExistingBazarrApiKey, validateBazarrAuthConfig } from "../renderer/bazarr-config.js";
+import {
+  bazarrConfigMatchesAdminPassword,
+  readExistingBazarrApiKey,
+  validateBazarrAuthConfig,
+} from "../renderer/bazarr-config.js";
 import { resolveVpnWireguardKey } from "../wiring/nordvpn.js";
 import {
   confirmLegacyTranslatorStopped,
@@ -458,14 +462,35 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     }
 
     // If a previous install/reconfigure rewrote Bazarr's config.yaml and failed
-    // before restarting Bazarr+, satisfy the pending restart now so Bazarr+
-    // cannot keep serving stale runtime credentials. Skip the restart (and still
-    // clear the marker) when `up -d` just created or recreated Bazarr+ after
-    // `upStartedAtMs` so we do not SIGTERM a container mid-migration.
-    // Persist any preceding state updates BEFORE invoking restart so verified
-    // removal/Caddy state is never lost.
+    // before restarting Bazarr+, verify that config.yaml still matches admin.txt
+    // BEFORE satisfying or clearing bazarr_restart_pending (otherwise require
+    // `arrstack install --resume` so stale credentials are never accepted).
+    // Skip the restart (and still clear the marker) only when `up -d` recreated
+    // Bazarr+ after `upStartedAtMs` AND credentials verified cleanly.
     if (activeState.bazarr_restart_pending) {
       if (activeState.services_enabled.includes("bazarr")) {
+        if (stateNeedsWrite) {
+          saveState({
+            ...activeState,
+            last_updated_at: new Date(d.now()).toISOString(),
+          });
+          stateNeedsWrite = false;
+        }
+        const adminCreds = readAdminCredentials(installDir);
+        const currentBazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
+        if (
+          !adminCreds ||
+          currentBazarrYaml === null ||
+          !bazarrConfigMatchesAdminPassword(
+            currentBazarrYaml,
+            adminCreds.password,
+            adminCreds.username,
+          )
+        ) {
+          throw new Error(
+            `Bazarr+ config.yaml credentials do not match admin.txt while bazarr_restart_pending is set. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+          );
+        }
         const bazarrStartedAtMs = await getBazarrContainerStartedAtMs(installDir, d.execFn);
         const recreatedDuringUp =
           bazarrStartedAtMs !== null && bazarrStartedAtMs >= upStartedAtMs;
@@ -474,13 +499,6 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
             "[update]   bazarr container started during update; clearing pending restart without redundant restart",
           );
         } else {
-          if (stateNeedsWrite) {
-            saveState({
-              ...activeState,
-              last_updated_at: new Date(d.now()).toISOString(),
-            });
-            stateNeedsWrite = false;
-          }
           const bazarrRestart = await d.execFn(
             ["docker", "compose", "-f", composeFile, "restart", "bazarr"],
             { timeoutMs: 60_000 },
@@ -488,6 +506,19 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
           if (!bazarrRestart.ok) {
             throw new Error(
               `failed to restart bazarr for pending config update: ${bazarrRestart.stderr}`,
+            );
+          }
+          const postRestartBazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
+          if (
+            postRestartBazarrYaml === null ||
+            !bazarrConfigMatchesAdminPassword(
+              postRestartBazarrYaml,
+              adminCreds.password,
+              adminCreds.username,
+            )
+          ) {
+            throw new Error(
+              `Bazarr+ config.yaml credentials were overwritten during restart. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
             );
           }
         }

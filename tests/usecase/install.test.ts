@@ -2269,25 +2269,55 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       expect(updateCaptureCalls).toBe(0);
       expect(updateStreamCalls).toBe(0);
       expect(updateDockerCalls).toBe(0);
+    } finally {
+      for (const d of dirsToClean) {
+        rmSync(d, { recursive: true, force: true });
+      }
+    }
+  });
 
-      // Encrypted enc:v1:... flask_secret_key in state.secrets and/or existing config.yaml
-      // is replaced with plaintext in BOTH config.yaml and persisted state.json, and a failed
-      // required `restart bazarr` aborts install without recording install_completed_at.
+  const makeMockBazarrFetch = () =>
+    (async (url: any) => {
+      const u = String(url);
+      if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
+      if (u.endsWith("/api/system/languages/profiles")) return new Response(JSON.stringify([]), { status: 200 });
+      if (u.includes("/api/system/languages")) return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
+      if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
+      if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
+      if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      return new Response("{}", { status: 200 });
+    }) as any;
+
+  const makeBaseState = (installDir: string, storageDir: string): State => ({
+    schema_version: 1,
+    installer_version: "1.2.3",
+    install_dir: installDir,
+    storage_root: storageDir,
+    extra_paths: [],
+    admin: { username: "admin" },
+    services_enabled: ["bazarr"],
+    gpu: { vendor: "none" },
+    remote_access: { mode: "none" },
+    local_dns: { enabled: false, tld: "local", install_dnsmasq: false },
+    vpn: { enabled: false },
+    timezone: "UTC",
+    puid: 1000,
+    pgid: 1000,
+    subtitle_languages: ["en"],
+    api_keys: {},
+    secrets: {},
+  });
+
+  test("Bazarr+ flask_secret_key decryption/replacement, required restart failure, invalid auth.type recovery, and Step 7 pull-failure pending restart", async () => {
+    const dirsToClean: string[] = [];
+    const baseState = makeBaseState("/tmp/unused", "/tmp/unused");
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = makeMockBazarrFetch();
+    try {
       const fernetToken =
         "enc:v1:gAAAAABrJ9ltT3o92aJaZZGmYy3LlkC2EXw1ax78e7CKVBNos8Rx8IXgpHskrnESgygna_2Cto3UCmLcASv17UkNTKIOwdgNBXAaA389N_0dZMlw041nxPk=";
-      const origFetch = globalThis.fetch;
-      globalThis.fetch = (async (url: any) => {
-        const u = String(url);
-        if (u.endsWith("/api/system/status")) return new Response("{}", { status: 200 });
-        if (u.endsWith("/api/system/languages/profiles")) return new Response(JSON.stringify([]), { status: 200 });
-        if (u.includes("/api/system/languages")) return new Response(JSON.stringify([{ code2: "en", enabled: true }]), { status: 200 });
-        if (u.endsWith("/api/system/settings")) return new Response("", { status: 204 });
-        if (u.endsWith("/api/system/announcements")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
-        if (u.endsWith("/provider-hub/catalog")) return new Response(JSON.stringify({ entries: [] }), { status: 200 });
-        if (u.endsWith("/provider-hub/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
-        return new Response("{}", { status: 200 });
-      }) as any;
-      try {
+      {
         // Case A: stale enc:v1:... in state.secrets with NO config.yaml -> replaced with fresh plaintext.
         const staleSecretDir = mkdtempSync(join(tmpdir(), "arrstack-stale-flask-"));
         const staleSecretStorage = mkdtempSync(join(tmpdir(), "arrstack-stale-flask-data-"));
@@ -2617,10 +2647,25 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         });
         expect(pfUpdateRestarts).toBe(1);
         expect(readState(pullFailDir)?.bazarr_restart_pending).toBeUndefined();
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      for (const d of dirsToClean) {
+        rmSync(d, { recursive: true, force: true });
+      }
+    }
+  });
 
+  test("Step 7 pre-write durability (admin.txt, bazarr_session_generation, missing/corrupt state.json) and pre-mkdir username validation", async () => {
+    const dirsToClean: string[] = [];
+    const baseState = makeBaseState("/tmp/unused", "/tmp/unused");
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = makeMockBazarrFetch();
+    try {
+      {
         // Case F: Failure BETWEEN Step 7 Bazarr write and Step 8b (e.g. Step 8 getHostIpFn throws) ->
-        // admin.txt ALREADY holds the new password AND bazarr_restart_pending: true is persisted,
-        // so show-password / resume / update all agree on the rotated credentials.
+        // admin.txt ALREADY holds the new password, bazarr_session_generation is ALREADY reserved,
+        // and bazarr_restart_pending: true is persisted so show-password / resume / update all agree.
         const midFailDir = mkdtempSync(join(tmpdir(), "arrstack-mid-fail-cred-"));
         const midFailStorage = mkdtempSync(join(tmpdir(), "arrstack-mid-fail-data-"));
         dirsToClean.push(midFailDir, midFailStorage);
@@ -2655,6 +2700,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         ).rejects.toThrow(/simulated Step 8 failure before Step 8b/);
         expect(readAdminCredentials(midFailDir)?.password).toBe("BrandNewPass888!");
         expect(readState(midFailDir)?.bazarr_restart_pending).toBe(true);
+        expect(readState(midFailDir)?.bazarr_session_generation).toBeGreaterThanOrEqual(2);
 
         // Case F2: Missing state.json with an existing Bazarr config.yaml + Step 8 failure ->
         // resumable state.json with bazarr_restart_pending: true AND admin.txt are BOTH persisted
@@ -2786,6 +2832,60 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           ),
         ).rejects.toThrow(/Invalid admin username/i);
 
+        // New invalid username on a non-existent installDir rejects BEFORE mkdirSync/createLogger.
+        const rejectedParent = mkdtempSync(join(tmpdir(), "arrstack-bad-user-parent-"));
+        dirsToClean.push(rejectedParent);
+        const nonExistentInstallDir = join(rejectedParent, "never-created");
+        await expect(
+          runInstall(
+            {
+              ...baseState,
+              install_dir: nonExistentInstallDir,
+              storage_root: legacyUserStorage,
+              admin: { username: "bad user=name" },
+              services_enabled: ["flaresolverr"],
+            },
+            "AdminPass123!",
+            () => {},
+          ),
+        ).rejects.toThrow(/Invalid admin username/i);
+        expect(existsSync(nonExistentInstallDir)).toBe(false);
+
+        // Corrupt existing state.json aborts immediately BEFORE creating install.log or overwriting state.json.
+        const corruptDir = mkdtempSync(join(tmpdir(), "arrstack-corrupt-state-"));
+        const corruptStorage = mkdtempSync(join(tmpdir(), "arrstack-corrupt-storage-"));
+        dirsToClean.push(corruptDir, corruptStorage);
+        writeFileSync(join(corruptDir, "state.json"), "{corrupt-json-content");
+        await expect(
+          runInstall(
+            {
+              ...baseState,
+              install_dir: corruptDir,
+              storage_root: corruptStorage,
+              services_enabled: ["flaresolverr"],
+            },
+            "AdminPass123!",
+            () => {},
+          ),
+        ).rejects.toThrow();
+        expect(readFileSync(join(corruptDir, "state.json"), "utf-8")).toBe("{corrupt-json-content");
+        expect(existsSync(join(corruptDir, "install.log"))).toBe(false);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      for (const d of dirsToClean) {
+        rmSync(d, { recursive: true, force: true });
+      }
+    }
+  });
+
+  test("Step 10 detects background Bazarr+ config.yaml overwrites (including recreated container and auth.type: null flush) and shutdown clobbers during restart", async () => {
+    const dirsToClean: string[] = [];
+    const baseState = makeBaseState("/tmp/unused", "/tmp/unused");
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = makeMockBazarrFetch();
+    try {
+      {
         // Case I: If a running Bazarr+ overwrites config.yaml with stale credentials during
         // `pull`/`up`, Step 10 re-applies our credentials right before `restart bazarr` and
         // verifies config.yaml matches after restart (failing if overwritten during restart).
@@ -2868,10 +2968,66 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           }),
         ).rejects.toThrow(/overwritten during restart/i);
         expect(readState(clobberDir)?.bazarr_restart_pending).toBe(true);
-      } finally {
-        globalThis.fetch = origFetch;
+
+        // Case J: Even when `up -d` recreates the Bazarr+ container AFTER Step 7 wrote config.yaml,
+        // if a pre-recreate flush clobbered config.yaml (e.g. back to auth.type: null or stale hash),
+        // Step 10 MUST NOT skip restart: it must reserve a higher session_generation, restore
+        // auth.type: form + credentials, restart bazarr, and verify after restart.
+        const recreatedClobberDir = mkdtempSync(join(tmpdir(), "arrstack-recreated-clobber-"));
+        const recreatedClobberStorage = mkdtempSync(join(tmpdir(), "arrstack-recreated-clobber-data-"));
+        dirsToClean.push(recreatedClobberDir, recreatedClobberStorage);
+        const rcCfgDir = join(recreatedClobberDir, "config", "bazarr", "config");
+        mkdirSync(rcCfgDir, { recursive: true });
+        const rcCfgPath = join(rcCfgDir, "config.yaml");
+        writeFileSync(rcCfgPath, staleYaml);
+        const rcState: State = {
+          ...baseState,
+          install_dir: recreatedClobberDir,
+          storage_root: recreatedClobberStorage,
+          services_enabled: ["bazarr"],
+          api_keys: { bazarr: "clobber-key" },
+          install_completed_at: "2026-12-19T00:00:00.000Z",
+        };
+        writeState(recreatedClobberDir, rcState);
+        let rcRestarts = 0;
+        let rcConfigAtRestart = "";
+        await runInstall(rcState, "RecreatedPass321!", () => {}, {
+          now: () => Date.parse("2026-12-21T02:00:00.000Z"),
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            if (argv.includes("pull")) {
+              // Pre-recreate Bazarr+ flushes auth.type: null during pull!
+              writeFileSync(rcCfgPath, "auth:\n  type: null\n  apikey: clobber-key\n");
+            }
+            if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+              return { ok: true, code: 0, stdout: "bz-recreated-cid\n", stderr: "" };
+            }
+            if (argv.includes("inspect") && argv.includes("bz-recreated-cid")) {
+              // Container started AFTER Step 7 write!
+              return { ok: true, code: 0, stdout: "2026-12-21T02:00:05.000Z\n", stderr: "" };
+            }
+            if (argv.includes("restart") && argv.includes("bazarr")) {
+              rcRestarts += 1;
+              rcConfigAtRestart = readFileSync(rcCfgPath, "utf-8");
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        });
+        expect(rcRestarts).toBe(1);
+        expect(rcConfigAtRestart).toContain("type: form");
+        expect(rcConfigAtRestart).toContain('username: "admin"');
+        expect(readState(recreatedClobberDir)?.bazarr_restart_pending).toBeUndefined();
       }
     } finally {
+      globalThis.fetch = origFetch;
       for (const d of dirsToClean) {
         rmSync(d, { recursive: true, force: true });
       }

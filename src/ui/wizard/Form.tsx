@@ -1,5 +1,5 @@
 /** @jsxImportSource react */
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Box, Text, useInput } from "ink";
 import { ADMIN_USERNAME_RE, type State } from "../../state/schema.js";
 import { HEADER, colors } from "../shared/theme.js";
@@ -80,6 +80,9 @@ export function Form({ initial, installDir, isReconfigure, onSubmit, onCancel }:
   const [activeSectionIndex, setActiveSectionIndex] = useState(0);
   const [activeFieldIndex, setActiveFieldIndex] = useState(0);
   const [validationError, setValidationError] = useState<string | null>(null);
+  useEffect(() => {
+    setValidationError(null);
+  }, [ws.adminUsername]);
 
   function maxField(section: number) {
     return (

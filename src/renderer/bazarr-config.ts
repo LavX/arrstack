@@ -176,14 +176,13 @@ export function isEmptyBazarrYaml(yamlText: string): boolean {
   return doc.errors.length === 0 && doc.contents === null;
 }
 
-// Exact Dynaconf 3.2.13 conversion directive tokens from
-// `dynaconf.utils.parse_conf.converters`. Dynaconf evaluates strings whose
-// first whitespace-delimited token matches one of these directives even inside
-// double-quoted YAML scalars.
-const DYNACONF_CONVERTER_TOKENS = new Set([
+// Exact 18 converter prefixes in Bazarr+'s pinned Dynaconf 3.2.13
+// (`dynaconf.utils.parse_conf.converters`). Dynaconf 3.2.13 dispatches via
+// `data.startswith(tuple(converters.keys()))` before splitting on spaces, so
+// strings like `@integer`, `@stranger`, and `@nullify` trigger converter
+// dispatch (raising KeyError), while `@upper` (not in 3.2.13) is literal.
+const DYNACONF_CONVERTER_PREFIXES = [
   "@bool",
-  "@capitalize",
-  "@casefold",
   "@comment",
   "@del",
   "@empty",
@@ -194,27 +193,17 @@ const DYNACONF_CONVERTER_TOKENS = new Set([
   "@int",
   "@jinja",
   "@json",
-  "@lower",
-  "@lstrip",
   "@merge",
   "@merge_unique",
   "@none",
   "@note",
   "@null",
-  "@read_file",
   "@reset",
-  "@rstrip",
-  "@split",
   "@str",
-  "@strip",
-  "@swapcase",
-  "@title",
-  "@upper",
-]);
+] as const;
 
 export function isDynaconfConverterDirective(value: string): boolean {
-  const firstToken = value.split(" ", 1)[0];
-  return DYNACONF_CONVERTER_TOKENS.has(firstToken);
+  return DYNACONF_CONVERTER_PREFIXES.some((prefix) => value.startsWith(prefix));
 }
 
 const BAZARR_MANAGED_SECTIONS = new Set(["auth", "general", "sonarr", "radarr"]);
@@ -246,25 +235,30 @@ function collectTopLevelKeysWithMerge(
   }
 }
 
-function findCaseConflictingSectionsInDoc(doc: YAML.Document): string[] {
+function findConflictingSectionsInDoc(doc: YAML.Document): string[] {
   if (!isMap(doc.contents)) return [];
   const topKeys = new Set<string>();
   collectTopLevelKeysWithMerge(doc, doc.contents, topKeys);
   const conflicts: string[] = [];
   for (const key of topKeys) {
-    const lower = key.toLowerCase();
-    if (BAZARR_MANAGED_SECTIONS.has(lower) && key !== lower) {
+    // Dynaconf 3.2.13 (`Settings.set`) replaces `__` with `.`, splits dotted
+    // keys into nested assignments, strips surrounding whitespace, and upperfies
+    // the root segment. Any top-level key targeting a managed section other than
+    // the exact lowercase section name (`AUTH`, ` auth `, `auth.type`,
+    // `auth__type`, `GENERAL.x`, etc.) shadows or overrides that section.
+    const rootSegment = key.replaceAll("__", ".").split(".", 1)[0].trim().toLowerCase();
+    if (BAZARR_MANAGED_SECTIONS.has(rootSegment) && key !== rootSegment) {
       conflicts.push(key);
     }
   }
   return conflicts.sort();
 }
 
-export function findCaseConflictingBazarrSections(existingYaml: string): string[] {
+export function findConflictingBazarrSections(existingYaml: string): string[] {
   try {
     const doc = parseBazarrYamlDocument(existingYaml);
     if (doc.errors.length > 0 || !isMap(doc.contents)) return [];
-    return findCaseConflictingSectionsInDoc(doc);
+    return findConflictingSectionsInDoc(doc);
   } catch {
     return [];
   }
@@ -272,8 +266,10 @@ export function findCaseConflictingBazarrSections(existingYaml: string): string[
 
 /**
  * Validate that an existing Bazarr+ config.yaml is a readable YAML mapping with
- * an explicit `auth.type` (`"form"`, `"basic"`, or deliberate `null`) and no
- * case-conflicting top-level managed sections (`AUTH`, `GENERAL`, etc.).
+ * an explicit `auth.type` (`"form"`, `"basic"`, or deliberate `null`), no
+ * conflicting top-level Dynaconf section overrides (`AUTH`, `auth.type`,
+ * `auth__type`, etc.), and no plaintext `auth.username` / `auth.password`
+ * starting with a pinned Dynaconf 3.2.13 converter prefix.
  * Bazarr+ defaults missing `auth.type` to `None` (unauthenticated UI with API
  * key exposed), so incomplete or malformed configs must not be deployed blindly.
  */
@@ -283,35 +279,48 @@ export function validateBazarrAuthConfig(
   if (isEmptyBazarrYaml(yamlText)) {
     return { ok: false, reason: "config.yaml is empty" };
   }
-  const caseConflicts = findCaseConflictingBazarrSections(yamlText);
-  if (caseConflicts.length > 0) {
+  const sectionConflicts = findConflictingBazarrSections(yamlText);
+  if (sectionConflicts.length > 0) {
     return {
       ok: false,
-      reason: `config.yaml has non-lowercase top-level section(s) (${caseConflicts.join(", ")}) that conflict with Dynaconf case-insensitive loading; consolidate them into lowercase section names`,
+      reason: `config.yaml has conflicting top-level key(s) (${sectionConflicts.join(", ")}) that shadow or override lowercase Dynaconf sections; consolidate them under lowercase nested sections`,
     };
   }
-  let parsed: unknown;
-  try {
-    parsed = YAML.parse(yamlText, { merge: true });
-  } catch {
+  const doc = parseBazarrYamlDocument(yamlText);
+  if (doc.errors.length > 0) {
     return { ok: false, reason: "config.yaml is not valid YAML" };
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  if (!isMap(doc.contents)) {
     return { ok: false, reason: "config.yaml is not a YAML mapping" };
   }
-  const auth = (parsed as Record<string, unknown>).auth;
-  if (!auth || typeof auth !== "object" || Array.isArray(auth)) {
+  const authSection = getSectionNode(doc, "auth");
+  if (!authSection) {
     return { ok: false, reason: "config.yaml is missing the auth section" };
   }
-  if (!Object.prototype.hasOwnProperty.call(auth, "type")) {
+  const typeNode = getMapEntryWithMerge(doc, authSection, "type");
+  if (typeNode === undefined) {
     return { ok: false, reason: "config.yaml is missing an explicit auth.type" };
   }
-  const authType = (auth as Record<string, unknown>).type;
+  const resolvedType = resolveYamlNode(doc, typeNode);
+  const authType = isScalar(resolvedType) ? resolvedType.value : undefined;
   if (authType !== "form" && authType !== "basic" && authType !== null) {
     return {
       ok: false,
       reason: `config.yaml has invalid auth.type (${JSON.stringify(authType)})`,
     };
+  }
+  for (const field of ["username", "password"] as const) {
+    const res = resolveDynaconfStringScalar(doc, getMapEntryWithMerge(doc, authSection, field));
+    if (
+      res.kind === "string" &&
+      !isEncryptedBazarrSecret(res.value) &&
+      isDynaconfConverterDirective(res.value)
+    ) {
+      return {
+        ok: false,
+        reason: `config.yaml has auth.${field} starting with a Dynaconf conversion directive that Bazarr+ cannot load literally`,
+      };
+    }
   }
   return { ok: true };
 }
@@ -550,7 +559,8 @@ export function isValidBazarrFlaskSecret(value: unknown): value is string {
   return (
     typeof value === "string" &&
     value.trim().length > 0 &&
-    !isEncryptedBazarrSecret(value)
+    !isEncryptedBazarrSecret(value) &&
+    !isDynaconfConverterDirective(value)
   );
 }
 
@@ -913,8 +923,13 @@ export function readExistingBazarrAuthType(
   existingYaml: string,
 ): "form" | "basic" | null | undefined {
   try {
-    const parsed = YAML.parse(existingYaml, { merge: true }) as { auth?: { type?: unknown } } | null;
-    const t = parsed?.auth?.type;
+    const doc = parseBazarrYamlDocument(existingYaml);
+    if (doc.errors.length > 0 || !isMap(doc.contents)) return undefined;
+    if (findConflictingSectionsInDoc(doc).length > 0) return undefined;
+    const authSection = getSectionNode(doc, "auth");
+    if (!authSection) return undefined;
+    const rawTypeNode = resolveYamlNode(doc, getMapEntryWithMerge(doc, authSection, "type"));
+    const t = isScalar(rawTypeNode) ? rawTypeNode.value : undefined;
     if (t === "form" || t === "basic" || t === null) return t;
     return undefined;
   } catch {
@@ -930,6 +945,9 @@ function readPlaintextOrDecryptedBazarrAuth(existingYaml: string): {
   try {
     const doc = parseBazarrYamlDocument(existingYaml);
     if (doc.errors.length > 0 || !isMap(doc.contents)) {
+      return { authType: undefined, username: undefined, password: undefined };
+    }
+    if (findConflictingSectionsInDoc(doc).length > 0) {
       return { authType: undefined, username: undefined, password: undefined };
     }
     const authSection = getSectionNode(doc, "auth");
@@ -957,7 +975,10 @@ function readPlaintextOrDecryptedBazarrAuth(existingYaml: string): {
         getMapEntryWithMerge(doc, authSection, keyName),
       );
       if (res.kind !== "string") return undefined;
-      if (!isEncryptedBazarrSecret(res.value)) return res.value;
+      if (!isEncryptedBazarrSecret(res.value)) {
+        if (isDynaconfConverterDirective(res.value)) return undefined;
+        return res.value;
+      }
       if (!masterKey) return undefined;
       return decryptBazarrFernetSecret(res.value, masterKey);
     };
@@ -1109,10 +1130,10 @@ export function mergeBazarrConfig(
   if (outDoc.errors.length > 0 || !isMap(outDoc.contents)) {
     throw new Error("existing Bazarr config.yaml is not a YAML mapping");
   }
-  const caseConflicts = findCaseConflictingSectionsInDoc(outDoc);
-  if (caseConflicts.length > 0) {
+  const sectionConflicts = findConflictingSectionsInDoc(outDoc);
+  if (sectionConflicts.length > 0) {
     throw new Error(
-      `existing Bazarr config.yaml has non-lowercase top-level section(s) (${caseConflicts.join(", ")}) that conflict with Dynaconf case-insensitive loading; consolidate them into lowercase section names`,
+      `existing Bazarr config.yaml has conflicting top-level key(s) (${sectionConflicts.join(", ")}) that shadow or override lowercase Dynaconf sections; consolidate them under lowercase nested sections`,
     );
   }
   // Materialize root-level aliased keys and expand root-level `<<:` merge keys

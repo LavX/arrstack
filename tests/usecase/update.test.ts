@@ -2048,6 +2048,9 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
     'auth:\n  type: form\n  apikey: " enc:v1:abc"\n',
     'auth:\n  type: form\n  apikey: "enc:v2:bad "\n',
     'auth:\n  type: form\n  apikey: "@int"\n',
+    'auth:\n  type: form\n  apikey: "@integer"\n',
+    'auth:\n  type: form\n  apikey: "@stranger"\n',
+    'auth:\n  type: form\n  apikey: "@nullify"\n',
     "auth:\n  type: form\n  apikey: 0b1101\n",
     "auth:\n  type: form\n  apikey: 1_000\n",
     "auth:\n  type: form\n  apikey: 2026-01-01\n",
@@ -2085,5 +2088,49 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
     expect(
       readFileSync(join(paddedKeyDir, "config", "bazarr", "config", "config.yaml"), "utf-8"),
     ).toBe(invalidApiKeyYaml);
+  }
+
+  // 6. Plaintext directive usernames (`@int`, `@integer`) and dotted/dunder top-level
+  // Dynaconf overrides (`auth.type: null`, `auth__type: null`) abort runUpdate BEFORE any Docker calls.
+  for (const [badAuthYaml, expectedRe] of [
+    [
+      'auth:\n  type: form\n  username: "@int"\n  password: hash\n  apikey: abc\n',
+      /Dynaconf conversion directive/i,
+    ],
+    [
+      "auth:\n  type: form\n  username: admin\n  password: hash\n  apikey: abc\nauth.type: null\n",
+      /conflicting top-level key\(s\).*auth\.type/i,
+    ],
+    [
+      "auth:\n  type: form\n  username: admin\n  password: hash\n  apikey: abc\nauth__type: null\n",
+      /conflicting top-level key\(s\).*auth__type/i,
+    ],
+  ] as const) {
+    const badAuthDir = makeInstallDir(true, false);
+    seedBazarrConfig(badAuthDir, badAuthYaml);
+    writeState(badAuthDir, {
+      ...VALID_STATE,
+      install_dir: badAuthDir,
+      services_enabled: ["bazarr", "flaresolverr"],
+      api_keys: { bazarr: "abc" },
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    let badAuthDockerCalls = 0;
+    const { deps: badAuthDeps } = makeDeps({
+      captureImages: async () => {
+        badAuthDockerCalls += 1;
+        return new Map();
+      },
+      runStreaming: async () => {
+        badAuthDockerCalls += 1;
+        return { ok: true, code: 0 };
+      },
+      execFn: async () => {
+        badAuthDockerCalls += 1;
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await expect(silently(() => runUpdate(badAuthDir, badAuthDeps))).rejects.toThrow(expectedRe);
+    expect(badAuthDockerCalls).toBe(0);
   }
 });

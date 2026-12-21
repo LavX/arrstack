@@ -2954,8 +2954,29 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         ).toThrow(/Dynaconf conversion directive/i);
         expect(readFileSync(pmCfgPath, "utf-8")).toBe(origBasicYaml);
 
-        // Dynaconf directive usernames (`@int`, `@none`) and case-conflicting top-level
-        // sections (`AUTH:`) abort runInstall in preflight BEFORE creating install.log.
+        expect(() =>
+          writeBazarrConfigFile(
+            pmCfgPath,
+            {
+              username: "admin",
+              passwordHash: "pbkdf2:aa:bb",
+              bazarrApiKey: "@int",
+              flaskSecretKey: "plain-flask",
+              sonarrApiKey: "",
+              radarrApiKey: "",
+              authType: "basic",
+            },
+            1000,
+            1000,
+            { forceApiKey: true, syncCredentials: true },
+            preWriteMismatchDir,
+          ),
+        ).toThrow(/Dynaconf conversion directive/i);
+        expect(readFileSync(pmCfgPath, "utf-8")).toBe(origBasicYaml);
+
+        // Dynaconf directive usernames (`@int`, `@none`) and conflicting top-level Dynaconf
+        // overrides (`AUTH:`, `auth.type:`, `auth__type:`) abort runInstall in preflight
+        // BEFORE creating install.log.
         const directiveUserDir = mkdtempSync(join(tmpdir(), "arrstack-directive-user-"));
         const directiveUserStorage = mkdtempSync(join(tmpdir(), "arrstack-directive-storage-"));
         dirsToClean.push(directiveUserDir, directiveUserStorage);
@@ -2974,26 +2995,63 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         ).rejects.toThrow(/Invalid admin username/i);
         expect(existsSync(join(directiveUserDir, "install.log"))).toBe(false);
 
-        const caseConflictDir = mkdtempSync(join(tmpdir(), "arrstack-case-conflict-"));
-        const caseConflictStorage = mkdtempSync(join(tmpdir(), "arrstack-case-storage-"));
-        dirsToClean.push(caseConflictDir, caseConflictStorage);
-        const ccCfgDir = join(caseConflictDir, "config", "bazarr", "config");
-        mkdirSync(ccCfgDir, { recursive: true });
-        writeFileSync(
-          join(ccCfgDir, "config.yaml"),
+        for (const conflictYaml of [
           "auth: {type: form, apikey: abc}\nAUTH: {type: basic, apikey: xyz}\n",
-        );
-        writeState(caseConflictDir, {
+          "auth: {type: form, apikey: abc}\nauth.type: null\n",
+          "auth: {type: form, apikey: abc}\nauth__type: null\n",
+        ]) {
+          const caseConflictDir = mkdtempSync(join(tmpdir(), "arrstack-case-conflict-"));
+          const caseConflictStorage = mkdtempSync(join(tmpdir(), "arrstack-case-storage-"));
+          dirsToClean.push(caseConflictDir, caseConflictStorage);
+          const ccCfgDir = join(caseConflictDir, "config", "bazarr", "config");
+          mkdirSync(ccCfgDir, { recursive: true });
+          writeFileSync(join(ccCfgDir, "config.yaml"), conflictYaml);
+          writeState(caseConflictDir, {
+            ...baseState,
+            install_dir: caseConflictDir,
+            storage_root: caseConflictStorage,
+            services_enabled: ["bazarr"],
+            install_completed_at: "2026-12-19T00:00:00.000Z",
+          });
+          await expect(
+            runInstall(readState(caseConflictDir)!, "AdminPass123!", () => {}),
+          ).rejects.toThrow(/conflicting top-level key\(s\)/i);
+          expect(existsSync(join(caseConflictDir, "install.log"))).toBe(false);
+        }
+
+        // Recovery over missing config.yaml with an invalid persisted state.api_keys.bazarr
+        // (`"@int"`) mints a fresh 32-hex API key instead of writing the directive into YAML.
+        const badStoredKeyDir = mkdtempSync(join(tmpdir(), "arrstack-bad-stored-key-"));
+        const badStoredKeyStorage = mkdtempSync(join(tmpdir(), "arrstack-bad-stored-storage-"));
+        dirsToClean.push(badStoredKeyDir, badStoredKeyStorage);
+        const badStoredState: State = {
           ...baseState,
-          install_dir: caseConflictDir,
-          storage_root: caseConflictStorage,
+          install_dir: badStoredKeyDir,
+          storage_root: badStoredKeyStorage,
           services_enabled: ["bazarr"],
-          install_completed_at: "2026-12-19T00:00:00.000Z",
+          api_keys: { bazarr: "@int" },
+        };
+        writeState(badStoredKeyDir, badStoredState);
+        await runInstall(badStoredState, "AdminPass123!", () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
         });
-        await expect(
-          runInstall(readState(caseConflictDir)!, "AdminPass123!", () => {}),
-        ).rejects.toThrow(/non-lowercase top-level section\(s\).*AUTH/i);
-        expect(existsSync(join(caseConflictDir, "install.log"))).toBe(false);
+        const recoveredYaml = readFileSync(
+          join(badStoredKeyDir, "config", "bazarr", "config", "config.yaml"),
+          "utf-8",
+        );
+        expect(recoveredYaml).not.toContain("@int");
+        expect(readState(badStoredKeyDir)?.api_keys.bazarr).toMatch(/^[0-9a-f]{32}$/);
 
         // Unreadable existing Bazarr config.yaml (EACCES) also aborts runInstall in preflight
         // BEFORE creating install.log, mutating .env/compose/state, or invoking Docker.

@@ -6,10 +6,11 @@ import { renderServarrConfig } from "../../src/renderer/servarr-config";
 import {
   renderBazarrConfig,
   mergeBazarrConfig,
-  findCaseConflictingBazarrSections,
+  findConflictingBazarrSections,
   isDynaconfConverterDirective,
   isHttpHeaderSafeBazarrApiKey,
   readExistingBazarrApiKey,
+  readExistingBazarrAuthType,
   readExistingBazarrFlaskSecret,
   readExistingBazarrSessionGeneration,
   validateBazarrAuthConfig,
@@ -926,6 +927,7 @@ describe("bazarr config.yaml", () => {
     expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: _1\n").ok).toBe(true);
     expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: .5e2\n").ok).toBe(true);
     expect(validateExistingBazarrApiKeyForHttp('auth:\n  type: form\n  apikey: "<<"\n').ok).toBe(true);
+    expect(validateExistingBazarrApiKeyForHttp('auth:\n  type: form\n  apikey: "@upper"\n').ok).toBe(true);
     expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: enc:v1:undecryptable\n").ok).toBe(true);
     for (const badYaml of [
       'auth:\n  type: form\n  apikey: ""\n',
@@ -935,6 +937,9 @@ describe("bazarr config.yaml", () => {
       'auth:\n  type: form\n  apikey: " enc:v1:abc"\n',
       'auth:\n  type: form\n  apikey: "enc:v2:bad "\n',
       'auth:\n  type: form\n  apikey: "@int"\n',
+      'auth:\n  type: form\n  apikey: "@integer"\n',
+      'auth:\n  type: form\n  apikey: "@stranger"\n',
+      'auth:\n  type: form\n  apikey: "@nullify"\n',
       'auth:\n  type: form\n  apikey: "@str foo"\n',
       'auth:\n  type: form\n  apikey: "a東b"\n',
       "auth:\n  type: form\n  apikey: 0b1101\n",
@@ -970,24 +975,41 @@ describe("bazarr config.yaml", () => {
       `apikey: "${opts.bazarrApiKey}"`,
     );
 
-    // Dynaconf conversion directives (`@int`, `@none`, `@str`, `@format`) are rejected by
-    // ADMIN_USERNAME_RE and detected by isDynaconfConverterDirective while normal email
-    // usernames remain valid.
-    for (const directiveUser of ["@int", "@none", "@str", "@format", "@bool", "@del"]) {
+    // Pinned Dynaconf 3.2.13 converter prefix matching: `@int`, `@integer`, `@stranger`,
+    // `@nullify` trigger converter dispatch while `@upper` (not in 3.2.13) is literal.
+    for (const directiveUser of ["@int", "@integer", "@stranger", "@nullify", "@none", "@str", "@format", "@bool", "@del"]) {
       expect(ADMIN_USERNAME_RE.test(directiveUser)).toBe(false);
       expect(isDynaconfConverterDirective(directiveUser)).toBe(true);
     }
+    expect(isDynaconfConverterDirective("@upper")).toBe(false);
     expect(ADMIN_USERNAME_RE.test("admin@example.com")).toBe(true);
     expect(isDynaconfConverterDirective("admin@example.com")).toBe(false);
 
-    // Case-conflicting Dynaconf top-level managed sections (`AUTH:`, `GENERAL:`) are rejected
-    // by findCaseConflictingBazarrSections, validateBazarrAuthConfig, and mergeBazarrConfig.
-    const caseConflictYaml = "auth: {type: form, apikey: abc}\nAUTH: {type: basic, apikey: xyz}\n";
-    expect(findCaseConflictingBazarrSections(caseConflictYaml)).toEqual(["AUTH"]);
-    expect(validateBazarrAuthConfig(caseConflictYaml).ok).toBe(false);
-    expect(() =>
-      mergeBazarrConfig(caseConflictYaml, opts, { syncCredentials: true }),
-    ).toThrow(/non-lowercase top-level section\(s\).*AUTH/i);
+    // Plaintext directive usernames in existing config.yaml fail validateBazarrAuthConfig
+    // and never verify as matching credentials.
+    const directiveUsernameYaml = `auth:\n  type: form\n  username: "@int"\n  password: "${opts.passwordHash}"\n  apikey: abc\n`;
+    expect(validateBazarrAuthConfig(directiveUsernameYaml).ok).toBe(false);
+    expect(
+      bazarrConfigMatchesPasswordHash(directiveUsernameYaml, opts.passwordHash, "form", "@int"),
+    ).toBe(false);
+
+    // Conflicting Dynaconf top-level overrides (`AUTH:`, `auth.type:`, `auth__type:`,
+    // ` auth :`) are rejected consistently across section conflict detection, auth validation,
+    // auth.type reading, credential verification, and mergeBazarrConfig.
+    for (const [yamlText, expectedConflict] of [
+      ["auth: {type: form, apikey: abc}\nAUTH: {type: basic, apikey: xyz}\n", "AUTH"],
+      ["auth: {type: form, username: admin, password: hash, apikey: abc}\nauth.type: null\n", "auth.type"],
+      ["auth: {type: form, username: admin, password: hash, apikey: abc}\nauth__type: null\n", "auth__type"],
+      ['auth: {type: form, apikey: abc}\n" auth ": {type: null}\n', " auth "],
+    ] as const) {
+      expect(findConflictingBazarrSections(yamlText)).toEqual([expectedConflict]);
+      expect(validateBazarrAuthConfig(yamlText).ok).toBe(false);
+      expect(readExistingBazarrAuthType(yamlText)).toBeUndefined();
+      expect(bazarrConfigMatchesPasswordHash(yamlText, "hash", "form", "admin")).toBe(false);
+      expect(() =>
+        mergeBazarrConfig(yamlText, opts, { syncCredentials: true }),
+      ).toThrow(/conflicting top-level key\(s\)/i);
+    }
 
     // Aliased mapping keys (`*k: null`) are materialized before mutation so no duplicate
     // keys are emitted and auth.type: null is preserved.

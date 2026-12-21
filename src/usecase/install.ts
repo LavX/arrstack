@@ -32,7 +32,7 @@ import {
   renderBazarrConfig,
   mergeBazarrConfig,
   bazarrConfigMatchesPasswordHash,
-  findCaseConflictingBazarrSections,
+  findConflictingBazarrSections,
   isDynaconfConverterDirective,
   isEmptyBazarrYaml,
   isHttpHeaderSafeBazarrApiKey,
@@ -43,6 +43,7 @@ import {
   readExistingBazarrSessionGeneration,
   hasEncryptedBazarrApiKey,
   validateBazarrAuthConfig,
+  validateExistingBazarrApiKeyForHttp,
   type BazarrConfigOptions,
   type MergeBazarrConfigOptions,
 } from "../renderer/bazarr-config.js";
@@ -244,6 +245,12 @@ export function writeBazarrConfigFile(
   const authCheck = validateBazarrAuthConfig(content);
   if (!authCheck.ok) {
     throw new Error(`refusing to write invalid Bazarr config.yaml (${authCheck.reason})`);
+  }
+  const writtenApiKeyCheck = validateExistingBazarrApiKeyForHttp(content);
+  if (!writtenApiKeyCheck.ok) {
+    throw new Error(
+      `refusing to write Bazarr config.yaml: ${writtenApiKeyCheck.reason}`,
+    );
   }
   const writtenApiKey = readExistingBazarrApiKey(content);
   if (
@@ -502,10 +509,10 @@ export async function runInstall(
         );
       }
       if (preflightBazarrRaw !== null && !isEmptyBazarrYaml(preflightBazarrRaw)) {
-        const preflightCaseConflicts = findCaseConflictingBazarrSections(preflightBazarrRaw);
-        if (preflightCaseConflicts.length > 0) {
+        const preflightSectionConflicts = findConflictingBazarrSections(preflightBazarrRaw);
+        if (preflightSectionConflicts.length > 0) {
           throw new Error(
-            `Bazarr+ config.yaml at ${preflightBazarrPath} has non-lowercase top-level section(s) (${preflightCaseConflicts.join(", ")}) that conflict with Dynaconf case-insensitive loading; consolidate them into lowercase section names and re-run.`,
+            `Bazarr+ config.yaml at ${preflightBazarrPath} has conflicting top-level key(s) (${preflightSectionConflicts.join(", ")}) that shadow or override lowercase Dynaconf sections; consolidate them under lowercase nested sections and re-run.`,
           );
         }
         const preflightKey = readExistingBazarrApiKey(preflightBazarrRaw);
@@ -918,6 +925,10 @@ export async function runInstall(
           : undefined;
       const existingKeyEncrypted =
         existingBazarrYaml !== undefined && hasEncryptedBazarrApiKey(existingBazarrYaml);
+      const hasUsableStoredBazarrKey =
+        typeof apiKeys["bazarr"] === "string" &&
+        isHttpHeaderSafeBazarrApiKey(apiKeys["bazarr"]) &&
+        !isDynaconfConverterDirective(apiKeys["bazarr"]);
       let forceApiKey = false;
       if (existingBazarrApiKey) {
         if (
@@ -938,13 +949,13 @@ export async function runInstall(
         // (e.g. legacy URLSafeSerializer or missing secrets_encryption_key).
         // Never resurrect a potentially revoked stored key: validate it against
         // the running API first, and only mint a brand-new key if rejected or
-        // absent.
-        if (!apiKeys["bazarr"]) {
+        // absent/unusable.
+        if (!hasUsableStoredBazarrKey) {
           apiKeys["bazarr"] = generateApiKey();
           forceApiKey = true;
           log.info(
             "bazarr-config",
-            "minted fresh Bazarr API key to replace undecryptable ciphertext (state had no stored key)",
+            "minted fresh Bazarr API key to replace undecryptable ciphertext (state had no usable stored key)",
           );
         } else {
           const probe = await probeStoredBazarrApiKey(apiKeys["bazarr"]);
@@ -962,7 +973,7 @@ export async function runInstall(
             );
           }
         }
-      } else if (!apiKeys["bazarr"]) {
+      } else if (!hasUsableStoredBazarrKey) {
         apiKeys["bazarr"] = generateApiKey();
         forceApiKey = existingBazarrYaml !== undefined;
       }

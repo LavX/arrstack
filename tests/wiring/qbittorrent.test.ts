@@ -42,7 +42,8 @@ describe("configureQbit login handling (qBittorrent 5.x)", () => {
 
   test("accepts a 204 login with a QBT_SID_<port> cookie and wires categories/prefs", async () => {
     const calls: string[] = [];
-    globalThis.fetch = (async (url: any) => {
+    const categories: Array<{ category: string; savePath: string }> = [];
+    globalThis.fetch = (async (url: any, init: any) => {
       const u = String(url);
       calls.push(u);
       if (u.endsWith("/auth/login")) {
@@ -51,10 +52,18 @@ describe("configureQbit login handling (qBittorrent 5.x)", () => {
           headers: { "set-cookie": "QBT_SID_8080=sessioncookie; HttpOnly; SameSite=Lax; path=/" },
         });
       }
+      if (u.includes("createCategory")) {
+        const params = new URLSearchParams(String(init?.body));
+        categories.push({
+          category: params.get("category") ?? "",
+          savePath: params.get("savePath") ?? "",
+        });
+      }
       return new Response("Ok.", { status: 200 });
     }) as any;
     await expect(configureQbit("admin", "pw", "http://qbit.test")).resolves.toBeUndefined();
     expect(calls.some((c) => c.includes("createCategory"))).toBe(true);
+    expect(categories).toContainEqual({ category: "sportarr", savePath: "/data/torrents/sports" });
     expect(calls.some((c) => c.includes("setPreferences"))).toBe(true);
   });
 

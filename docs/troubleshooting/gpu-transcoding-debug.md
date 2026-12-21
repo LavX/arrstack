@@ -2,7 +2,7 @@
 
 How the installer finds your GPU, how to override it, and how to prove the transcode is actually running on the hardware you expect.
 
-Relevant services: `jellyfin` and `tdarr` both carry `hwaccelSupport: true` in the catalog.
+Relevant services: `jellyfin`, `tdarr`, and `sportarr` carry `hwaccelSupport: true` in the catalog.
 
 ---
 
@@ -47,7 +47,7 @@ jq '.gpu.vendor = "intel"' ~/arrstack/state.json > /tmp/s && mv /tmp/s ~/arrstac
 arrstack install --resume
 ```
 
-Setting `"none"` drops every GPU-specific mount and group from Jellyfin/Tdarr. It is the right choice if you want to keep things simple and you have CPU headroom.
+Setting `"none"` drops every GPU-specific mount and group from Jellyfin, Tdarr, and Sportarr. It is the right choice if you want to keep things simple and you have CPU headroom.
 
 ---
 

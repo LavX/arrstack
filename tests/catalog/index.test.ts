@@ -18,16 +18,28 @@ test("getService returns sonarr with correct image", () => {
   expect(sonarr!.category).toBe("arr");
 });
 
+test("getService returns sportarr as optional arr service on port 1867", () => {
+  const sportarr = getService("sportarr");
+  expect(sportarr).toBeDefined();
+  expect(sportarr!.image).toBe("sportarr/sportarr");
+  expect(sportarr!.category).toBe("arr");
+  expect(sportarr!.adminPort).toBe(1867);
+  expect(sportarr!.health).toEqual({ type: "http", path: "/ping", port: 1867 });
+  expect(sportarr!.hwaccelSupport).toBe(true);
+  expect(sportarr!.default).toBe(false);
+});
+
 test("getDefaultServices returns only default-true", () => {
   const defaults = getDefaultServices();
   expect(defaults.length).toBeGreaterThan(0);
   for (const svc of defaults) {
     expect(svc.default).toBe(true);
   }
-  // tdarr and gluetun are not defaults
+  // tdarr, gluetun, and sportarr are not defaults
   const ids = defaults.map((s) => s.id);
   expect(ids).not.toContain("tdarr");
   expect(ids).not.toContain("gluetun");
+  expect(ids).not.toContain("sportarr");
 });
 
 test("getServicesByIds returns matching subset", () => {

@@ -82,6 +82,7 @@ function makeDeps(overrides: Partial<UpdateDeps> = {}): { deps: UpdateDeps; call
     },
     checkHealth: async () => true,
     seedArrAdmin: async () => "exists",
+    seedSportarrAdmin: async () => "exists",
     execFn: async (cmd) => {
       const argv = Array.isArray(cmd) ? cmd : [cmd];
       if (argv.includes("config") && argv.includes("--format")) {
@@ -863,6 +864,38 @@ test("runUpdate seeds arr admin credentials from admin.txt after a failed instal
   expect(calls[0].apiVersion).toBe("v3");
   const logTxt = readFileSync(join(dir, "update.log"), "utf-8");
   expect(logTxt).toContain("sonarr: seeded admin credentials");
+});
+
+test("runUpdate verifies sportarr admin credentials using the live config.xml API key", async () => {
+  const dir = makeInstallDir();
+  writeFileSync(join(dir, "admin.txt"), "username: admin\npassword: s3cret-pw\ngenerated: now\n");
+  mkdirSync(join(dir, "config", "sportarr"), { recursive: true });
+  writeFileSync(
+    join(dir, "config", "sportarr", "config.xml"),
+    "<Config><ApiKey>live-sportarr-key</ApiKey></Config>\n",
+  );
+  writeState(dir, {
+    ...VALID_STATE,
+    install_dir: dir,
+    services_enabled: ["sonarr", "sportarr"],
+    api_keys: { sonarr: "s-key", sportarr: "stale-key" },
+  });
+
+  const sportarrCalls: Array<{ apiKey: string; username: string; password: string }> = [];
+  const { deps } = makeDeps({
+    seedSportarrAdmin: async (opts) => {
+      sportarrCalls.push({ apiKey: opts.apiKey, username: opts.username, password: opts.password });
+      return "seeded";
+    },
+  });
+
+  await silently(() => runUpdate(dir, deps));
+
+  expect(sportarrCalls).toEqual([
+    { apiKey: "live-sportarr-key", username: "admin", password: "s3cret-pw" },
+  ]);
+  const logTxt = readFileSync(join(dir, "update.log"), "utf-8");
+  expect(logTxt).toContain("sportarr: seeded admin credentials");
 });
 
 test("runUpdate skips arr admin seeding when admin.txt is missing", async () => {

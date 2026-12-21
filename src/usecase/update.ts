@@ -62,6 +62,12 @@ import {
   type ArrAuthOptions,
   type SeedArrAdminResult,
 } from "../wiring/arr-auth.js";
+import { readExistingSportarrApiKey } from "../renderer/sportarr-config.js";
+import {
+  seedSportarrAdmin,
+  type SportarrAuthOptions,
+  type SeedSportarrAdminResult,
+} from "../wiring/sportarr.js";
 
 export interface UpdateDeps {
   runStreaming: (argv: string[], onLine: (line: string) => void) => Promise<{ ok: boolean; code: number | null }>;
@@ -69,6 +75,7 @@ export interface UpdateDeps {
   pruneImages: () => Promise<{ ok: boolean; message: string }>;
   checkHealth: (url: string, timeoutMs: number) => Promise<boolean>;
   seedArrAdmin: (opts: ArrAuthOptions) => Promise<SeedArrAdminResult>;
+  seedSportarrAdmin: (opts: SportarrAuthOptions) => Promise<SeedSportarrAdminResult>;
   execFn: ExecFn;
   legacyConfirmTimeoutMs: number;
   legacyConfirmIntervalMs: number;
@@ -107,6 +114,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     pruneImages: deps?.pruneImages ?? defaultPruneImages,
     checkHealth: deps?.checkHealth ?? defaultCheckHealth,
     seedArrAdmin: deps?.seedArrAdmin ?? seedArrAdmin,
+    seedSportarrAdmin: deps?.seedSportarrAdmin ?? seedSportarrAdmin,
     execFn: deps?.execFn ?? exec,
     legacyConfirmTimeoutMs: deps?.legacyConfirmTimeoutMs ?? 30_000,
     legacyConfirmIntervalMs: deps?.legacyConfirmIntervalMs ?? 2000,
@@ -650,7 +658,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     // admin user, so the password in admin.txt cannot log in. Seed any arr that
     // has no user yet. Best-effort: never fail an update over this.
     const seedStart = d.now();
-    await reseedArrAdmins(installDir, activeState, d.seedArrAdmin, logAndEcho);
+    await reseedArrAdmins(installDir, activeState, d.seedArrAdmin, d.seedSportarrAdmin, logAndEcho);
     phaseTimes["seed-arr-admins"] = d.now() - seedStart;
 
     // Provider Hub & 2.8 migration: reconcile default subtitle providers in
@@ -958,10 +966,12 @@ async function reseedArrAdmins(
   installDir: string,
   state: State,
   seed: UpdateDeps["seedArrAdmin"],
+  seedSportarr: UpdateDeps["seedSportarrAdmin"],
   log: (line: string) => void,
 ): Promise<void> {
   const targets = ARR_AUTH_TARGETS.filter((t) => state.services_enabled.includes(t.id));
-  if (targets.length === 0) return;
+  const hasSportarr = state.services_enabled.includes("sportarr");
+  if (targets.length === 0 && !hasSportarr) return;
 
   const creds = readAdminCredentials(installDir);
   if (!creds) {
@@ -986,6 +996,37 @@ async function reseedArrAdmins(
     } catch (err) {
       log(
         `[update]   warning: could not verify ${target.id} admin login: ${(err as Error).message}`,
+      );
+    }
+  }
+
+  if (hasSportarr) {
+    let sportarrKey = state.api_keys["sportarr"] ?? "";
+    try {
+      const xml = readRegularFileNoFollow(installDir, join(installDir, "config", "sportarr", "config.xml"));
+      const liveKey = xml !== null ? readExistingSportarrApiKey(xml) : undefined;
+      if (liveKey) sportarrKey = liveKey;
+    } catch (err) {
+      if (err instanceof UnsafePathError) throw err;
+    }
+    if (!sportarrKey) {
+      log("[update]   warning: could not verify sportarr admin login: API key missing");
+      return;
+    }
+    try {
+      const result = await seedSportarr({
+        apiKey: sportarrKey,
+        username: state.admin.username,
+        password: creds.password,
+      });
+      log(
+        `[update]   sportarr: ${
+          result === "seeded" ? "seeded admin credentials" : "admin login already configured"
+        }`,
+      );
+    } catch (err) {
+      log(
+        `[update]   warning: could not verify sportarr admin login: ${(err as Error).message}`,
       );
     }
   }

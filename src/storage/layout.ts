@@ -2,8 +2,8 @@ import { mkdirSync, chownSync } from "fs";
 import { join } from "path";
 
 const PRIMARY_DIRS = [
-  "torrents/tv", "torrents/movies", "torrents/music", "torrents/books",
-  "media/tv", "media/movies", "media/music",
+  "torrents/tv", "torrents/movies", "torrents/music", "torrents/books", "torrents/sports",
+  "media/tv", "media/movies", "media/music", "media/sports",
 ];
 
 // Installer-managed subdirectories derived from storage_root (including parent
@@ -15,17 +15,19 @@ export const PRIMARY_STORAGE_SUBDIRS = [
   "torrents/movies",
   "torrents/music",
   "torrents/books",
+  "torrents/sports",
   "media",
   "media/tv",
   "media/movies",
   "media/music",
+  "media/sports",
   "transcode_cache",
 ] as const;
 
-// Subdirs created inside each extra (additional drive) path so Sonarr/Radarr
-// root folders and Jellyfin library paths like /data/extra-0/tv resolve to
-// real directories.
-export const EXTRA_STORAGE_SUBDIRS = ["tv", "movies"] as const;
+// Subdirs created inside each extra (additional drive) path so Sonarr/Radarr/
+// Sportarr root folders and Jellyfin library paths like /data/extra-0/tv
+// resolve to real directories.
+export const EXTRA_STORAGE_SUBDIRS = ["tv", "movies", "sports"] as const;
 const EXTRA_DIRS = EXTRA_STORAGE_SUBDIRS;
 
 function mkOrThrow(full: string, root: string): void {

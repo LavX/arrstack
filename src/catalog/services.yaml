@@ -101,6 +101,28 @@ services:
     requiresAdminAuth: false
     apiKeyEnv: RADARR__AUTH__APIKEY
 
+  - id: sportarr
+    name: Sportarr
+    description: Sports event management and automation (UFC, F1, football, etc.)
+    category: arr
+    image: sportarr/sportarr
+    tag: "latest"
+    ports: [1867]
+    adminPort: 1867
+    configPath: /config
+    mounts:
+      data: /data
+    envVars:
+      UMASK: "022"
+    dependsOn: [prowlarr]
+    health:
+      type: http
+      path: /ping
+      port: 1867
+    default: false
+    requiresAdminAuth: false
+    hwaccelSupport: true
+
   - id: bazarr
     name: Bazarr+
     description: "Enhanced subtitle manager with built-in AI translation, OCR, and plugin hubs"
@@ -113,7 +135,7 @@ services:
     mounts:
       data: /data
     envVars: {}
-    dependsOn: [sonarr, radarr, flaresolverr]
+    dependsOn: [sonarr, radarr, sportarr, flaresolverr]
     health:
       # /api/system/ping is the documented unauthenticated readiness probe
       # (bazarr/api/system/ping.py). Returns 200 {"status":"OK"} once the

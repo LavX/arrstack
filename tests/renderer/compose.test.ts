@@ -358,6 +358,32 @@ describe("renderCompose", () => {
     expect(output).toContain("105");
     expect(output).toContain("44");
   });
+
+  test("sportarr renders with port 1867, /data mount, UMASK=022, /ping healthcheck, GPU passthrough, and bazarr depends_on", () => {
+    const services = getServices(["prowlarr", "sportarr", "bazarr"]);
+    const opts = {
+      ...baseOpts,
+      extraPaths: ["/mnt/drive2"],
+      gpu: { vendor: "intel" as const, render_gid: 105, video_gid: 44 },
+    };
+    const ctx = buildComposeContext(services, opts);
+    const sportarr = ctx.services.find((s) => s.id === "sportarr")!;
+    expect(sportarr.image).toBe("sportarr/sportarr");
+    expect(sportarr.ports).toEqual([{ binding: "0.0.0.0:1867:1867" }]);
+    expect(sportarr.extraEnv).toContainEqual({ key: "UMASK", value: "022" });
+    expect(sportarr.dataMounts).toContainEqual({ src: baseOpts.storageRoot, dst: "/data" });
+    expect(sportarr.dataMounts).toContainEqual({ src: "/mnt/drive2", dst: "/data/extra-0" });
+    expect(sportarr.devices).toContain("/dev/dri/renderD128");
+    expect(sportarr.healthcheck?.test).toContain("http://127.0.0.1:1867/ping");
+    expect(sportarr.dependsOn).toContainEqual({ service: "prowlarr" });
+
+    const bazarr = ctx.services.find((s) => s.id === "bazarr")!;
+    expect(bazarr.dependsOn).toContainEqual({ service: "sportarr" });
+
+    // Without sportarr enabled, bazarr drops the sportarr depends_on edge
+    const withoutSportarr = buildComposeContext(getServices(["bazarr"]), baseOpts);
+    expect(withoutSportarr.services[0].dependsOn).toEqual([]);
+  });
 });
 
 describe("healthchecks + deunhealth reboot self-heal", () => {

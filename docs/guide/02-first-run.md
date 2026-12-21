@@ -31,7 +31,7 @@ Everything the installer manages sits under two roots.
 | `~/arrstack/docker-compose.yml`             | 0o644 | Generated compose file |
 | `~/arrstack/config/<service>/`              | 0o755 | Per-service persistent config |
 | `~/arrstack/data/torrents/{tv,movies,...}/` | 0o755 | In-progress and completed downloads |
-| `~/arrstack/data/media/{tv,movies,music}/`  | 0o755 | Libraries Jellyfin scans |
+| `~/arrstack/data/media/{tv,movies,music,sports}/` | 0o755 | Libraries Jellyfin scans |
 
 Do not edit `state.json` by hand. Use `arrstack install --resume` to change wizard choices.
 
@@ -44,10 +44,10 @@ On a healthy run the auto-wiring sequence does all of the following without you 
 3. Waits for Jellyfin `/Startup/User` to return 200, walks the Startup Wizard, creates the admin user, and calls `POST /Users/{id}/Policy` with `IsAdministrator: true` to close the 10.11 admin-flag gap. Then creates libraries: Movies at `/data/media/movies`, TV at `/data/media/tv`, Music at `/data/media/music`.
 4. Runs Jellyseerr's 4-step bootstrap: `POST /api/v1/auth/jellyfin` with `serverType: 2` and `hostname: "jellyfin"`, `GET /api/v1/settings/jellyfin/library?sync=true`, `GET /api/v1/settings/jellyfin/library?enable=<ids>`, `POST /api/v1/settings/initialize`.
 5. Configures Bazarr+ languages + default profile via `POST /api/system/settings`, with each profile item carrying `audio_exclude`, `audio_only_include`, `hi`, and `forced` flags (all four required, omitting any triggers a `KeyError` on the first scan).
-6. Creates qBittorrent categories `tv`, `movies`, `music`, `books` and pushes TRaSH preferences (`save_path: /data/torrents`, `max_ratio_enabled: false`, etc.).
-7. Seeds the admin user via `PUT /api/v{N}/config/host` on Sonarr (v3), Radarr (v3), and Prowlarr (v1). Body sets `authenticationMethod: "forms"`, `authenticationRequired: "enabled"`, `username`, `password`, `passwordConfirmation`. Sonarr/Radarr return 202, Prowlarr returns 200, both are accepted.
-8. Registers Sonarr and Radarr in Prowlarr as apps (`implementation: "Sonarr"`/`"Radarr"`, `syncLevel: "fullSync"`), creates the `flaresolverr` tag and FlareSolverr indexer-proxy, then pushes 8 public indexers with the tag stamped in the POST body (required for FS routing): 1337x, TorrentGalaxyClone, EZTV, The Pirate Bay, YTS, LimeTorrents, Torrent Downloads, Magnet Cat.
-9. Configures Sonarr and Radarr root folders (`/data/media/tv`, `/data/media/movies`) and adds qBittorrent as the download client with the matching TRaSH category.
+6. Creates qBittorrent categories `tv`, `movies`, `music`, `books`, and `sportarr` and pushes TRaSH preferences (`save_path: /data/torrents`, `max_ratio_enabled: false`, etc.).
+7. Seeds the admin user via `PUT /api/v{N}/config/host` on Sonarr (v3), Radarr (v3), and Prowlarr (v1), and via `PUT /api/settings` on Sportarr when enabled. Sonarr/Radarr return 202, Prowlarr and Sportarr return 200; both are accepted.
+8. Registers Sonarr, Radarr, and (when enabled) Sportarr in Prowlarr as apps (`syncLevel: "fullSync"`), creates the `flaresolverr` tag and FlareSolverr indexer-proxy, then pushes 8 public indexers with the tag stamped in the POST body (required for FS routing): 1337x, TorrentGalaxyClone, EZTV, The Pirate Bay, YTS, LimeTorrents, Torrent Downloads, Magnet Cat.
+9. Configures Sonarr, Radarr, and (when enabled) Sportarr root folders (`/data/media/tv`, `/data/media/movies`, `/data/media/sports`) and adds qBittorrent as the download client with the matching TRaSH category. When both Bazarr+ and Sportarr are enabled, also links Sportarr in Bazarr+ natively (`POST /api/system/arr-instances` and `use_sportarr=true`) and adds a Sports library in Jellyfin.
 10. Links Jellyseerr to Sonarr and Radarr via `POST /api/v1/settings/{sonarr,radarr}` with `activeProfileId: 1` and `activeDirectory` set to the root folder. A second login first against `/api/v1/auth/jellyfin` omits `hostname` because Jellyseerr returns HTTP 500 if `hostname` is already configured.
 11. Reads the Trailarr API key from `~/arrstack/config/trailarr/.env` (match: `^API_KEY=['"]?...['"]?$`), replaces the default `admin/trailarr` login via `PUT /api/v1/settings/updatelogin`, then adds Sonarr and Radarr connections with `monitor: "new"`.
 12. Runs `docker compose run --rm recyclarr sync` once (5-minute timeout) to apply the inline v8 quality profiles (`WEB-1080p` for Sonarr, `HD Bluray + WEB` for Radarr).

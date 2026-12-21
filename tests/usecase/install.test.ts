@@ -3368,6 +3368,40 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           }),
         ).rejects.toThrow(/auth\.type changed to an invalid\/missing value.*expected auth\.type: null/i);
         expect(invalidPullRestarts).toBe(0);
+
+        // Zero-byte / comment-only config.yaml during deploy while pending restart expected
+        // auth.type: null is treated as missing (recreated with type: null), NOT invalid auth.
+        writeFileSync(ntfCfgPath, "auth:\n  type: null\n  apikey: ntf-key\ngeneral:\n  flask_secret_key: plain-flask\n");
+        let emptyPullRestarts = 0;
+        await runInstall(ntfState, "SomePass123!", () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            if (argv.includes("pull")) {
+              writeFileSync(ntfCfgPath, "");
+            }
+            if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+              return { ok: true, code: 0, stdout: "bz-old-cid\n", stderr: "" };
+            }
+            if (argv.includes("inspect") && argv.includes("bz-old-cid")) {
+              return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
+            }
+            if (argv.includes("restart") && argv.includes("bazarr")) {
+              emptyPullRestarts += 1;
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        });
+        expect(emptyPullRestarts).toBe(1);
+        expect(readFileSync(ntfCfgPath, "utf-8")).toContain("type: null");
+        expect(readState(nullToFormDir)?.bazarr_restart_pending).toBeUndefined();
       }
     } finally {
       globalThis.fetch = origFetch;

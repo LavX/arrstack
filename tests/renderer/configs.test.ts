@@ -640,6 +640,11 @@ describe("bazarr config.yaml", () => {
     expect(
       bazarrConfigMatchesPasswordHash(mergedSectionAlias, opts.passwordHash, "basic", opts.username),
     ).toBe(true);
+    // Anchor source sections remain completely untouched (not mutated by edits to auth/general).
+    const parsedSectionAlias = YAML.parse(mergedSectionAlias);
+    expect(parsedSectionAlias.defaults.session_generation).toBe(700);
+    expect(parsedSectionAlias.defaults.type).toBe("basic");
+    expect(parsedSectionAlias.gen_defaults.secrets_encryption_key).toBe("keep-master-key");
 
     const mergeKeyYaml = [
       "base: &b",
@@ -656,6 +661,93 @@ describe("bazarr config.yaml", () => {
     expect(readExistingBazarrApiKey(mergedMergeKey)).toBe("merge-key-api");
     expect(
       bazarrConfigMatchesPasswordHash(mergedMergeKey, opts.passwordHash, "basic", opts.username),
+    ).toBe(true);
+
+    // Root-level `<<:` merge keys preserve inherited auth/general sections and session_generation.
+    const rootMergeYaml = [
+      "<<:",
+      "  auth:",
+      "    type: form",
+      "    apikey: root-merge-key",
+      "    session_generation: 57",
+      "    cookie_secure: always",
+      "  general:",
+      "    enabled_providers:",
+      "      - foo",
+      "    secrets_encryption_key: master",
+      "",
+    ].join("\n");
+    expect(readExistingBazarrSessionGeneration(rootMergeYaml)).toBe(57n);
+    const mergedRootMerge = mergeBazarrConfig(rootMergeYaml, { ...opts, sessionGeneration: 1n }, {
+      syncCredentials: true,
+    });
+    const parsedRootMerge = YAML.parse(mergedRootMerge);
+    expect(parsedRootMerge.auth.session_generation).toBe(58);
+    expect(parsedRootMerge.auth.cookie_secure).toBe("always");
+    expect(parsedRootMerge.general.enabled_providers).toEqual(["foo"]);
+    expect(parsedRootMerge.general.secrets_encryption_key).toBe("master");
+
+    // Inline anchors inside expanded `<<:` pairs (`<<: &arr` and `<<: { type: &t form }`)
+    // are rescued before removing the merge pair so sibling and untouched sections stay intact.
+    const inlineAnchorMergeYaml = [
+      "auth:",
+      "  type: form",
+      "  apikey: inline-key",
+      "sonarr:",
+      "  <<: &arr",
+      "    ip: remote",
+      "    ssl: true",
+      "radarr:",
+      "  <<: *arr",
+      "untouched:",
+      "  ref: *arr",
+      "",
+    ].join("\n");
+    const mergedInlineAnchor = mergeBazarrConfig(inlineAnchorMergeYaml, opts, {
+      syncCredentials: true,
+    });
+    const parsedInlineAnchor = YAML.parse(mergedInlineAnchor, { merge: true });
+    expect(parsedInlineAnchor.sonarr.ip).toBe("remote");
+    expect(parsedInlineAnchor.sonarr.ssl).toBe(true);
+    expect(parsedInlineAnchor.radarr.ip).toBe("remote");
+    expect(parsedInlineAnchor.radarr.ssl).toBe(true);
+    expect(parsedInlineAnchor.untouched.ref).toEqual({ ip: "remote", ssl: true });
+
+    const nestedInlineAnchorYaml = [
+      "auth:",
+      "  <<:",
+      "    type: &t form",
+      "    apikey: nested-key",
+      "general:",
+      "  x: *t",
+      "",
+    ].join("\n");
+    const mergedNestedInline = mergeBazarrConfig(nestedInlineAnchorYaml, opts, {
+      syncCredentials: true,
+    });
+    expect(YAML.parse(mergedNestedInline).general.x).toBe("form");
+
+    // Port validation enforces Bazarr+'s 1..65535 integer range (preserving `9_999`, replacing `65536`),
+    // and whitespace-only credentials are replaced even when syncCredentials is false.
+    const portAndBlankYaml = [
+      "auth:",
+      "  type: form",
+      "  apikey: keep-key",
+      '  username: "   "',
+      '  password: "   "',
+      "sonarr:",
+      "  ip: remote",
+      "  port: 9_999",
+      "radarr:",
+      "  port: 65536",
+      "",
+    ].join("\n");
+    const mergedPortBlank = mergeBazarrConfig(portAndBlankYaml, opts, { syncCredentials: false });
+    expect(mergedPortBlank).toContain("port: 9_999");
+    expect(mergedPortBlank).toContain("port: 7878");
+    expect(mergedPortBlank).not.toContain("65536");
+    expect(
+      bazarrConfigMatchesPasswordHash(mergedPortBlank, opts.passwordHash, "form", opts.username),
     ).toBe(true);
 
     // Truthy non-string or blank auth.apikey (`!!int 123`, `!!bool true`, `"   "`) is replaced

@@ -242,7 +242,12 @@ export function writeBazarrConfigFile(
   if (!authCheck.ok) {
     throw new Error(`refusing to write invalid Bazarr config.yaml (${authCheck.reason})`);
   }
-  if (!hasEncryptedBazarrApiKey(content) && !readExistingBazarrApiKey(content)) {
+  const writtenApiKey = readExistingBazarrApiKey(content);
+  if (
+    !hasEncryptedBazarrApiKey(content) &&
+    (!writtenApiKey ||
+      ((outcome === "created" || mergeOpts.forceApiKey) && writtenApiKey !== opts.bazarrApiKey))
+  ) {
     throw new Error(
       "refusing to write Bazarr config.yaml: auth.apikey failed YAML round-trip check",
     );

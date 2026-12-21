@@ -222,18 +222,18 @@ export function readExistingBazarrApiKey(existingYaml: string): string | undefin
       general?: { secrets_encryption_key?: unknown };
     } | null;
     const key = parsed?.auth?.apikey;
-    if (typeof key !== "string") return undefined;
-    const trimmed = key.trim();
-    if (!trimmed) return undefined;
-    if (!isEncryptedBazarrSecret(trimmed)) {
-      return trimmed;
+    if (typeof key !== "string" || key.trim().length === 0) return undefined;
+    if (!isEncryptedBazarrSecret(key)) {
+      // Preserve plaintext API key verbatim (Bazarr+'s _safe_apikey_compare
+      // compares X-API-KEY byte-for-byte without trimming).
+      return key;
     }
     const masterKey = parsed?.general?.secrets_encryption_key;
     if (typeof masterKey !== "string" || !masterKey.trim()) {
       return undefined;
     }
-    const decrypted = decryptBazarrFernetSecret(trimmed, masterKey)?.trim();
-    return decrypted ? decrypted : undefined;
+    const decrypted = decryptBazarrFernetSecret(key, masterKey);
+    return decrypted !== undefined && decrypted.trim().length > 0 ? decrypted : undefined;
   } catch {
     return undefined;
   }
@@ -343,9 +343,49 @@ function getMapEntryWithMerge(
   return undefined;
 }
 
+// Before removing a `<<` merge pair from `doc`, materialize any `Alias`
+// elsewhere in `doc` that points to an anchor defined inline inside the
+// removed pair (e.g. `sonarr: { <<: &arr { ... } }` referenced by `radarr: { <<: *arr }`
+// or an untouched section) so removing the merge pair never orphans aliases or
+// silently drops keys from sibling sections.
+function rescueInlineAnchorsBeforeRemoving(doc: YAML.Document, removedPair: Pair): void {
+  const removedAnchors = new Map<string, any>();
+  visit(removedPair.value as any, {
+    Node(_key, n) {
+      if (n && typeof n === "object" && "anchor" in n) {
+        const anchorName = (n as { anchor?: string }).anchor;
+        if (typeof anchorName === "string" && anchorName.length > 0) {
+          removedAnchors.set(anchorName, n);
+        }
+      }
+    },
+  });
+  if (removedAnchors.size === 0) return;
+
+  for (let pass = 0; pass < 8; pass += 1) {
+    let replacedAny = false;
+    visit(doc, {
+      Pair(_key, pair) {
+        if (pair === removedPair) return visit.SKIP;
+        return undefined;
+      },
+      Alias(_key, alias) {
+        const target = removedAnchors.get(alias.source);
+        if (!target || typeof target.clone !== "function") return undefined;
+        const cloned = target.clone();
+        stripAnchorsRecursive(cloned);
+        replacedAny = true;
+        return cloned;
+      },
+    });
+    if (!replacedAny) break;
+  }
+}
+
 // Expand any `<<` merge keys on a YAMLMap directly onto the map (cloning merged
-// pairs without duplicating YAML anchors) so AST edits preserve inherited keys
-// and match `YAML.parse(..., { merge: true })` / ruamel semantics.
+// pairs without duplicating YAML anchors, and rescuing any inline anchors
+// referenced elsewhere in `doc` before removing the `<<` pair) so AST edits
+// preserve inherited keys and match `YAML.parse(..., { merge: true })` / ruamel.
 function expandMergeKeysInMap(
   doc: YAML.Document,
   map: YAMLMap,
@@ -402,13 +442,16 @@ function expandMergeKeysInMap(
       }
     }
   }
+  for (const mergePair of mergePairs) {
+    rescueInlineAnchorsBeforeRemoving(doc, mergePair);
+  }
   map.items = map.items.filter((pair) => !isYamlMergeKey(pair.key));
   for (const pair of toAdd) {
     map.items.push(pair);
   }
 }
 
-function parseBazarrSessionGenerationNode(node: unknown, doc?: YAML.Document): bigint | undefined {
+function parseBazarrNonNegativeIntNode(node: unknown, doc?: YAML.Document): bigint | undefined {
   const resolved = doc ? resolveYamlNode(doc, node) : node;
   if (!isScalar(resolved)) return undefined;
   // Reject explicit non-int YAML tags (e.g. `!!str 5`), matching Bazarr+'s
@@ -449,10 +492,11 @@ export function readExistingBazarrSessionGeneration(existingYaml: string): bigin
   try {
     const doc = YAML.parseDocument(existingYaml, { intAsBigInt: true, merge: true });
     if (doc.errors.length > 0 || !isMap(doc.contents)) return undefined;
-    const authSection = resolveYamlNode(doc, doc.get("auth", true));
+    const rawAuth = getMapEntryWithMerge(doc, doc.contents, "auth");
+    const authSection = resolveYamlNode(doc, rawAuth);
     if (!isMap(authSection)) return undefined;
     const genNode = getMapEntryWithMerge(doc, authSection, "session_generation");
-    return parseBazarrSessionGenerationNode(genNode, doc);
+    return parseBazarrNonNegativeIntNode(genNode, doc);
   } catch {
     return undefined;
   }
@@ -630,6 +674,10 @@ export function mergeBazarrConfig(
   if (outDoc.errors.length > 0 || !isMap(outDoc.contents)) {
     throw new Error("existing Bazarr config.yaml is not a YAML mapping");
   }
+  // Expand any root-level `<<:` merge keys first so inherited top-level
+  // sections (`auth`, `general`, `sonarr`, `radarr`) are materialized before
+  // section edits instead of being shadowed by empty replacement maps.
+  expandMergeKeysInMap(outDoc, outDoc.contents);
 
   const ensureSection = (name: string): void => {
     const existing = outDoc.get(name, true);
@@ -653,9 +701,12 @@ export function mergeBazarrConfig(
   };
   const isNonEmptyString = (val: unknown): val is string =>
     typeof val === "string" && val.trim().length > 0;
-  const isPositiveInt = (val: unknown): boolean =>
-    (typeof val === "bigint" && val > 0n) ||
-    (typeof val === "number" && Number.isInteger(val) && val > 0);
+  // Bazarr+ validates Sonarr/Radarr ports as integers in 1..65535
+  // (bazarr/app/config.py:1110, 1194).
+  const isValidBazarrPort = (section: string, key: string): boolean => {
+    const port = parseBazarrNonNegativeIntNode(outDoc.getIn([section, key], true), outDoc);
+    return port !== undefined && port >= 1n && port <= 65535n;
+  };
   const getVal = (section: string, key: string): unknown => {
     const resolved = resolveYamlNode(outDoc, outDoc.getIn([section, key], true));
     return isScalar(resolved) ? resolved.value : outDoc.getIn([section, key]);
@@ -707,12 +758,10 @@ export function mergeBazarrConfig(
   const nextAuthType = getVal("auth", "type");
   const authDisabled = nextAuthType === null;
   if (!authDisabled) {
-    const curUser = getVal("auth", "username");
-    if (mergeOpts.syncCredentials || typeof curUser !== "string" || curUser.length === 0) {
+    if (mergeOpts.syncCredentials || !isNonEmptyString(getVal("auth", "username"))) {
       replaceScalarClean(["auth", "username"], opts.username);
     }
-    const curPass = getVal("auth", "password");
-    if (mergeOpts.syncCredentials || typeof curPass !== "string" || curPass.length === 0) {
+    if (mergeOpts.syncCredentials || !isNonEmptyString(getVal("auth", "password"))) {
       replaceScalarClean(["auth", "password"], opts.passwordHash);
     }
   }
@@ -722,7 +771,7 @@ export function mergeBazarrConfig(
     prevAuthPassword !== getVal("auth", "password");
   if (loginChanged) {
     const prevGen =
-      parseBazarrSessionGenerationNode(outDoc.getIn(["auth", "session_generation"], true), outDoc) ??
+      parseBazarrNonNegativeIntNode(outDoc.getIn(["auth", "session_generation"], true), outDoc) ??
       0n;
     const requestedGen =
       typeof opts.sessionGeneration === "bigint" && opts.sessionGeneration >= 0n
@@ -760,7 +809,7 @@ export function mergeBazarrConfig(
       replaceScalarClean(["sonarr", "apikey"], opts.sonarrApiKey);
     }
     if (!isNonEmptyString(getVal("sonarr", "ip"))) replaceScalarClean(["sonarr", "ip"], "sonarr");
-    if (!isPositiveInt(getVal("sonarr", "port"))) replaceScalarClean(["sonarr", "port"], 8989);
+    if (!isValidBazarrPort("sonarr", "port")) replaceScalarClean(["sonarr", "port"], 8989);
     if (!hasKey("general", "use_sonarr") || getVal("general", "use_sonarr") === undefined) {
       replaceScalarClean(["general", "use_sonarr"], true);
     }
@@ -772,7 +821,7 @@ export function mergeBazarrConfig(
       replaceScalarClean(["radarr", "apikey"], opts.radarrApiKey);
     }
     if (!isNonEmptyString(getVal("radarr", "ip"))) replaceScalarClean(["radarr", "ip"], "radarr");
-    if (!isPositiveInt(getVal("radarr", "port"))) replaceScalarClean(["radarr", "port"], 7878);
+    if (!isValidBazarrPort("radarr", "port")) replaceScalarClean(["radarr", "port"], 7878);
     if (!hasKey("general", "use_radarr") || getVal("general", "use_radarr") === undefined) {
       replaceScalarClean(["general", "use_radarr"], true);
     }

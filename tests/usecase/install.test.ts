@@ -2871,7 +2871,29 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         ).rejects.toThrow(/Cannot load.*state\.json.*left untouched/i);
         expect(readFileSync(join(corruptDir, "state.json"), "utf-8")).toBe("{corrupt-json-content");
         expect(existsSync(join(corruptDir, "install.log"))).toBe(false);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+      for (const d of dirsToClean) {
+        rmSync(d, { recursive: true, force: true });
+      }
+    }
+  });
 
+  test("Interrupted username change, pending auth mode recovery, null-expectation conflicts, and BigInt session_generation persistence", async () => {
+    const dirsToClean: string[] = [];
+    const baseState = makeBaseState("/tmp/unused", "/tmp/unused");
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = makeMockBazarrFetch();
+    const okInstallExec = async (cmd: string | string[]) => {
+      const argv = Array.isArray(cmd) ? cmd : [cmd];
+      if (argv.includes("config") && argv.includes("--format")) {
+        return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+      }
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    };
+    try {
+      {
         // Interrupted username change (alice -> bob) with leading/trailing spaces in the
         // password persists BOTH bob and the untrimmed password + bazarr_restart_expected_auth_type: "form"
         // BEFORE Step 8 fails, so resuming never reverts to alice and never trims the password.

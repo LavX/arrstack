@@ -1,5 +1,15 @@
 import { createDecipheriv, createHash, createHmac, timingSafeEqual } from "node:crypto";
-import YAML, { Scalar, isAlias, isMap, isScalar, visit, type ScalarTag } from "yaml";
+import YAML, {
+  Pair,
+  Scalar,
+  isAlias,
+  isMap,
+  isScalar,
+  isSeq,
+  visit,
+  type ScalarTag,
+  type YAMLMap,
+} from "yaml";
 import { verifyBazarrPbkdf2Hash } from "../auth/hash.js";
 import { renderFile } from "./engine.js";
 
@@ -178,7 +188,7 @@ export function validateBazarrAuthConfig(
   }
   let parsed: unknown;
   try {
-    parsed = YAML.parse(yamlText);
+    parsed = YAML.parse(yamlText, { merge: true });
   } catch {
     return { ok: false, reason: "config.yaml is not valid YAML" };
   }
@@ -207,7 +217,7 @@ export function validateBazarrAuthConfig(
 // general.secrets_encryption_key is present. Never returns raw ciphertext.
 export function readExistingBazarrApiKey(existingYaml: string): string | undefined {
   try {
-    const parsed = YAML.parse(existingYaml) as {
+    const parsed = YAML.parse(existingYaml, { merge: true }) as {
       auth?: { apikey?: unknown };
       general?: { secrets_encryption_key?: unknown };
     } | null;
@@ -231,7 +241,7 @@ export function readExistingBazarrApiKey(existingYaml: string): string | undefin
 
 export function hasEncryptedBazarrApiKey(existingYaml: string): boolean {
   try {
-    const parsed = YAML.parse(existingYaml) as { auth?: { apikey?: unknown } } | null;
+    const parsed = YAML.parse(existingYaml, { merge: true }) as { auth?: { apikey?: unknown } } | null;
     return isEncryptedBazarrSecret(parsed?.auth?.apikey);
   } catch {
     return false;
@@ -259,7 +269,7 @@ export function isValidBazarrFlaskSecret(value: unknown): value is string {
 // mergeBazarrConfig resolve the exact same fallback secret.
 export function readExistingBazarrFlaskSecret(existingYaml: string): string | undefined {
   try {
-    const parsed = YAML.parse(existingYaml) as {
+    const parsed = YAML.parse(existingYaml, { merge: true }) as {
       general?: { flask_secret_key?: unknown; secrets_encryption_key?: unknown };
     } | null;
     const rawSecret = parsed?.general?.flask_secret_key;
@@ -286,6 +296,116 @@ function resolveYamlNode(doc: YAML.Document, node: unknown): unknown {
     cur = cur.resolve(doc);
   }
   return cur;
+}
+
+function isYamlMergeKey(key: unknown): boolean {
+  if (!isScalar(key)) return false;
+  if (typeof key.value === "symbol" && key.source === "<<") return true;
+  return key.value === "<<" && (key.type === Scalar.PLAIN || key.type === undefined);
+}
+
+function stripAnchorsRecursive(node: unknown): void {
+  if (!node || typeof node !== "object") return;
+  visit(node as any, {
+    Node(_key, n) {
+      if (n && typeof n === "object" && "anchor" in n) {
+        (n as { anchor?: string }).anchor = undefined;
+      }
+    },
+  });
+}
+
+// Look up a key in a YAMLMap, following YAML 1.1 `<<` merge keys (single alias
+// or sequence of aliases) in standard precedence order without mutating the AST.
+function getMapEntryWithMerge(
+  doc: YAML.Document,
+  map: YAMLMap,
+  keyName: string,
+  visited = new Set<unknown>(),
+): unknown {
+  if (visited.has(map)) return undefined;
+  visited.add(map);
+  if (map.has(keyName)) {
+    return map.get(keyName, true);
+  }
+  for (const pair of map.items) {
+    if (!isYamlMergeKey(pair.key)) continue;
+    const rawVal = resolveYamlNode(doc, pair.value);
+    const sources: unknown[] = isSeq(rawVal)
+      ? rawVal.items.map((item) => resolveYamlNode(doc, item))
+      : [rawVal];
+    for (const src of sources) {
+      if (!isMap(src)) continue;
+      const found = getMapEntryWithMerge(doc, src, keyName, visited);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+// Expand any `<<` merge keys on a YAMLMap directly onto the map (cloning merged
+// pairs without duplicating YAML anchors) so AST edits preserve inherited keys
+// and match `YAML.parse(..., { merge: true })` / ruamel semantics.
+function expandMergeKeysInMap(
+  doc: YAML.Document,
+  map: YAMLMap,
+  visited = new Set<unknown>(),
+): void {
+  if (visited.has(map)) return;
+  visited.add(map);
+  const mergePairs = map.items.filter((pair) => isYamlMergeKey(pair.key));
+  if (mergePairs.length === 0) return;
+
+  const existingKeys = new Set<unknown>();
+  for (const pair of map.items) {
+    if (isYamlMergeKey(pair.key)) continue;
+    const k = isScalar(pair.key) ? pair.key.value : pair.key;
+    existingKeys.add(k);
+  }
+
+  const collectMergedPairs = (src: YAMLMap, seen: Set<unknown>): Pair[] => {
+    if (seen.has(src)) return [];
+    seen.add(src);
+    const collected: Pair[] = [];
+    for (const pair of src.items) {
+      if (!isYamlMergeKey(pair.key)) {
+        collected.push(pair);
+      }
+    }
+    for (const pair of src.items) {
+      if (!isYamlMergeKey(pair.key)) continue;
+      const val = resolveYamlNode(doc, pair.value);
+      const targets = isSeq(val) ? val.items.map((item) => resolveYamlNode(doc, item)) : [val];
+      for (const target of targets) {
+        if (isMap(target)) {
+          collected.push(...collectMergedPairs(target, seen));
+        }
+      }
+    }
+    return collected;
+  };
+
+  const toAdd: Pair[] = [];
+  for (const mergePair of mergePairs) {
+    const val = resolveYamlNode(doc, mergePair.value);
+    const targets = isSeq(val) ? val.items.map((item) => resolveYamlNode(doc, item)) : [val];
+    for (const target of targets) {
+      if (!isMap(target)) continue;
+      for (const pair of collectMergedPairs(target, new Set(visited))) {
+        const k = isScalar(pair.key) ? pair.key.value : pair.key;
+        if (existingKeys.has(k)) continue;
+        existingKeys.add(k);
+        const clonedPair = pair.clone();
+        stripAnchorsRecursive(clonedPair.key);
+        stripAnchorsRecursive(clonedPair.value);
+        toAdd.push(clonedPair);
+      }
+    }
+  }
+  map.items = map.items.filter((pair) => !isYamlMergeKey(pair.key));
+  for (const pair of toAdd) {
+    map.items.push(pair);
+  }
 }
 
 function parseBazarrSessionGenerationNode(node: unknown, doc?: YAML.Document): bigint | undefined {
@@ -327,9 +447,12 @@ function parseBazarrSessionGenerationNode(node: unknown, doc?: YAML.Document): b
 
 export function readExistingBazarrSessionGeneration(existingYaml: string): bigint | undefined {
   try {
-    const doc = YAML.parseDocument(existingYaml, { intAsBigInt: true });
+    const doc = YAML.parseDocument(existingYaml, { intAsBigInt: true, merge: true });
     if (doc.errors.length > 0 || !isMap(doc.contents)) return undefined;
-    return parseBazarrSessionGenerationNode(doc.getIn(["auth", "session_generation"], true), doc);
+    const authSection = resolveYamlNode(doc, doc.get("auth", true));
+    if (!isMap(authSection)) return undefined;
+    const genNode = getMapEntryWithMerge(doc, authSection, "session_generation");
+    return parseBazarrSessionGenerationNode(genNode, doc);
   } catch {
     return undefined;
   }
@@ -339,7 +462,7 @@ export function readExistingBazarrAuthType(
   existingYaml: string,
 ): "form" | "basic" | null | undefined {
   try {
-    const parsed = YAML.parse(existingYaml) as { auth?: { type?: unknown } } | null;
+    const parsed = YAML.parse(existingYaml, { merge: true }) as { auth?: { type?: unknown } } | null;
     const t = parsed?.auth?.type;
     if (t === "form" || t === "basic" || t === null) return t;
     return undefined;
@@ -354,7 +477,7 @@ function readPlaintextOrDecryptedBazarrAuth(existingYaml: string): {
   password: string | undefined;
 } {
   try {
-    const parsed = YAML.parse(existingYaml) as {
+    const parsed = YAML.parse(existingYaml, { merge: true }) as {
       auth?: { type?: unknown; username?: unknown; password?: unknown };
       general?: { secrets_encryption_key?: unknown };
     } | null;
@@ -489,6 +612,7 @@ export function mergeBazarrConfig(
   const outDoc = YAML.parseDocument(existingYaml, {
     keepSourceTokens: true,
     intAsBigInt: true,
+    merge: true,
     customTags: (tags) => [
       SIGNED_FLOAT_TAG,
       ...tags.map((t) => {
@@ -509,10 +633,29 @@ export function mergeBazarrConfig(
 
   const ensureSection = (name: string): void => {
     const existing = outDoc.get(name, true);
-    if (!isMap(existing)) {
-      outDoc.set(name, outDoc.createNode({}));
+    if (isAlias(existing)) {
+      const resolved = resolveYamlNode(outDoc, existing);
+      if (isMap(resolved)) {
+        const cloned = resolved.clone();
+        if (isMap(cloned)) {
+          stripAnchorsRecursive(cloned);
+          expandMergeKeysInMap(outDoc, cloned);
+          outDoc.set(name, cloned);
+          return;
+        }
+      }
     }
+    if (isMap(existing)) {
+      expandMergeKeysInMap(outDoc, existing);
+      return;
+    }
+    outDoc.set(name, outDoc.createNode({}));
   };
+  const isNonEmptyString = (val: unknown): val is string =>
+    typeof val === "string" && val.trim().length > 0;
+  const isPositiveInt = (val: unknown): boolean =>
+    (typeof val === "bigint" && val > 0n) ||
+    (typeof val === "number" && Number.isInteger(val) && val > 0);
   const getVal = (section: string, key: string): unknown => {
     const resolved = resolveYamlNode(outDoc, outDoc.getIn([section, key], true));
     return isScalar(resolved) ? resolved.value : outDoc.getIn([section, key]);
@@ -530,7 +673,7 @@ export function mergeBazarrConfig(
   };
 
   ensureSection("auth");
-  if (mergeOpts.forceApiKey || !getVal("auth", "apikey")) {
+  if (mergeOpts.forceApiKey || !isNonEmptyString(getVal("auth", "apikey"))) {
     replaceScalarClean(["auth", "apikey"], opts.bazarrApiKey);
   }
 
@@ -564,10 +707,12 @@ export function mergeBazarrConfig(
   const nextAuthType = getVal("auth", "type");
   const authDisabled = nextAuthType === null;
   if (!authDisabled) {
-    if (mergeOpts.syncCredentials || !getVal("auth", "username")) {
+    const curUser = getVal("auth", "username");
+    if (mergeOpts.syncCredentials || typeof curUser !== "string" || curUser.length === 0) {
       replaceScalarClean(["auth", "username"], opts.username);
     }
-    if (mergeOpts.syncCredentials || !getVal("auth", "password")) {
+    const curPass = getVal("auth", "password");
+    if (mergeOpts.syncCredentials || typeof curPass !== "string" || curPass.length === 0) {
       replaceScalarClean(["auth", "password"], opts.passwordHash);
     }
   }
@@ -611,9 +756,11 @@ export function mergeBazarrConfig(
 
   if (opts.sonarrApiKey) {
     ensureSection("sonarr");
-    if (!getVal("sonarr", "apikey")) replaceScalarClean(["sonarr", "apikey"], opts.sonarrApiKey);
-    if (!getVal("sonarr", "ip")) replaceScalarClean(["sonarr", "ip"], "sonarr");
-    if (!getVal("sonarr", "port")) replaceScalarClean(["sonarr", "port"], 8989);
+    if (!isNonEmptyString(getVal("sonarr", "apikey"))) {
+      replaceScalarClean(["sonarr", "apikey"], opts.sonarrApiKey);
+    }
+    if (!isNonEmptyString(getVal("sonarr", "ip"))) replaceScalarClean(["sonarr", "ip"], "sonarr");
+    if (!isPositiveInt(getVal("sonarr", "port"))) replaceScalarClean(["sonarr", "port"], 8989);
     if (!hasKey("general", "use_sonarr") || getVal("general", "use_sonarr") === undefined) {
       replaceScalarClean(["general", "use_sonarr"], true);
     }
@@ -621,9 +768,11 @@ export function mergeBazarrConfig(
 
   if (opts.radarrApiKey) {
     ensureSection("radarr");
-    if (!getVal("radarr", "apikey")) replaceScalarClean(["radarr", "apikey"], opts.radarrApiKey);
-    if (!getVal("radarr", "ip")) replaceScalarClean(["radarr", "ip"], "radarr");
-    if (!getVal("radarr", "port")) replaceScalarClean(["radarr", "port"], 7878);
+    if (!isNonEmptyString(getVal("radarr", "apikey"))) {
+      replaceScalarClean(["radarr", "apikey"], opts.radarrApiKey);
+    }
+    if (!isNonEmptyString(getVal("radarr", "ip"))) replaceScalarClean(["radarr", "ip"], "radarr");
+    if (!isPositiveInt(getVal("radarr", "port"))) replaceScalarClean(["radarr", "port"], 7878);
     if (!hasKey("general", "use_radarr") || getVal("general", "use_radarr") === undefined) {
       replaceScalarClean(["general", "use_radarr"], true);
     }

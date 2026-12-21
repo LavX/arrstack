@@ -613,6 +613,62 @@ describe("bazarr config.yaml", () => {
     const mergedAliasedNull = mergeBazarrConfig(aliasedNullYaml, opts, { syncCredentials: true });
     expect(mergedAliasedNull).toContain("type: *n");
     expect(mergedAliasedNull).not.toContain('username: "admin"');
+
+    // Whole-section YAML aliases (`auth: *a`, `general: *g`) and `<<:` merge keys preserve
+    // all existing keys (cookie_secure, secrets_encryption_key, enabled_providers, auth.type,
+    // session_generation) without mutating the anchor source or rolling back session_generation.
+    const sectionAliasYaml = [
+      "defaults: &a",
+      "  type: basic",
+      "  apikey: section-alias-key",
+      "  session_generation: 700",
+      "  cookie_secure: always",
+      "gen_defaults: &g",
+      '  secrets_encryption_key: "keep-master-key"',
+      "  enabled_providers:",
+      "    - opensubtitles",
+      "auth: *a",
+      "general: *g",
+      "",
+    ].join("\n");
+    expect(readExistingBazarrSessionGeneration(sectionAliasYaml)).toBe(700n);
+    const mergedSectionAlias = mergeBazarrConfig(sectionAliasYaml, opts, { syncCredentials: true });
+    expect(mergedSectionAlias).toContain("cookie_secure: always");
+    expect(mergedSectionAlias).toContain('secrets_encryption_key: "keep-master-key"');
+    expect(mergedSectionAlias).toContain("- opensubtitles");
+    expect(mergedSectionAlias).toContain("session_generation: 701");
+    expect(
+      bazarrConfigMatchesPasswordHash(mergedSectionAlias, opts.passwordHash, "basic", opts.username),
+    ).toBe(true);
+
+    const mergeKeyYaml = [
+      "base: &b",
+      "  type: basic",
+      "  apikey: merge-key-api",
+      "  session_generation: 500",
+      "auth:",
+      "  <<: *b",
+      "",
+    ].join("\n");
+    expect(readExistingBazarrSessionGeneration(mergeKeyYaml)).toBe(500n);
+    const mergedMergeKey = mergeBazarrConfig(mergeKeyYaml, opts, { syncCredentials: true });
+    expect(mergedMergeKey).toContain("session_generation: 501");
+    expect(readExistingBazarrApiKey(mergedMergeKey)).toBe("merge-key-api");
+    expect(
+      bazarrConfigMatchesPasswordHash(mergedMergeKey, opts.passwordHash, "basic", opts.username),
+    ).toBe(true);
+
+    // Truthy non-string or blank auth.apikey (`!!int 123`, `!!bool true`, `"   "`) is replaced
+    // even when forceApiKey is false (normal reconfigure with existing state.api_keys.bazarr).
+    for (const badApiKey of ["!!int 123", "!!bool true", '"   "']) {
+      const fixedKeyYaml = mergeBazarrConfig(
+        `auth:\n  type: form\n  apikey: ${badApiKey}\n`,
+        opts,
+        { forceApiKey: false, syncCredentials: true },
+      );
+      expect(readExistingBazarrApiKey(fixedKeyYaml)).toBe(opts.bazarrApiKey);
+      expect(fixedKeyYaml).toContain(`apikey: "${opts.bazarrApiKey}"`);
+    }
     expect(
       mergeBazarrConfig(
         "auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: 1_000\n",

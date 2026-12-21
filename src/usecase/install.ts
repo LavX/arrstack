@@ -242,6 +242,11 @@ export function writeBazarrConfigFile(
   if (!authCheck.ok) {
     throw new Error(`refusing to write invalid Bazarr config.yaml (${authCheck.reason})`);
   }
+  if (!hasEncryptedBazarrApiKey(content) && !readExistingBazarrApiKey(content)) {
+    throw new Error(
+      "refusing to write Bazarr config.yaml: auth.apikey failed YAML round-trip check",
+    );
+  }
   const writtenAuthType = readExistingBazarrAuthType(content);
   if (
     (outcome === "created" || mergeOpts.syncCredentials) &&
@@ -1392,6 +1397,7 @@ export async function runInstall(
             if (
               writtenBazarrAuthType === null &&
               preRestartYaml !== null &&
+              !isEmptyBazarrYaml(preRestartYaml) &&
               preRestartDiskAuthType !== null
             ) {
               const modeLabel =

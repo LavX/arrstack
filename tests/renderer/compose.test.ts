@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import YAML from "yaml";
 import { renderCompose, buildComposeContext } from "../../src/renderer/compose";
 import { getService, getServicesByIds } from "../../src/catalog";
 
@@ -59,13 +60,72 @@ describe("renderCompose", () => {
     expect(output).toContain("max-file");
   });
 
-  test("opensubtitles-scraper is gone; bazarr no longer depends on it", () => {
+  test("opensubtitles-scraper and ai-subtitle-translator are gone; bazarr has no sidecar deps or env", () => {
     const output = renderCompose(getServices(["bazarr", "flaresolverr"]), baseOpts);
     expect(output).not.toContain("opensubtitles-scraper");
     expect(output).not.toContain("OPENSUBTITLES_SCRAPER_URL");
+    expect(output).not.toContain("ai-subtitle-translator");
+    expect(output).not.toContain("ENCRYPTION_KEY");
+    expect(output).not.toContain("OPENROUTER_API_KEY");
     const ctx = buildComposeContext(getServices(["bazarr"]), baseOpts);
     const bazarr = ctx.services.find((s) => s.id === "bazarr")!;
     expect(bazarr.dependsOn.map((d) => d.service)).not.toContain("opensubtitles-scraper");
+    expect(bazarr.dependsOn.map((d) => d.service)).not.toContain("ai-subtitle-translator");
+  });
+
+  test("bazarr receives host-wide FLARESOLVERR_URL when flaresolverr is enabled, omitted otherwise", () => {
+    const withFlare = renderCompose(getServices(["bazarr", "flaresolverr"]), baseOpts);
+    expect(withFlare).toContain("FLARESOLVERR_URL=http://flaresolverr:8191/v1");
+    const withoutFlare = renderCompose(getServices(["bazarr"]), baseOpts);
+    expect(withoutFlare).not.toContain("FLARESOLVERR_URL=");
+  });
+
+  test("bazarr Docker OCI proxy is omitted by default (no internal network or DOCKER_HOST)", () => {
+    const output = renderCompose(getServices(["bazarr", "sonarr"]), baseOpts);
+    expect(output).not.toContain("bazarr_docker_api");
+    expect(output).not.toContain("BAZARR_MANAGED_CONTAINERS");
+    expect(output).not.toContain("DOCKER_HOST");
+  });
+
+  test("bazarr Docker OCI proxy isolates socket-proxy on internal bazarr_docker_api network", () => {
+    const services = getServices(["sonarr", "bazarr", "bazarr-docker-proxy"]);
+    const ctx = buildComposeContext(services, baseOpts);
+    expect(ctx.hasBazarrDockerProxy).toBe(true);
+
+    const proxy = ctx.services.find((s) => s.id === "bazarr-docker-proxy")!;
+    expect(proxy.networks).toEqual(["bazarr_docker_api"]);
+    expect(proxy.readOnly).toBe(true);
+    expect(proxy.tmpfs).toEqual(["/run"]);
+    expect(proxy.dataMounts).toContainEqual({
+      src: "/var/run/docker.sock",
+      dst: "/var/run/docker.sock",
+      mode: "ro",
+    });
+
+    const bazarr = ctx.services.find((s) => s.id === "bazarr")!;
+    expect(bazarr.networks).toEqual(["arrstack", "bazarr_docker_api"]);
+    expect(bazarr.dependsOn.map((d) => d.service)).toContain("bazarr-docker-proxy");
+    expect(bazarr.extraEnv).toContainEqual({ key: "BAZARR_MANAGED_CONTAINERS", value: "true" });
+    expect(bazarr.extraEnv).toContainEqual({
+      key: "DOCKER_HOST",
+      value: "tcp://bazarr-docker-proxy:2375",
+    });
+
+    const sonarr = ctx.services.find((s) => s.id === "sonarr")!;
+    expect(sonarr.networks).toEqual(["arrstack"]);
+
+    const output = renderCompose(services, baseOpts);
+    expect(output).toContain("bazarr_docker_api:\n    internal: true");
+    expect(output).toContain("image: lscr.io/linuxserver/socket-proxy:latest");
+    expect(output).toContain("read_only: true");
+    expect(output).toContain("VOLUMES=1");
+    expect(output).toContain("CONTAINERS=1");
+    expect(output).toContain("IMAGES=1");
+    expect(output).toContain("NETWORKS=1");
+    expect(output).toContain("POST=1");
+    expect(output).not.toContain("INFO=1");
+    expect(output).toContain("BAZARR_MANAGED_CONTAINERS=true");
+    expect(output).toContain("DOCKER_HOST=tcp://bazarr-docker-proxy:2375");
   });
 
   test("arrstack network is defined", () => {
@@ -377,5 +437,59 @@ describe("healthchecks + deunhealth reboot self-heal", () => {
     expect(output).toContain("deunhealth:");
     expect(output).toContain("deunhealth.restart.on.unhealthy=true");
     expect(output).toContain("/var/run/docker.sock:/var/run/docker.sock:ro");
+  });
+
+  test("encodes bind mounts containing '#', quotes, or '$' in Compose long syntax with '$$' escaping so YAML parsing preserves exact literal paths", () => {
+    const specialRoot = `/srv/Media #2`;
+    const quoteExtra = `/srv/Bob's "Movies"`;
+    const output = renderCompose(getServices(["sonarr", "caddy"]), {
+      ...baseOpts,
+      installDir: `/srv/$STACK #1`,
+      storageRoot: specialRoot,
+      extraPaths: [quoteExtra],
+    });
+    const parsed = YAML.parse(output) as {
+      services: {
+        sonarr: { volumes: Array<string | { type: string; source: string; target: string; read_only?: boolean }> };
+        caddy: { volumes: Array<string | { type: string; source: string; target: string; read_only?: boolean }> };
+      };
+    };
+    const sonarrVols = parsed.services.sonarr.volumes;
+    expect(sonarrVols).toContainEqual({
+      type: "bind",
+      source: `/srv/$$STACK #1/config/sonarr`,
+      target: "/config",
+    });
+    expect(sonarrVols).toContainEqual({
+      type: "bind",
+      source: specialRoot,
+      target: "/data",
+    });
+    expect(sonarrVols).toContainEqual({
+      type: "bind",
+      source: quoteExtra,
+      target: "/data/extra-0",
+    });
+    expect(parsed.services.caddy.volumes).toContainEqual({
+      type: "bind",
+      source: `/srv/$$STACK #1/Caddyfile`,
+      target: "/etc/caddy/Caddyfile",
+      read_only: true,
+    });
+
+    // Defense-in-depth: DEL (U+007F), C1 (U+0085), U+2028/U+2029, and U+FFFE/U+FFFF are escaped to \uXXXX so YAML stays valid.
+    const ctrlOut = renderCompose(getServices(["sonarr"]), {
+      ...baseOpts,
+      storageRoot: "/srv/media\u007f\u0085\u2028\u2029\ufffe\uffffdir",
+    });
+    expect(ctrlOut).toContain("\\u007f\\u0085\\u2028\\u2029\\ufffe\\uffff");
+    const ctrlParsed = YAML.parse(ctrlOut) as {
+      services: { sonarr: { volumes: Array<string | { type: string; source: string; target: string }> } };
+    };
+    expect(ctrlParsed.services.sonarr.volumes).toContainEqual({
+      type: "bind",
+      source: "/srv/media\u007f\u0085\u2028\u2029\ufffe\uffffdir",
+      target: "/data",
+    });
   });
 });

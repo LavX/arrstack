@@ -4,6 +4,8 @@ Quirks, gotchas, and the kind of questions that show up in issues for each of th
 
 All paths assume the default install dir `~/arrstack`.
 
+**Note on symlinks under `config/`:** Service directories under `~/arrstack/config/<service>` must be real directories, not symlinks. To store a service's config on another disk, use a host bind mount (`mount --bind`) on the directory, or move the entire stack with `--install-dir <path>`.
+
 ---
 
 ## qBittorrent
@@ -147,16 +149,22 @@ docker exec arrstack-radarr-1 tail -n 500 /config/logs/radarr.txt
 ## Bazarr+
 
 **Q: The provider login fields are empty.**
-A: Bazarr+ does not ship with provider credentials. You must log in to each provider yourself:
+A: Bazarr+ does not ship with provider credentials. You must log in to account-gated providers yourself under **Subtitle Hub, My Providers** (`/subtitle-hub`):
 - OpenSubtitles.com (the new one, not .org)
-- Subf2m, Addic7ed, etc. as desired
-- Opensubtitles-scraper side-car handles rate-limited scraping
+- Addic7ed (optional, strong for English TV)
+- OpenSubtitles.org, Embedded Subtitles, and YIFY Subtitles work out of the box via the Subtitle Hub (with FlareSolverr wired via `FLARESOLVERR_URL=http://flaresolverr:8191/v1`).
 
 **Q: Subtitle editor shows "Failed to parse subtitle file".**
 A: The editor uses `crypto.randomUUID()` which requires a secure context. Access Bazarr+ via HTTPS (the Caddy vhost) or via `http://localhost:6767` on the Docker host.
 
-**Q: AI translation does nothing.**
-A: Set `OPENROUTER_API_KEY` in `~/arrstack/.env` and restart Bazarr+ and `ai-subtitle-translator`. Both containers share an `ENCRYPTION_KEY` so the API key can be AES-GCM-encrypted when one calls the other.
+**Q: AI translation does nothing (or where did the `ai-subtitle-translator` container go)?**
+A: Bazarr+ 2.8+ runs AI subtitle translation directly in-process via the built-in **Translation** page (`/translation`), so the standalone `ai-subtitle-translator` sidecar container is no longer needed. Open Bazarr+ **Translation** and add an OpenRouter, Gemini, OpenAI-compatible, or AI Harness connection. If you upgraded from a pre-2.8 arrstack install where your OpenRouter key lived only in `~/arrstack/.env`, Bazarr+ 2.8+ does not read `OPENROUTER_API_KEY` from the environment; copy your key once into Bazarr+ **Translation**.
+
+**Q: Plugin Hub says Docker OCI / managed containers are unavailable (AI Harness, Whisper GPU).**
+A: Docker OCI managed containers are opt-in because Docker API write access is host root-equivalent. Re-run `arrstack install`, toggle **Bazarr+ Docker OCI plugins** on under **SYSTEM**, and apply changes. That deploys `bazarr-docker-proxy` on an internal-only `bazarr_docker_api` network (inaccessible to other arrstack services, though reachable by Bazarr+ and its plugins) and sets `BAZARR_MANAGED_CONTAINERS=true` and `DOCKER_HOST=tcp://bazarr-docker-proxy:2375` on Bazarr+. Disabling the option automatically removes managed containers and networks owned by this install while preserving labelled cache volumes (such as downloaded Whisper model caches). To inspect or clean up manually, read the owner ID from `config/bazarr/provider_hub/oci_owner_id`, list containers (`docker ps -a --filter label=bazarr-plus.managed=true --filter label=bazarr-plus.owner=<id>`), networks (`docker network ls --filter label=bazarr-plus.managed=true --filter label=bazarr-plus.owner=<id>`), and cache volumes (`docker volume ls --filter label=bazarr-plus.managed=true --filter label=bazarr-plus.owner=<id>`), then remove them with `docker rm -f <id>`, `docker network rm <id>`, and `docker volume rm <name>`.
+
+**Q: How does `trusted_proxy` work behind Caddy?**
+A: Bazarr+ trusts `127.0.0.1` by default, which covers its own in-container supervisor (forwarding `X-Forwarded-Proto` from Caddy so HTTPS Socket.IO works out of the box) without trusting LAN subnets that could let direct `:6767` clients spoof `X-Forwarded-For` and bypass login rate limits. If you also want per-remote-client login throttling behind Caddy, add Caddy's exact bridge IP (`docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' caddy`) alongside `127.0.0.1` in **Settings, General, Trusted Proxy**.
 
 **Q: Language profile crashes Bazarr+ with `KeyError`.**
 A: Every profile item must include `audio_exclude`, `audio_only_include`, `hi`, and `forced`. See the error catalog entry.
@@ -173,49 +181,6 @@ Bazarr+ also writes to `/config/log/bazarr.log` inside the container:
 ```bash
 docker exec arrstack-bazarr-1 tail -n 500 /config/log/bazarr.log
 ```
-
----
-
-## OpenSubtitles Scraper
-
-**Q: Scraper logs show "FlareSolverr not reachable".**
-A: The scraper uses `http://flaresolverr:8191/v1`. Confirm FlareSolverr is up with the network reachability recipe in `diagnostic-commands.md`.
-
-**Q: How often does it run?**
-A: On its internal schedule; check `docker exec arrstack-opensubtitles-scraper-1 cat /app/config.yml` for the cron expression.
-
-**Q: Bazarr+ shows no subtitles even with the scraper enabled.**
-A: Bazarr+ must point at the scraper URL, which the installer sets via `OPENSUBTITLES_SCRAPER_URL=http://opensubtitles-scraper:8000`. Verify it is present in Bazarr+'s `config.yaml` under the providers section.
-
-**Q: Where are the container logs?**
-A: `arrstack logs opensubtitles-scraper`. Or from `${installDir}`:
-```bash
-docker compose -f ~/arrstack/docker-compose.yml logs --tail 500 opensubtitles-scraper
-```
-The scraper logs every FlareSolverr round-trip, so greping for `status` is useful:
-```bash
-arrstack logs opensubtitles-scraper | grep -iE 'status|error'
-```
-
----
-
-## AI Subtitle Translator
-
-**Q: Translation requests fail with "invalid encryption key".**
-A: Bazarr+ and the translator must share the same `ENCRYPTION_KEY` env var. Both read it from the same `.env` at compose time. Run `arrstack install --resume` to regenerate and sync.
-
-**Q: Which models work?**
-A: Any OpenRouter-hosted model your key can reach. Cheap defaults are `anthropic/claude-3.5-haiku` and `openai/gpt-4o-mini`. Set the preferred model in Bazarr's AI provider settings.
-
-**Q: It never picks up new subtitle files.**
-A: It only translates when Bazarr calls it. Trigger a manual translation in Bazarr's UI to confirm the link works end-to-end.
-
-**Q: Where are the container logs?**
-A: `arrstack logs ai-subtitle-translator`. Or from `${installDir}`:
-```bash
-docker compose -f ~/arrstack/docker-compose.yml logs --tail 500 ai-subtitle-translator
-```
-Encryption/decryption errors from Bazarr appear here, not in Bazarr's own log.
 
 ---
 

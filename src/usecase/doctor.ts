@@ -1,8 +1,14 @@
+import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { readState } from "../state/store.js";
+import { readStateOrExplain } from "../state/store.js";
+import type { State } from "../state/schema.js";
 import { runPreflight, type CheckResult } from "../platform/preflight.js";
 import { exec } from "../lib/exec.js";
+import { readRegularFileNoFollow } from "../lib/fs.js";
+import { shellQuote } from "../lib/shell.js";
 import { getServicesByIds } from "../catalog/index.js";
+import { readExistingBazarrApiKey } from "../renderer/bazarr-config.js";
+import { findLegacyTranslatorNotice } from "../wiring/bazarr.js";
 
 const GREEN = "\x1b[32m";
 const RED = "\x1b[31m";
@@ -46,7 +52,7 @@ interface ContainerStatus {
 }
 
 async function getContainerStatuses(composeFile: string): Promise<ContainerStatus[]> {
-  const result = await exec(`docker compose -f "${composeFile}" ps --format json`, {
+  const result = await exec(["docker", "compose", "-f", composeFile, "ps", "--format", "json"], {
     timeoutMs: 15_000,
   });
   if (!result.ok) return [];
@@ -64,25 +70,43 @@ async function getContainerStatuses(composeFile: string): Promise<ContainerStatu
   return statuses;
 }
 
+export function isInstallIncomplete(
+  state: Pick<State, "install_started_at" | "install_completed_at" | "install_in_progress">,
+): boolean {
+  if (state.install_in_progress === true) return true;
+  if (!state.install_completed_at) return true;
+  // When install_in_progress is explicitly false (set by final Step 15 write),
+  // trust it even if the wall clock stepped backwards during the install.
+  if (state.install_in_progress === false) return false;
+  if (!state.install_started_at) return false;
+  const startedMs = Date.parse(state.install_started_at);
+  const completedMs = Date.parse(state.install_completed_at);
+  return Number.isFinite(startedMs) && Number.isFinite(completedMs) && startedMs > completedMs;
+}
+
 export async function runDoctor(installDir: string): Promise<void> {
-  const state = readState(installDir);
+  const state = readStateOrExplain(installDir);
   if (!state) {
     throw new Error(`No state.json found in ${installDir}. Run 'arrstack install' first.`);
   }
 
   let allOk = true;
 
-  // A failed install (most often an image pull failure) writes state.json
-  // before the docker steps but never reaches the wiring steps. Containers can
-  // still be started by hand and answer health checks while no arr admin user
-  // exists, so admin.txt credentials fail to log in. Surface that here.
-  if (!state.install_completed_at) {
+  // A failed install or interrupted reconfigure writes state.json before the
+  // docker steps (with install_in_progress: true and a fresh install_started_at)
+  // and never reaches the final state write. Surface that here.
+  if (isInstallIncomplete(state)) {
     section("Install state");
     allOk = false;
+    const reason = !state.install_completed_at
+      ? "state.json has no install_completed_at timestamp"
+      : state.install_in_progress
+        ? `reconfigure started (${state.install_started_at ?? "unknown"}) did not complete`
+        : `reconfigure started (${state.install_started_at}) after last completion (${state.install_completed_at})`;
     fail(
       "Install incomplete",
-      "state.json has no install_completed_at timestamp",
-      "Run: arrstack install --resume to finish service wiring (arr logins, Jellyfin setup)",
+      reason,
+      `Run: arrstack install --resume --install-dir ${shellQuote(installDir)} to finish service wiring (arr logins, Jellyfin setup)`,
     );
   }
 
@@ -122,20 +146,25 @@ export async function runDoctor(installDir: string): Promise<void> {
     );
     if (!cs) {
       allOk = false;
-      fail(svc.name, "container not found", `Run: docker compose -f ${composeFile} up -d ${svc.id}`);
+      fail(
+        svc.name,
+        "container not found",
+        `Run: docker compose -f ${shellQuote(composeFile)} up -d ${svc.id}`,
+      );
       continue;
     }
 
     const running = cs.State === "running";
+    const unhealthy = cs.Health === "unhealthy";
     const healthLabel = cs.Health ? ` (health: ${cs.Health})` : "";
-    if (running) {
+    if (running && !unhealthy) {
       pass(svc.name, `running${healthLabel}`);
     } else {
       allOk = false;
       fail(
         svc.name,
         `state: ${cs.State}${healthLabel}`,
-        `Run: docker compose -f ${composeFile} logs ${svc.id}`
+        `Run: docker compose -f ${shellQuote(composeFile)} logs ${svc.id}`
       );
     }
   }
@@ -157,14 +186,86 @@ export async function runDoctor(installDir: string): Promise<void> {
             pass(svc.name, `${url} → ${res.status}`);
           } else {
             allOk = false;
-            fail(svc.name, `${url} → ${res.status}`, `Check logs: arrstack logs ${svc.id}`);
+            fail(
+              svc.name,
+              `${url} → ${res.status}`,
+              `Check logs: arrstack logs ${svc.id} --install-dir ${shellQuote(installDir)}`,
+            );
           }
         } catch (err: any) {
           allOk = false;
-          fail(svc.name, `${url} unreachable: ${err.message}`, `Check logs: arrstack logs ${svc.id}`);
+          fail(
+            svc.name,
+            `${url} unreachable: ${err.message}`,
+            `Check logs: arrstack logs ${svc.id} --install-dir ${shellQuote(installDir)}`,
+          );
         }
       })
     );
+  }
+
+  // --- Bazarr+ runtime checks (OCI proxy + legacy migration notice) ---
+  if (state.services_enabled.includes("bazarr")) {
+    const checkOci = Boolean(state.bazarr_managed_containers);
+    const bazarrConfigPath = join(installDir, "config", "bazarr", "config", "config.yaml");
+    let liveBazarrApiKey: string | undefined;
+    let bazarrConfigReadError: string | undefined;
+    try {
+      const yaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
+      if (yaml !== null) {
+        liveBazarrApiKey = readExistingBazarrApiKey(yaml);
+      }
+    } catch (err: any) {
+      bazarrConfigReadError = err?.message ?? String(err);
+    }
+    const bazarrApiKey = liveBazarrApiKey ?? state.api_keys["bazarr"];
+    if (checkOci || bazarrApiKey || bazarrConfigReadError) {
+      section("Bazarr+ runtime");
+    }
+    if (bazarrConfigReadError) {
+      warn(
+        "Bazarr+ config",
+        `could not read ${bazarrConfigPath} (${bazarrConfigReadError}); falling back to stored API key`,
+      );
+    }
+    if (checkOci) {
+      const ping = await exec(
+        [
+          "docker", "compose", "-f", composeFile, "exec", "-T", "bazarr",
+          "curl", "-fsS", "-m", "5", "http://bazarr-docker-proxy:2375/_ping",
+        ],
+        { timeoutMs: 10_000 },
+      );
+      if (ping.ok && ping.stdout.trim() === "OK") {
+        pass("Docker OCI proxy", "bazarr -> bazarr-docker-proxy:2375/_ping OK");
+      } else {
+        allOk = false;
+        fail(
+          "Docker OCI proxy",
+          `bazarr cannot reach bazarr-docker-proxy:2375/_ping (${ping.stderr.trim() || "no response"})`,
+          `Check logs: arrstack logs bazarr-docker-proxy --install-dir ${shellQuote(installDir)}`,
+        );
+      }
+    }
+    if (bazarrApiKey) {
+      try {
+        const notice = await findLegacyTranslatorNotice("http://localhost:6767", bazarrApiKey);
+        if (notice) {
+          const guidance = state.bazarr_legacy_translator_confirm_pending
+            ? `run 'arrstack update --install-dir ${shellQuote(installDir)}' to retry confirmation, or confirm in the Bazarr+ UI`
+            : "verify any external translator is stopped and confirm in the Bazarr+ UI";
+          warn(
+            "AI translation migration",
+            `Bazarr+ is waiting for confirmation that the old ai-subtitle-translator sidecar stopped (${guidance})`,
+          );
+        }
+      } catch (err) {
+        warn(
+          "AI translation migration",
+          `could not inspect Bazarr+ announcements (${(err as Error).message})`,
+        );
+      }
+    }
   }
 
   console.log("");

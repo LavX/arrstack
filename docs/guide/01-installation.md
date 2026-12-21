@@ -71,13 +71,14 @@ If you prefer not to pipe curl to bash, the script URL is plain text. Read it, t
 
 ```
 arrstack install          Run the TUI wizard
-arrstack install --fresh  Wipe state and start over
+arrstack install --fresh  Purge state, config/, and service DBs, then start over (keeps media)
 arrstack install --resume Continue from last saved step
 arrstack install --resume --yes  Finish an existing install without the wizard
 arrstack doctor           Health check existing install
 arrstack update           Pull latest images and restart
 arrstack show-password    Print admin credentials
 arrstack logs <service>   Tail logs for a single service
+arrstack validate-state <path>  Validate a state.json file (or '-' for stdin) against StateSchema
 arrstack uninstall        Remove containers and optionally data
 ```
 
@@ -188,7 +189,7 @@ Two independent flags:
 
 The wizard writes state to `~/arrstack/state.json` (mode 0o600), generates the compose file, pulls images, starts containers, and runs the auto-wiring sequence. See `02-first-run.md` for what each service looks like when it comes up.
 
-If something fails mid-install, rerun with `arrstack install --resume`. To start completely over, `arrstack install --fresh` deletes state but preserves media under `data/`.
+If something fails mid-install, rerun with `arrstack install --resume`. To reconfigure settings without wiping service databases, rerun `arrstack install`. To wipe installer files and the entire `config/` tree (all service databases) and start completely over while preserving media under `storage_root`, use `arrstack install --fresh` (see [Reinstall and recovery](../troubleshooting/reinstall-recovery.md) before running it).
 
 ## Next steps
 

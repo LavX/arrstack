@@ -383,12 +383,60 @@ describe("buildStateFromWizard", () => {
     expect(state.services_enabled).not.toContain("deunhealth");
   });
 
-  test("enabling bazarr no longer auto-adds opensubtitles-scraper", () => {
+  test("enabling bazarr auto-adds flaresolverr only (no opensubtitles-scraper or ai-subtitle-translator)", () => {
     const state = buildStateFromWizard(
       makeWizardState({ services: [{ id: "bazarr", name: "Bazarr+", checked: true }] })
     );
     expect(state.services_enabled).not.toContain("opensubtitles-scraper");
-    expect(state.services_enabled).toContain("flaresolverr"); // still bundled
+    expect(state.services_enabled).not.toContain("ai-subtitle-translator");
+    expect(state.services_enabled).not.toContain("bazarr-docker-proxy");
+    expect(state.bazarr_managed_containers).toBe(false);
+    expect(state.services_enabled).toContain("flaresolverr");
+  });
+
+  test("opting in to Bazarr+ Docker OCI auto-adds bazarr-docker-proxy when bazarr is checked", () => {
+    const withBazarr = buildStateFromWizard(
+      makeWizardState({
+        bazarrManagedContainers: true,
+        services: [{ id: "bazarr", name: "Bazarr+", checked: true }],
+      }),
+    );
+    expect(withBazarr.bazarr_managed_containers).toBe(true);
+    expect(withBazarr.services_enabled).toContain("bazarr-docker-proxy");
+
+    const withoutBazarr = buildStateFromWizard(
+      makeWizardState({
+        bazarrManagedContainers: true,
+        services: [{ id: "sonarr", name: "Sonarr", checked: true }],
+      }),
+    );
+    expect(withoutBazarr.bazarr_managed_containers).toBe(false);
+    expect(withoutBazarr.services_enabled).not.toContain("bazarr-docker-proxy");
+  });
+
+  test("preserves bazarr_legacy_translator_confirm_pending, bazarr_legacy_translator_removed_at, bazarr_providers_provisioned, bazarr_providers_pending_jobs, install_completed_at, and absolute install_dir across wizard reconfigure", () => {
+    const existing = buildStateFromWizard(makeWizardState(), null, "/srv/alt");
+    existing.bazarr_legacy_translator_confirm_pending = true;
+    existing.bazarr_legacy_translator_removed_at = "2026-12-20T12:00:00.000Z";
+    existing.bazarr_providers_provisioned = ["opensubtitles", "addic7ed"];
+    existing.bazarr_providers_pending_jobs = { yifysubtitles: { job_id: 42, session: "sess-1" } };
+    existing.install_completed_at = "2026-12-19T00:00:00.000Z";
+    existing.bazarr_managed_containers = true;
+
+    const rebuiltFromExisting = buildStateFromWizard(makeWizardState({ bazarrManagedContainers: true }), existing);
+    expect(rebuiltFromExisting.install_dir).toBe("/srv/alt");
+    expect(rebuiltFromExisting.bazarr_legacy_translator_confirm_pending).toBe(true);
+    expect(rebuiltFromExisting.bazarr_legacy_translator_removed_at).toBe("2026-12-20T12:00:00.000Z");
+    expect(rebuiltFromExisting.bazarr_providers_provisioned).toEqual(["opensubtitles", "addic7ed"]);
+    expect(rebuiltFromExisting.bazarr_providers_pending_jobs).toEqual({
+      yifysubtitles: { job_id: 42, session: "sess-1" },
+    });
+    expect(rebuiltFromExisting.install_completed_at).toBe("2026-12-19T00:00:00.000Z");
+
+    // Relative CLI --install-dir resolves to an absolute path so compose mounts never break.
+    const freshRel = buildStateFromWizard(makeWizardState(), null, "./rel-stack");
+    expect(freshRel.install_dir.startsWith("/")).toBe(true);
+    expect(freshRel.install_dir.endsWith("/rel-stack")).toBe(true);
   });
 
   test("installer_version is a non-empty string", () => {

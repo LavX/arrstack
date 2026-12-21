@@ -1,7 +1,8 @@
 /** @jsxImportSource react */
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Box, Text, useInput } from "ink";
-import type { State } from "../../state/schema.js";
+import { ADMIN_USERNAME_RE, type State } from "../../state/schema.js";
+import { isDynaconfConverterDirective } from "../../renderer/bazarr-config.js";
 import { HEADER, colors } from "../shared/theme.js";
 import { useWizardState } from "./useWizardState.js";
 import { StorageField } from "./StorageField.js";
@@ -17,6 +18,7 @@ import { generatePassword } from "../../lib/random.js";
 
 export interface FormProps {
   initial?: Partial<State> | null;
+  installDir?: string;
   isReconfigure: boolean;
   onSubmit: (state: State, adminPassword: string) => void;
   onCancel?: () => void;
@@ -32,7 +34,7 @@ const SEC_LOCALDNS = 5;   // 1 field when disabled; 3 when enabled:
                           //   0 = hostnames toggle
                           //   1 = install dnsmasq sub-toggle
                           //   2 = tld
-const SEC_SYSTEM = 6;     // 3 fields: timezone, puid/pgid, subtitle langs
+const SEC_SYSTEM = 6;     // 4 fields: timezone, puid/pgid, subtitle langs, Bazarr+ Docker OCI
 const SEC_VPN = 7;        // 1 field when none; 5 when gluetun; 8 when gluetun+custom
                           //   0 = mode radio (none | gluetun)
                           //   1 = provider radio (mullvad | protonvpn | custom)
@@ -62,7 +64,7 @@ function sectionFieldCount(
       // mode radio + domain + token (only if duckdns/cloudflare)
       return remoteMode !== "none" ? 3 : 1;
     case SEC_LOCALDNS: return localDnsEnabled ? 3 : 1;
-    case SEC_SYSTEM:   return 3;
+    case SEC_SYSTEM:   return 4;
     case SEC_VPN:
       if (vpnMode !== "gluetun") return 1;
       return vpnProvider === "custom" ? 8 : 5;
@@ -73,11 +75,15 @@ function sectionFieldCount(
 
 const SECTION_COUNT = 9;
 
-export function Form({ initial, isReconfigure, onSubmit, onCancel }: FormProps) {
-  const ws = useWizardState(initial ?? undefined);
+export function Form({ initial, installDir, isReconfigure, onSubmit, onCancel }: FormProps) {
+  const ws = useWizardState(initial ?? undefined, installDir);
 
   const [activeSectionIndex, setActiveSectionIndex] = useState(0);
   const [activeFieldIndex, setActiveFieldIndex] = useState(0);
+  const [validationError, setValidationError] = useState<string | null>(null);
+  useEffect(() => {
+    setValidationError(null);
+  }, [ws.adminUsername]);
 
   function maxField(section: number) {
     return (
@@ -221,7 +227,30 @@ export function Form({ initial, isReconfigure, onSubmit, onCancel }: FormProps) 
     // Enter on buttons
     if (key.return) {
       if (activeSectionIndex === SEC_FOOTER && activeFieldIndex === 0) {
-        onSubmit(ws.toState(), ws.adminPassword);
+        const nextState = ws.toState();
+        // Allow an existing legacy username unchanged on reconfigure (unless it
+        // starts with a Dynaconf conversion directive when Bazarr+ is enabled),
+        // while validating newly entered usernames against ADMIN_USERNAME_RE.
+        if (
+          nextState.admin.username !== initial?.admin?.username &&
+          !ADMIN_USERNAME_RE.test(nextState.admin.username)
+        ) {
+          setValidationError(
+            "Admin username must be 1-64 characters using letters, digits, ., _, @, or -, and cannot start with @",
+          );
+          return;
+        }
+        if (
+          nextState.services_enabled.includes("bazarr") &&
+          isDynaconfConverterDirective(nextState.admin.username)
+        ) {
+          setValidationError(
+            "Admin username cannot start with a Dynaconf directive (@int, @none, @str, @format, etc.) when Bazarr+ is enabled",
+          );
+          return;
+        }
+        setValidationError(null);
+        onSubmit(nextState, ws.adminPassword);
         return;
       }
       if (activeSectionIndex === SEC_FOOTER && activeFieldIndex === 1) {
@@ -253,6 +282,14 @@ export function Form({ initial, isReconfigure, onSubmit, onCancel }: FormProps) 
       }
       if (activeSectionIndex === SEC_LOCALDNS && activeFieldIndex === 1 && ws.localDnsEnabled) {
         ws.setLocalDnsInstallDnsmasq(!ws.localDnsInstallDnsmasq);
+        return;
+      }
+      // Bazarr+ Docker OCI managed containers toggle (only active when Bazarr+ is selected)
+      if (activeSectionIndex === SEC_SYSTEM && activeFieldIndex === 3) {
+        const bazarrChecked = ws.services.some((s) => s.id === "bazarr" && s.checked);
+        if (bazarrChecked) {
+          ws.setBazarrManagedContainers(!ws.bazarrManagedContainers);
+        }
         return;
       }
       // GPU radio: cycle to next
@@ -391,6 +428,8 @@ export function Form({ initial, isReconfigure, onSubmit, onCancel }: FormProps) 
         puid={ws.puid}
         pgid={ws.pgid}
         subtitleLanguages={ws.subtitleLanguages}
+        bazarrEnabled={ws.services.some((s) => s.id === "bazarr" && s.checked)}
+        bazarrManagedContainers={ws.bazarrManagedContainers}
         onTimezoneChange={ws.setTimezone}
         onPuidChange={(v) => {
           const [p, g] = v.split("/").map(Number);
@@ -398,6 +437,7 @@ export function Form({ initial, isReconfigure, onSubmit, onCancel }: FormProps) 
           if (!isNaN(g)) ws.setPgid(g);
         }}
         onSubtitleLanguagesChange={ws.setSubtitleLanguages}
+        onBazarrManagedContainersChange={ws.setBazarrManagedContainers}
         isFocused={activeSectionIndex === SEC_SYSTEM}
         focusedField={systemFocusedField}
       />
@@ -437,6 +477,8 @@ export function Form({ initial, isReconfigure, onSubmit, onCancel }: FormProps) 
 
       {/* Separator */}
       <Text color={colors.muted}>{"─".repeat(58)}</Text>
+
+      {validationError && <Text color="red">{validationError}</Text>}
 
       {/* Footer with actions and keybindings */}
       <Box justifyContent="space-between">

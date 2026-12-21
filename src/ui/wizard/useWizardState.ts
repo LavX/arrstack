@@ -1,6 +1,9 @@
 import { useState, useEffect } from "react";
 import os from "node:os";
-import { statfsSync, readFileSync } from "node:fs";
+import { statfsSync } from "node:fs";
+import { resolve } from "node:path";
+import { readAdminCredentials, reconcileAdminUsername } from "../../state/store.js";
+import { UnsafePathError } from "../../lib/fs.js";
 import { detectGpus, type GpuInfo } from "../../platform/gpu.js";
 import { resolveRenderVideoGids } from "../../platform/groups.js";
 import { isDockerInstalled, isDockerRunning, isComposeV2 } from "../../platform/docker.js";
@@ -62,6 +65,9 @@ export interface WizardState {
   vpnEndpointPort: string; // kept as string in UI; parsed on submit
   vpnServerPublicKey: string;
   subtitleLanguages: string; // user-entered, comma-separated "en, hu"
+  // Opt-in Docker OCI runtime for Bazarr+ 2.8+ Plugin Hub managed containers
+  // via an internal-only socket proxy.
+  bazarrManagedContainers?: boolean;
 
   // Meta
   hostname: string;
@@ -82,6 +88,7 @@ export interface WizardState {
 export function buildStateFromWizard(
   ws: WizardState,
   existing?: Partial<State> | null,
+  installDir?: string,
 ): State {
   const catalog = loadCatalog();
   const enabledIds = ws.services.filter((s) => s.checked).map((s) => s.id);
@@ -103,10 +110,15 @@ export function buildStateFromWizard(
     enabledIds.push("deunhealth");
   }
 
-  // Bazarr+ bundle: when bazarr is checked, auto-add its dependencies
+  // Bazarr+ bundle: when bazarr is checked, auto-add FlareSolverr for Cloudflare-gated providers.
+  // AI subtitle translation runs in-process inside Bazarr+ 2.8+, so no translator sidecar is needed.
+  // When Docker OCI managed containers are opted in, also add the isolated socket proxy.
+  const bazarrManagedContainers =
+    Boolean(ws.bazarrManagedContainers) && enabledIds.includes("bazarr");
   if (enabledIds.includes("bazarr")) {
-    for (const dep of ["flaresolverr", "ai-subtitle-translator"]) {
-      if (!enabledIds.includes(dep)) enabledIds.push(dep);
+    if (!enabledIds.includes("flaresolverr")) enabledIds.push("flaresolverr");
+    if (bazarrManagedContainers && !enabledIds.includes("bazarr-docker-proxy")) {
+      enabledIds.push("bazarr-docker-proxy");
     }
   }
 
@@ -158,8 +170,8 @@ export function buildStateFromWizard(
   return {
     schema_version: 1,
     installer_version: VERSION,
-    install_dir: `${process.env.HOME}/arrstack`,
-    storage_root: ws.storageRoot,
+    install_dir: resolve(installDir ?? existing?.install_dir ?? `${process.env.HOME}/arrstack`),
+    storage_root: ws.storageRoot.trim(),
     extra_paths: extraPaths,
     admin: { username: ws.adminUsername },
     services_enabled: enabledIds,
@@ -195,6 +207,31 @@ export function buildStateFromWizard(
       .split(",")
       .map((s) => s.trim().toLowerCase())
       .filter((s) => /^[a-z]{2}$/.test(s)),
+    bazarr_managed_containers: bazarrManagedContainers,
+    ...(existing?.bazarr_legacy_translator_confirm_pending
+      ? { bazarr_legacy_translator_confirm_pending: true }
+      : {}),
+    ...(existing?.bazarr_legacy_translator_removed_at
+      ? { bazarr_legacy_translator_removed_at: existing.bazarr_legacy_translator_removed_at }
+      : {}),
+    ...(existing?.bazarr_providers_provisioned
+      ? { bazarr_providers_provisioned: [...existing.bazarr_providers_provisioned] }
+      : {}),
+    ...(existing?.bazarr_providers_pending_jobs
+      ? { bazarr_providers_pending_jobs: { ...existing.bazarr_providers_pending_jobs } }
+      : {}),
+    ...(existing?.caddy_recreate_pending ? { caddy_recreate_pending: true } : {}),
+    ...(existing?.bazarr_restart_pending ? { bazarr_restart_pending: true } : {}),
+    ...(existing?.bazarr_restart_pending &&
+    existing?.bazarr_restart_expected_auth_type !== undefined
+      ? { bazarr_restart_expected_auth_type: existing.bazarr_restart_expected_auth_type }
+      : {}),
+    ...(existing?.bazarr_session_generation !== undefined
+      ? { bazarr_session_generation: existing.bazarr_session_generation }
+      : {}),
+    ...(existing?.install_completed_at
+      ? { install_completed_at: existing.install_completed_at }
+      : {}),
     api_keys: apiKeys,
     // Carry persisted long-lived secrets forward so reconfigure/resume doesn't
     // rotate the Bazarr/translator AES key or the Flask secret. install.ts
@@ -211,24 +248,27 @@ function detectTimezone(): string {
   }
 }
 
-// Read the admin password from a previous install/attempt (admin.txt, mode 600)
-// so the wizard reuses it instead of generating a fresh one. Returns null when
-// there is no readable admin.txt.
-function readExistingAdminPassword(installDir: string): string | null {
+// Read the admin username and password atomically from a previous
+// install/attempt (admin.txt, mode 600) without following symlinks so
+// interactive reconfigure and --resume reuse the exact same credential pair
+// instead of rotating the password or reverting an interrupted username change.
+// Returns null when there is no readable admin.txt; propagates UnsafePathError
+// on symlinks or special files.
+function readExistingAdminCreds(installDir: string): { username: string; password: string } | null {
   try {
-    const m = readFileSync(`${installDir}/admin.txt`, "utf-8").match(/^password:\s*(.+)$/m);
-    return m ? m[1].trim() : null;
-  } catch {
+    return readAdminCredentials(installDir);
+  } catch (err) {
+    if (err instanceof UnsafePathError) throw err;
     return null;
   }
 }
 
 // Services managed automatically by the installer, hidden from the user grid
 // Infrastructure: caddy, ddns containers, dnsmasq
-// Bazarr+ deps: flaresolverr, ai-subtitle-translator (bundled with Bazarr+)
+// Bazarr+ deps: flaresolverr, bazarr-docker-proxy (auto-managed with Bazarr+)
 const AUTO_MANAGED_SERVICES = new Set([
   "caddy", "cloudflare-ddns", "duckdns-updater", "dnsmasq", "deunhealth",
-  "flaresolverr", "ai-subtitle-translator",
+  "flaresolverr", "bazarr-docker-proxy",
 ]);
 
 function buildInitialServices(existingEnabled?: string[]): WizardServiceItem[] {
@@ -257,7 +297,13 @@ export function safeSystemId(raw: number | undefined): number {
   return raw === undefined || raw === 0 ? 1000 : raw;
 }
 
-export function useWizardState(existingState?: Partial<State> | null) {
+export function useWizardState(
+  existingState?: Partial<State> | null,
+  installDir?: string,
+) {
+  const targetInstallDir = resolve(
+    installDir ?? existingState?.install_dir ?? `${process.env.HOME ?? "."}/arrstack`,
+  );
   const timezone = detectTimezone();
   // Never default PUID/PGID to 0. Under sudo/as root, getuid()/getgid() return
   // 0, but LinuxServer.io images break when run as root ("usermod: user abc is
@@ -276,14 +322,16 @@ export function useWizardState(existingState?: Partial<State> | null) {
   const [extraPaths, setExtraPaths] = useState(
     existingState?.extra_paths?.join(", ") ?? ""
   );
+  const [savedAdminCreds] = useState(() => readExistingAdminCreds(targetInstallDir));
   const [adminUsername, setAdminUsername] = useState(
-    existingState?.admin?.username ?? "admin"
+    savedAdminCreds
+      ? reconcileAdminUsername(savedAdminCreds.username, existingState?.admin?.username)
+      : existingState?.admin?.username ?? "admin"
   );
   const [adminPassword, setAdminPassword] = useState(() => {
     // Reuse the password from a prior install/attempt so reconfigure and
     // --resume don't rotate it out from under already-running containers.
-    const dir = existingState?.install_dir ?? `${process.env.HOME ?? "."}/arrstack`;
-    return readExistingAdminPassword(dir) ?? generatePassword();
+    return savedAdminCreds?.password ?? generatePassword();
   });
 
   const [detectedGpus, setDetectedGpus] = useState<GpuInfo[]>([]);
@@ -365,6 +413,9 @@ export function useWizardState(existingState?: Partial<State> | null) {
   );
   const [subtitleLanguages, setSubtitleLanguages] = useState<string>(
     existingState?.subtitle_languages?.join(", ") ?? "en",
+  );
+  const [bazarrManagedContainers, setBazarrManagedContainers] = useState<boolean>(
+    existingState?.bazarr_managed_containers ?? false,
   );
 
   const [hostname] = useState(() => {
@@ -512,6 +563,7 @@ export function useWizardState(existingState?: Partial<State> | null) {
       vpnEndpointPort,
       vpnServerPublicKey,
       subtitleLanguages,
+      bazarrManagedContainers,
       hostname,
       loading,
       caddyHttpPort,
@@ -522,7 +574,7 @@ export function useWizardState(existingState?: Partial<State> | null) {
       diskInfo,
       portConflicts,
     };
-    return buildStateFromWizard(ws, existingState);
+    return buildStateFromWizard(ws, existingState, targetInstallDir);
   }
 
   return {
@@ -593,6 +645,8 @@ export function useWizardState(existingState?: Partial<State> | null) {
     setVpnServerPublicKey,
     subtitleLanguages,
     setSubtitleLanguages,
+    bazarrManagedContainers,
+    setBazarrManagedContainers,
 
     // Meta
     hostname,

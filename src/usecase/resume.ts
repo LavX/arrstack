@@ -1,4 +1,5 @@
-import { readState, readAdminCredentials } from "../state/store.js";
+import { readStateOrExplain, readAdminCredentials, reconcileAdminUsername } from "../state/store.js";
+import { shellQuote } from "../lib/shell.js";
 import { runInstall, type InstallResult, type StepUpdate } from "./install.js";
 import { VERSION } from "../version.js";
 
@@ -30,22 +31,36 @@ export async function runResume(
   installDir: string,
   opts: RunResumeOptions = {},
 ): Promise<InstallResult> {
-  const state = readState(installDir);
+  const state = readStateOrExplain(installDir);
   if (!state) {
     throw new Error(`No state.json found in ${installDir}. Run 'arrstack install' first.`);
   }
 
   const creds = readAdminCredentials(installDir);
   if (!creds) {
+    const dirArg = shellQuote(installDir);
     throw new Error(
       `No readable admin.txt found in ${installDir}. ` +
-        `A previous install may have failed before writing it. Run 'arrstack install --fresh'.`,
+        `Restore admin.txt (or recover your credentials and re-run 'arrstack install --install-dir ${dirArg}' interactively) without losing service data. ` +
+        `Only run 'arrstack install --fresh --install-dir ${dirArg}' if you want to wipe config/ and all service databases.`,
     );
   }
 
   const install = opts.runInstallFn ?? runInstall;
   return install(
-    { ...state, install_dir: installDir, installer_version: VERSION },
+    {
+      ...state,
+      // admin.txt holds the atomically written (username, password) pair; if a
+      // prior reconfigure crashed after committing admin.txt and before updating
+      // state.json, adopt admin.txt's username so resume never pairs the new
+      // password with the old username or reverts the rename.
+      admin: {
+        ...state.admin,
+        username: reconcileAdminUsername(creds.username, state.admin.username),
+      },
+      install_dir: installDir,
+      installer_version: VERSION,
+    },
     creds.password,
     opts.onStep ?? printStep,
   );

@@ -37,6 +37,47 @@ interface DataMount {
   // Bind mode. Only set for volumes that should be read-only inside the
   // container (e.g. Caddyfile). Omitted = default rw.
   mode?: "ro";
+  // When src/dst contains YAML or Compose short-syntax special characters
+  // (`:`, `#`, quotes, brackets, backslashes, or control chars), render Compose
+  // long syntax with JSON-encoded YAML strings so comments or colon splitting
+  // never alter the intended mount.
+  longSyntax?: boolean;
+  quotedSrc?: string;
+  quotedDst?: string;
+}
+
+const UNSAFE_SHORT_MOUNT_RE = /[:$#"'\\`[\]{},\n\r\t\u2028\u2029\ufffe\uffff]|\p{Cc}/u;
+
+function yamlDoubleQuote(s: string): string {
+  // JSON.stringify leaves DEL (U+007F), C1 control chars (U+0080-U+009F),
+  // Unicode line/paragraph separators (U+2028/U+2029), and noncharacters
+  // (U+FFFE/U+FFFF) raw, which YAML 1.2 / Go yaml/v3 rejects or breaks lines
+  // on; escape them to \uXXXX.
+  return JSON.stringify(s).replace(/[\u007f-\u009f\u2028\u2029\ufffe\uffff]/g, (ch) =>
+    `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
+function finalizeMount(mount: { src: string; dst: string; mode?: "ro" }): DataMount {
+  // Escape literal '$' as '$$' so Docker Compose never interpolates variables
+  // inside bind-mount paths (including installDir or legacy paths).
+  const safeSrc = mount.src.replace(/\$/g, "$$$$");
+  const safeDst = mount.dst.replace(/\$/g, "$$$$");
+  const needsLongSyntax =
+    UNSAFE_SHORT_MOUNT_RE.test(mount.src) ||
+    UNSAFE_SHORT_MOUNT_RE.test(mount.dst) ||
+    /^\s|\s$/.test(mount.src);
+  if (!needsLongSyntax) {
+    return mount;
+  }
+  return {
+    ...mount,
+    src: safeSrc,
+    dst: safeDst,
+    longSyntax: true,
+    quotedSrc: yamlDoubleQuote(safeSrc),
+    quotedDst: yamlDoubleQuote(safeDst),
+  };
 }
 
 interface EnvEntry {
@@ -70,6 +111,7 @@ interface ServiceContext {
   tag: string;
   build?: { context: string; dockerfile: string };
   configPath: string;
+  configMount: DataMount;
   ports: PortBinding[];
   apiKeyEnv: string | undefined;
   apiKey: string | undefined;
@@ -87,6 +129,9 @@ interface ServiceContext {
   // Compose container labels (e.g. the deunhealth auto-restart marker on qbit).
   labels: string[];
   vpnNetwork: boolean;
+  networks: string[];
+  readOnly?: boolean;
+  tmpfs: string[];
 }
 
 // All services bind to 0.0.0.0 in every mode. On the LAN, users can always
@@ -128,6 +173,7 @@ interface ComposeContext {
   puid: number;
   pgid: number;
   timezone: string;
+  hasBazarrDockerProxy: boolean;
   services: ServiceContext[];
 }
 
@@ -301,6 +347,7 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
   // unchecked) makes `docker compose` reject the whole project with
   // "depends on undefined service". Drop edges to services not being rendered.
   const enabledIds = new Set(services.map((svc) => svc.id));
+  const hasBazarrDockerProxy = enabledIds.has("bazarr-docker-proxy");
 
   const serviceContexts: ServiceContext[] = services.map((svc) => {
     const vpnNetwork = isVpnRouted(svc, opts.vpn);
@@ -313,6 +360,18 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
     }));
     if (svc.id === "gluetun") {
       extraEnv.push(...buildGluetunEnv(opts.vpn));
+    }
+    if (svc.id === "bazarr" && enabledIds.has("flaresolverr")) {
+      // Bazarr+ 2.8+ reads FLARESOLVERR_URL as the host-wide fallback endpoint
+      // leased to any Subtitle Hub plugin declaring flaresolverr.v1 capability
+      // (a user-saved endpoints.flaresolverr_v1_url setting still takes precedence).
+      extraEnv.push({ key: "FLARESOLVERR_URL", value: "http://flaresolverr:8191/v1" });
+    }
+    if (svc.id === "bazarr" && hasBazarrDockerProxy) {
+      // Opt-in Bazarr+ 2.8+ Docker OCI managed service runtime (AI Harness,
+      // Whisper GPU CUDA/Vulkan) via an internal-only socket proxy network.
+      extraEnv.push({ key: "BAZARR_MANAGED_CONTAINERS", value: "true" });
+      extraEnv.push({ key: "DOCKER_HOST", value: "tcp://bazarr-docker-proxy:2375" });
     }
 
     // gluetun publishes its own declared ports plus every VPN-routed service's
@@ -329,6 +388,9 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
     const dependsOn: DependsOnEntry[] = svc.dependsOn
       .filter((service) => enabledIds.has(service))
       .map((service) => ({ service }));
+    if (svc.id === "bazarr" && hasBazarrDockerProxy) {
+      dependsOn.push({ service: "bazarr-docker-proxy" });
+    }
     if (vpnNetwork) {
       dependsOn.push({ service: "gluetun", condition: "service_healthy" });
     }
@@ -355,10 +417,11 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
     const caddyImage = resolveCaddyImage(svc, opts.remoteMode);
 
     const dataMounts = buildDataMounts(svc, opts.storageRoot, opts.extraPaths);
-    if (svc.id === "deunhealth") {
-      // deunhealth watches Docker's health status and restarts labeled
-      // containers, so it needs the daemon socket. Read-only is enough: the
-      // restart API call still works over a ro-mounted socket.
+    if (svc.id === "deunhealth" || svc.id === "bazarr-docker-proxy") {
+      // deunhealth watches Docker health and restarts labeled containers;
+      // bazarr-docker-proxy exposes a scoped Docker Engine API to Bazarr+ on
+      // an internal-only network. A read-only socket bind still permits API
+      // calls over the Unix socket while preventing socket file replacement.
       dataMounts.push({
         src: "/var/run/docker.sock",
         dst: "/var/run/docker.sock",
@@ -377,17 +440,32 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
       });
     }
 
+    const networks =
+      svc.id === "bazarr-docker-proxy"
+        ? ["bazarr_docker_api"]
+        : svc.id === "bazarr" && hasBazarrDockerProxy
+          ? ["arrstack", "bazarr_docker_api"]
+          : ["arrstack"];
+    const readOnly = svc.id === "bazarr-docker-proxy" ? true : undefined;
+    const tmpfs = svc.id === "bazarr-docker-proxy" ? ["/run"] : [];
+
+    const configMount = finalizeMount({
+      src: `${opts.installDir}/config/${svc.id}`,
+      dst: svc.configPath,
+    });
+
     return {
       id: svc.id,
       image: caddyImage.image,
       tag: caddyImage.tag,
       build: caddyImage.build,
       configPath: svc.configPath,
+      configMount,
       ports,
       apiKeyEnv,
       apiKey,
       extraEnv,
-      dataMounts,
+      dataMounts: dataMounts.map(finalizeMount),
       devices: buildDevices(svc, opts.gpu),
       capAdd: svc.capAdd,
       groupAdd: buildGroupAdd(svc, opts.gpu),
@@ -396,6 +474,9 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
       healthcheck,
       labels,
       vpnNetwork,
+      networks,
+      readOnly,
+      tmpfs,
     };
   });
 
@@ -405,6 +486,7 @@ export function buildComposeContext(services: Service[], opts: ComposeOptions): 
     puid: opts.puid,
     pgid: opts.pgid,
     timezone: opts.timezone,
+    hasBazarrDockerProxy,
     services: serviceContexts,
   };
 }

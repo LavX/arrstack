@@ -66,7 +66,7 @@ Default ports assuming LAN mode. If you picked DuckDNS or Cloudflare, replace `l
 | 4     | qBittorrent | http://localhost:8080        | Login works, Downloads tab empty |
 | 5     | Jellyfin    | http://localhost:8096        | 3 libraries visible, scan shows 0 items (expected) |
 | 6     | Jellyseerr  | http://localhost:5055        | Jellyfin linked, Sonarr+Radarr linked, no red banners |
-| 7     | Bazarr+     | http://localhost:6767        | 6 providers enabled by default (OpenSubtitles.com + OpenSubtitles + Embedded + Podnapisi + Addic7ed + YIFY); only the first two need credentials |
+| 7     | Bazarr+     | http://localhost:6767        | 5 providers enabled by default via Subtitle Hub (OpenSubtitles.com, OpenSubtitles.org, Embedded, Addic7ed, YIFY); only OpenSubtitles.com and Addic7ed need credentials |
 | 8     | Trailarr    | http://localhost:7889        | Sonarr and Radarr show as connected |
 
 Caddy is on 80/443. If you picked LAN hostnames, also try `http://sonarr.arr.lan` and similar.

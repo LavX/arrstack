@@ -106,10 +106,11 @@ Twelve services, grouped by role. Each runs in its own container under the share
 | Request | Jellyseerr | Request UI, Jellyfin auth pre-imported, `/setup` skipped |
 | Reverse proxy | Caddy | TLS terminator, LAN or DuckDNS or Cloudflare DNS-01 wildcard |
 | Quality | Recyclarr | Syncs TRaSH quality profiles into Sonarr and Radarr |
-| Subtitles | Bazarr+ | [LavX fork](https://lavx.github.io/bazarr/) with OpenSubtitles scraper and OpenRouter translator |
+| Subtitles | Bazarr+ | [LavX fork](https://lavx.github.io/bazarr/) with Subtitle Hub, Plugin Hub, in-process AI translation, and embedded subtitle OCR |
 | Trailers | Trailarr | Trailer fetcher, API key read from `/config/.env`, Sonarr and Radarr connections seeded by the installer |
 | Optional | gluetun | WireGuard VPN namespace for qBittorrent |
 | Optional | dnsmasq | LAN-wide DNS for `*.<your TLD>` hostnames (wizard default `arrstack.local`) |
+| Optional | bazarr-docker-proxy | Isolated Docker socket proxy for Bazarr+ managed OCI plugins (AI Harness, Whisper GPU), opt-in via wizard |
 
 ## How auto-wiring works
 
@@ -118,7 +119,7 @@ Once `docker compose up -d` returns, the installer opens a second loop that talk
 1. Poll every service with an HTTP healthcheck until it returns 200 (Bazarr+ uses `/api/system/ping`, Jellyfin `/Startup/User`, etc.)
 2. Drive Jellyfin's startup: `POST /Startup/Configuration`, `POST /Startup/User`, then `POST /Users/{id}/Policy` with `IsAdministrator: true` to fix the occasional 10.11 admin-flag gap, then create Movies at `/data/media/movies`, TV at `/data/media/tv`, Music at `/data/media/music`
 3. Bootstrap Jellyseerr in four `POST`s: `/api/v1/auth/jellyfin` (with `serverType: 2` and `hostname: "jellyfin"`), `/api/v1/settings/jellyfin/library?sync=true`, `/api/v1/settings/jellyfin/library?enable=...`, `/api/v1/settings/initialize`. A later re-auth drops `hostname` because Jellyseerr returns HTTP 500 when it is already configured
-4. Configure Bazarr+ languages and the default profile via `POST /api/system/settings`, using the same API key the pre-written `config.yaml` seeded
+4. Configure Bazarr+ languages and the default profile via `POST /api/system/settings`, then ensure the 5 default Subtitle Hub providers are active and enabled (using form login + password confirmation if any need on-demand installation)
 5. Create qBittorrent TRaSH categories and push TRaSH-recommended preferences over the WebUI API
 6. Seed admin credentials on Sonarr, Radarr, and Prowlarr with `PUT /api/v{N}/config/host`, setting `authenticationMethod: "forms"`, `authenticationRequired: "enabled"`, `username`, `password`, and `passwordConfirmation` (accepts HTTP 200 or 202)
 7. Wire Prowlarr in strict order: register Sonarr and Radarr as apps (`syncLevel: fullSync`), create the `flaresolverr` tag and indexer-proxy, create the 8 public indexers with the tag stamped in the POST body, then re-PUT every indexer to re-push the app sync
@@ -203,7 +204,8 @@ Add a drive later by mounting it on the host, re-running `arrstack`, and enterin
 | `arrstack update` | Pulls images, recreates containers, health-checks them, and seeds any missing Sonarr/Radarr/Prowlarr admin login. Configs and media untouched |
 | `arrstack show-password` | Prints `<install-dir>/admin.txt` (username, password, timestamp) to stdout |
 | `arrstack logs <svc>` | Follows `docker compose logs -f <svc>` for one service (`jellyfin`, `sonarr`, etc) |
-| `arrstack uninstall` | `docker compose down` only. Preserves `config/`, `state.json`, `admin.txt`, and media. Add `--purge` to also delete `<install-dir>/config/`; `state.json`, `admin.txt`, and media still survive |
+| `arrstack validate-state <path>` | Read-only validation of a `state.json` file (or `-` for stdin) against `StateSchema` and media/install-dir safety rules |
+| `arrstack uninstall` | Stops and removes Compose containers (`docker compose down --remove-orphans`) and Bazarr+ managed OCI containers/networks. Preserves `config/`, `state.json`, `admin.txt`, and media. Exits nonzero and keeps `config/bazarr/provider_hub/oci_owner_id` if Bazarr+ OCI cleanup is incomplete. Add `--purge` to also delete installer-owned files in `<install-dir>` (`state.json`, `admin.txt`, `docker-compose.yml`, `.env`, `Caddyfile`, `FIRST-RUN.md`, `install.log`, `caddy/`, and `config/`, plus Bazarr+ OCI cache volumes); media under `storage_root` and `extra_paths` is preserved (the installer refuses to install or purge if configured media falls inside a purge target like `config/` or `caddy/`), and `--purge` also exits nonzero while preserving `oci_owner_id` in place if OCI cleanup was incomplete |
 
 Global flags: `--verbose`, `--non-interactive`.
 `install` flags: `--fresh`, `--resume`, `--yes`, `--install-dir <path>`.

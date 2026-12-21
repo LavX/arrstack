@@ -121,6 +121,24 @@ describe("SystemField", () => {
     const { lastFrame } = render(<SystemField {...baseSystemProps} />);
     expect(lastFrame()).not.toContain("gluetun+wireguard");
   });
+
+  test("renders Bazarr+ Docker OCI plugins checkbox (unchecked by default, checked when enabled)", () => {
+    const offFrame = render(<SystemField {...baseSystemProps} />).lastFrame()!;
+    expect(offFrame).toContain("[ ] Bazarr+ Docker OCI plugins");
+    expect(offFrame).toContain("isolated from the Docker daemon");
+
+    const onFrame = render(
+      <SystemField {...baseSystemProps} bazarrManagedContainers={true} />,
+    ).lastFrame()!;
+    expect(onFrame).toContain("[x] Bazarr+ Docker OCI plugins");
+    expect(onFrame).toContain("root-equivalent");
+
+    const disabledFrame = render(
+      <SystemField {...baseSystemProps} bazarrEnabled={false} bazarrManagedContainers={false} />,
+    ).lastFrame()!;
+    expect(disabledFrame).toContain("[-] Bazarr+ Docker OCI plugins");
+    expect(disabledFrame).toContain("select Bazarr+ above to enable");
+  });
 });
 
 describe("VpnField", () => {

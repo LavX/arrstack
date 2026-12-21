@@ -13,10 +13,11 @@ Pick a path your user can write to (e.g. under $HOME), or run the
 installer with sudo if you want /srv/arrstack.
 ```
 **Cause.** The wizard was pointed at a system directory (`/srv`, `/opt`, `/mnt/...`) that your non-root user cannot write to. `createStorageLayout` refuses to fall back silently.
-**Fix.** Pick a path under your home dir, or run with elevated privileges:
+**Fix.** Re-run the wizard and pick a path under your home dir (preserving any existing configs), or create and `chown` the target storage directory first:
 ```bash
-arrstack install --fresh                              # pick ~/arrstack/data
-sudo -E arrstack install --install-dir /opt/arrstack  # or run elevated
+arrstack install                                      # reconfigure in place and pick ~/arrstack/data
+sudo mkdir -p /srv/arrstack/data && sudo chown -R "$USER:$USER" /srv/arrstack/data
+arrstack install                                      # or keep /srv/arrstack/data as storage_root
 ```
 **Prevention.** Default to `~/arrstack/data`. System paths need `sudo` plus `chown -R $USER:$USER` first.
 
@@ -160,15 +161,15 @@ See `src/wiring/prowlarr-indexers.ts` for the full shape.
 ### Bazarr+ shows a browser basic-auth dialog instead of the login form
 
 **Symptom.** Opening `http://<host>:6767` pops a native username/password dialog.
-**Cause.** `auth.type` defaults to `basic`. Bazarr+ expects `form`.
-**Fix.**
+**Cause.** Bazarr+ leaves `auth.type` unset (`null`) by default and accepts `form`, `basic`, or `null`. `arrstack` sets `auth.type: form` on fresh installs, while reconfiguration preserves valid existing modes (`form`, `basic`, or `null`). If `config.yaml` already has `auth.type: basic` (for example from a prior manual setup or Settings change), Bazarr+ serves HTTP Basic authentication.
+**Fix.** Stop Bazarr+, switch `auth.type` from `basic` to `form` in `config.yaml`, and start it again:
 ```bash
 docker compose -f ~/arrstack/docker-compose.yml stop bazarr
 sed -i 's/^\([[:space:]]*type:\)[[:space:]]*basic/\1 form/' \
   ~/arrstack/config/bazarr/config/config.yaml
 docker compose -f ~/arrstack/docker-compose.yml start bazarr
 ```
-Or: `arrstack install --resume`.
+Or change **Settings -> General -> Security -> Authentication** to **Form** in the Bazarr+ UI.
 
 ---
 
@@ -233,7 +234,7 @@ items:
 
 **Symptom.** `curl http://localhost:8096` works on the server, but `http://<server-ip>:8096` from your laptop times out.
 **Cause.** When `remote_access.mode` is `none`, ports bind to `127.0.0.1`. LAN mode binds to `0.0.0.0`.
-**Fix.** `arrstack install --fresh` and pick LAN mode. Or hand-edit `docker-compose.yml`, replacing `127.0.0.1:8096` with `0.0.0.0:8096`, then `docker compose up -d`.
+**Fix.** Run `arrstack install` (reconfigure in place without deleting `config/`) and pick LAN mode. Or hand-edit `docker-compose.yml`, replacing `127.0.0.1:8096` with `0.0.0.0:8096`, then `docker compose up -d`.
 
 ---
 

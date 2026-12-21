@@ -56,12 +56,49 @@ else
   printf "Installed to /usr/local/bin/arrstack\n"
 fi
 
-# When run as `curl ... | bash`, stdin is the curl pipe, not a TTY, so Ink
-# (React for the terminal) can't enter raw mode and bails. Re-attach stdin
-# to the controlling terminal if one exists; otherwise just print next
-# steps so the user can launch the wizard themselves.
-if [ -r /dev/tty ]; then
+# Non-interactive invocations (e.g. `--version`, `--help`, `--yes`,
+# `--non-interactive`, or non-interactive subcommands `validate-state`,
+# `show-password`, `doctor` as the first positional command) execute directly
+# without touching /dev/tty so headless bootstrap works reliably. Interactive
+# invocations re-attach stdin to /dev/tty only when /dev/tty can actually be
+# opened (avoiding `[ -r /dev/tty ]` false positives in headless environments).
+_NON_INTERACTIVE=0
+_SUBCMD=""
+_SKIP_NEXT=0
+for _arg in "$@"; do
+  if [[ "$_SKIP_NEXT" -eq 1 ]]; then
+    _SKIP_NEXT=0
+    continue
+  fi
+  case "$_arg" in
+    -V|--version|-h|--help|--yes|--non-interactive)
+      _NON_INTERACTIVE=1
+      break
+      ;;
+    --install-dir)
+      _SKIP_NEXT=1
+      ;;
+    -*)
+      ;;
+    *)
+      if [[ -z "$_SUBCMD" ]]; then
+        _SUBCMD="$_arg"
+      fi
+      ;;
+  esac
+done
+case "$_SUBCMD" in
+  validate-state|show-password|doctor)
+    _NON_INTERACTIVE=1
+    ;;
+esac
+
+if [[ "$_NON_INTERACTIVE" -eq 1 ]]; then
+  exec arrstack "$@"
+elif (exec </dev/tty) 2>/dev/null; then
   exec arrstack "$@" </dev/tty
+elif [[ $# -gt 0 ]]; then
+  exec arrstack "$@"
 fi
 printf "Installed. Run 'arrstack' to launch the wizard.\n"
 }

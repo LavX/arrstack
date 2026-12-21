@@ -70,6 +70,60 @@ test("runResume passes existing state and admin.txt password to runInstall", asy
   expect(receivedState?.services_enabled).toEqual(["sonarr"]);
 });
 
+test("runResume reconciles admin.username from admin.txt when state.json lagged behind a credential change", async () => {
+  const dir = makeDir();
+  writeState(dir, { ...STATE, install_dir: dir, admin: { username: "alice" } });
+  writeFileSync(join(dir, "admin.txt"), "username: bob\npassword: new-pw\ngenerated: now\n");
+
+  let receivedState: State | null = null;
+  let receivedPassword = "";
+  await runResume(dir, {
+    onStep: () => {},
+    runInstallFn: async (state, password) => {
+      receivedState = state;
+      receivedPassword = password;
+      return RESULT;
+    },
+  });
+
+  expect(receivedState?.admin.username).toBe("bob");
+  expect(receivedPassword).toBe("new-pw");
+
+  // Hand-edited admin.txt with accidental trailing space or tab reconciles back to state.json
+  // when trimmed value matches, while a genuine legacy padded username matching state.json stays intact.
+  writeState(dir, { ...STATE, install_dir: dir, admin: { username: "bob" } });
+  writeFileSync(join(dir, "admin.txt"), "username: bob \npassword: new-pw\ngenerated: now\n");
+  await runResume(dir, {
+    onStep: () => {},
+    runInstallFn: async (state) => {
+      receivedState = state;
+      return RESULT;
+    },
+  });
+  expect(receivedState?.admin.username).toBe("bob");
+
+  writeFileSync(join(dir, "admin.txt"), "username:\tbob\npassword: new-pw\ngenerated: now\n");
+  await runResume(dir, {
+    onStep: () => {},
+    runInstallFn: async (state) => {
+      receivedState = state;
+      return RESULT;
+    },
+  });
+  expect(receivedState?.admin.username).toBe("bob");
+
+  writeState(dir, { ...STATE, install_dir: dir, admin: { username: "  legacy user  " } });
+  writeFileSync(join(dir, "admin.txt"), "username:   legacy user  \npassword: new-pw\ngenerated: now\n");
+  await runResume(dir, {
+    onStep: () => {},
+    runInstallFn: async (state) => {
+      receivedState = state;
+      return RESULT;
+    },
+  });
+  expect(receivedState?.admin.username).toBe("  legacy user  ");
+});
+
 test("runResume rejects when state.json is missing", async () => {
   const dir = makeDir();
   await expect(runResume(dir, { runInstallFn: async () => RESULT })).rejects.toThrow(
@@ -77,10 +131,13 @@ test("runResume rejects when state.json is missing", async () => {
   );
 });
 
-test("runResume rejects when admin.txt is missing", async () => {
-  const dir = makeDir();
+test("runResume rejects when admin.txt is missing with safe non-destructive guidance and quoted installDir", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "arrstack resume space "));
+  created.push(dir);
   writeState(dir, { ...STATE, install_dir: dir });
   await expect(runResume(dir, { runInstallFn: async () => RESULT })).rejects.toThrow(
-    /No readable admin\.txt found/,
+    new RegExp(
+      `No readable admin\\.txt found.*--install-dir '${dir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'.*--fresh.*wipe config/`,
+    ),
   );
 });

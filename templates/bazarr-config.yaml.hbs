@@ -1,9 +1,12 @@
 ---
 auth:
-  apikey: {{bazarrApiKey}}
-  type: form
-  username: {{username}}
-  password: {{passwordHash}}
+  apikey: {{{bazarrApiKey}}}
+  type: {{authType}}
+{{#if authEnabled}}
+  username: {{{username}}}
+  password: {{{passwordHash}}}
+{{/if}}
+  session_generation: {{sessionGeneration}}
 general:
   auto_update: false
   # The installer pre-wires Sonarr/Radarr, providers, and a language profile via
@@ -19,13 +22,17 @@ general:
   debug: false
   embedded_subs_show_desired: false
   embedded_subtitles_parser: ffprobe
+{{#if emptyEnabledProviders}}
+  enabled_providers: []
+{{else}}
   enabled_providers:
   - opensubtitlescom
   - opensubtitles
   - embeddedsubtitles
   - addic7ed
   - yifysubtitles
-  flask_secret_key: {{flaskSecretKey}}
+{{/if}}
+  flask_secret_key: {{{flaskSecretKey}}}
   hi_extension: hi
   ip: '*'
   minimum_score: 75
@@ -39,8 +46,15 @@ general:
   serie_default_profile: 1
   single_language: false
   theme: auto
+  # Trust only loopback (Bazarr+'s in-container supervisor on 127.0.0.1).
+  # The supervisor forwards X-Forwarded-Proto from Caddy, so HTTPS Socket.IO
+  # works out of the box without trusting LAN subnets (which would let direct
+  # LAN clients on :6767 spoof X-Forwarded-For and bypass login rate limiting).
+  trusted_proxy: '127.0.0.1'
   upgrade_frequency: 12
+  upgrade_manual: false
   upgrade_subs: true
+  upgrade_translated: false
   # Enables the "Embedded Subtitles Handling" section and flips the
   # "Treat Embedded Subtitles as Downloaded" checkbox on (both bound to the
   # same key in Bazarr+, see frontend/src/pages/Settings/Subtitles/index.tsx).
@@ -54,7 +68,7 @@ general:
   wanted_search_frequency: 6
   wanted_search_frequency_movie: 6
 sonarr:
-  apikey: '{{sonarrApiKey}}'
+  apikey: {{{sonarrApiKey}}}
   base_url: '/'
   full_update: Daily
   http_timeout: 60
@@ -66,7 +80,7 @@ sonarr:
   ssl: false
   use_ffprobe_cache: true
 radarr:
-  apikey: '{{radarrApiKey}}'
+  apikey: {{{radarrApiKey}}}
   base_url: '/'
   full_update: Daily
   http_timeout: 60
@@ -77,15 +91,6 @@ radarr:
   port: 7878
   ssl: false
   use_ffprobe_cache: true
-translator:
-  openrouter_api_key: ''
-  openrouter_encryption_key: '{{translatorEncryptionKey}}'
-  openrouter_model: google/gemini-2.5-flash-lite-preview-09-2025
-  openrouter_parallel_batches: 4
-  openrouter_max_concurrent: 2
-  openrouter_temperature: 0.3
-  openrouter_url: 'http://ai-subtitle-translator:8765'
-  translator_type: openrouter
 subsync:
   gss: true
   max_offset_seconds: 60
@@ -93,6 +98,11 @@ subsync:
   use_subsync: true
 analytics:
   enabled: false
+translator:
+  # Match Bazarr+ 2.8+'s new-install routing default (bazarr/app/config.py)
+  # since pre-writing a nonempty config.yaml would otherwise trigger its
+  # legacy upgrade fallback ("throughput").
+  openrouter_provider_routing: smartfast
 backup:
   day: 6
   folder: /config/backup

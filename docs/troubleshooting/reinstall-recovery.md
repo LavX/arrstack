@@ -65,7 +65,7 @@ arrstack install --fresh
 
 ### arrstack uninstall
 
-Runs `docker compose down --remove-orphans`, removes Bazarr+ managed OCI containers and networks, and exits. Nothing in `<install-dir>` or your media directory is deleted:
+Runs `docker compose down --remove-orphans`, removes Bazarr+ managed OCI containers and networks, and exits (exiting nonzero and keeping `config/bazarr/provider_hub/oci_owner_id` if Bazarr+ OCI cleanup is incomplete). Nothing in `<install-dir>` or your media directory is deleted:
 
 - `~/arrstack/state.json` stays
 - `~/arrstack/docker-compose.yml` stays
@@ -87,7 +87,7 @@ arrstack uninstall --purge
 arrstack install --fresh        # optional: rebuild from a clean config tree
 ```
 
-If Bazarr+ OCI cleanup was incomplete, `config/bazarr/provider_hub/oci_owner_id` is preserved in place as a partial purge so orphan cleanup can still be run later. The uninstall command prints the preserved `storage_root` path before it exits.
+If Bazarr+ OCI cleanup was incomplete, `config/bazarr/provider_hub/oci_owner_id` is preserved in place as a partial purge and the command exits nonzero so orphan cleanup can still be run later (and automated scripts abort before touching media). The uninstall command prints the preserved `storage_root` path before it exits.
 
 ### Full wipe (install dir + primary media root)
 

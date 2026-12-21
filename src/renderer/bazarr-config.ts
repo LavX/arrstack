@@ -1,5 +1,5 @@
 import { createDecipheriv, createHash, createHmac, timingSafeEqual } from "node:crypto";
-import YAML from "yaml";
+import YAML, { Scalar, isScalar, visit } from "yaml";
 import { renderFile } from "./engine.js";
 
 export interface BazarrConfigOptions {
@@ -17,6 +17,10 @@ export interface BazarrConfigOptions {
   // database, render `enabled_providers: []` so Bazarr+ startup seeding does
   // not silently re-enable disabled providers or resurrect removed ones.
   emptyEnabledProviders?: boolean;
+  // Initial auth.session_generation value (defaults to 0 on brand-new installs;
+  // set to a monotonic positive integer when recreating a missing/empty
+  // config.yaml over an existing install so revoked cookies cannot be revived).
+  sessionGeneration?: number;
 }
 
 export interface MergeBazarrConfigOptions {
@@ -92,30 +96,35 @@ export function decryptBazarrFernetSecret(
   }
 }
 
-const SAFE_PLAIN_YAML_SCALAR_RE = /^[A-Za-z0-9._:@/+=-]+$/;
+const YAML_UNSAFE_CTRL_RE = /[\x7f-\x9f\u2028\u2029\ufffe\uffff]/g;
+const YAML_UNSAFE_CTRL_TEST_RE = /[\x7f-\x9f\u2028\u2029\ufffe\uffff]/;
 
-// Serialize a string as a single-line YAML 1.2 scalar that round-trips back to
-// the exact same string byte-for-byte. Plain alphanumeric/PBKDF2 tokens stay
-// unquoted when YAML.parse confirms string round-trip equality; strings with
-// leading/trailing spaces, digits-only, booleans, null, `#`, `: `, quotes, or
-// newlines are emitted as JSON double-quoted strings (valid YAML 1.2).
+function escapeYamlUnsafeControls(text: string): string {
+  return text.replace(
+    YAML_UNSAFE_CTRL_RE,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
+// Always emit a double-quoted YAML 1.1 / 1.2 string scalar, escaping DEL, C1,
+// line separators, and noncharacters as \uXXXX. Bazarr+ loads config.yaml with
+// Dynaconf 3.2.13 (ruamel safe_load, YAML 1.1), which would otherwise resolve
+// unquoted dates (2026-12-21), timestamps, underscore ints (1_000), binary ints
+// (0b101), or merge keys (=) into non-strings or raise ReaderError/ConstructorError.
 export function formatYamlStringScalar(value: string): string {
-  if (SAFE_PLAIN_YAML_SCALAR_RE.test(value)) {
-    try {
-      const parsed = YAML.parse(`v: ${value}`) as { v?: unknown };
-      if (typeof parsed?.v === "string" && parsed.v === value) {
-        return value;
-      }
-    } catch {
-      // Fall through to double-quoted JSON string
-    }
-  }
-  return JSON.stringify(value);
+  return escapeYamlUnsafeControls(JSON.stringify(value));
 }
 
 export function renderBazarrConfig(opts: BazarrConfigOptions): string {
+  const sessionGeneration =
+    typeof opts.sessionGeneration === "number" &&
+    Number.isInteger(opts.sessionGeneration) &&
+    opts.sessionGeneration >= 0
+      ? opts.sessionGeneration
+      : 0;
   return renderFile("bazarr-config.yaml.hbs", {
     ...opts,
+    sessionGeneration,
     username: formatYamlStringScalar(opts.username),
     passwordHash: formatYamlStringScalar(opts.passwordHash),
     bazarrApiKey: formatYamlStringScalar(opts.bazarrApiKey),
@@ -283,7 +292,10 @@ export function mergeBazarrConfig(
   // Match Bazarr+'s _auth_identity() = (type, username, password) contract
   // (bazarr/app/config.py:882-894, 4486-4488, 5135-5154): whenever login
   // identity changes, advance auth.session_generation so previously signed
-  // Flask session cookies are revoked on reload.
+  // Flask session cookies are revoked on reload. Note: reconfigure passes
+  // syncCredentials: true with a freshly salted PBKDF2 hash, which advances
+  // session_generation (matching re-saving a password in Bazarr+); callers with
+  // syncCredentials: false or auth.type: null leave session_generation unchanged.
   const prevAuthType = auth.type;
   const prevAuthUsername = auth.username;
   const prevAuthPassword = auth.password;
@@ -341,5 +353,28 @@ export function mergeBazarrConfig(
     if (general.use_radarr === undefined) general.use_radarr = true;
   }
 
-  return YAML.stringify(doc);
+  const outDoc = new YAML.Document(doc);
+  const quotedPaths: string[][] = [
+    ["auth", "apikey"],
+    ["auth", "username"],
+    ["auth", "password"],
+    ["general", "flask_secret_key"],
+    ["general", "secrets_encryption_key"],
+    ["sonarr", "apikey"],
+    ["radarr", "apikey"],
+  ];
+  for (const path of quotedPaths) {
+    const node = outDoc.getIn(path, true);
+    if (isScalar(node) && typeof node.value === "string") {
+      node.type = Scalar.QUOTE_DOUBLE;
+    }
+  }
+  visit(outDoc, {
+    Scalar(_key, node) {
+      if (typeof node.value === "string" && YAML_UNSAFE_CTRL_TEST_RE.test(node.value)) {
+        node.type = Scalar.QUOTE_DOUBLE;
+      }
+    },
+  });
+  return escapeYamlUnsafeControls(outDoc.toString({ lineWidth: 0 }));
 }

@@ -14,7 +14,7 @@ import {
   UnsafePathError,
 } from "../lib/fs.js";
 
-import type { PendingHubJob, State } from "../state/schema.js";
+import { ADMIN_USERNAME_RE, type PendingHubJob, type State } from "../state/schema.js";
 import { reconcileServices } from "../state/reconcile.js";
 import type { Logger } from "../lib/log.js";
 import { createLogger } from "../lib/log.js";
@@ -398,6 +398,11 @@ export async function runInstall(
   const installDirErr = validateInstallDirPath(installDir);
   if (installDirErr) {
     throw new Error(`Invalid install directory: ${installDirErr}`);
+  }
+  if (!ADMIN_USERNAME_RE.test(state.admin.username)) {
+    throw new Error(
+      "Invalid admin username: must be 1-64 characters using letters, digits, ., _, @, or -",
+    );
   }
   const mediaPaths = [state.storage_root, ...(state.extra_paths ?? [])];
   const relativeMediaErr = validateAbsoluteMediaPaths(mediaPaths);
@@ -846,9 +851,14 @@ export async function runInstall(
         (!hadExplicitProviderHistory ||
           Boolean(effectiveState.install_completed_at) ||
           (bazarrProvidersProvisioned !== undefined && bazarrProvidersProvisioned.length > 0));
-      // Persist bazarr_restart_pending BEFORE rewriting an existing Bazarr
-      // config.yaml so a failure during pull, up, or Caddy recreate still
-      // requires restarting Bazarr+ to load the new credentials and session_generation.
+      // Persist admin.txt AND bazarr_restart_pending BEFORE rewriting an existing
+      // Bazarr config.yaml so a failure anywhere between Step 7 and Step 8b (for
+      // example a later service config write or dnsmasq render) can never leave
+      // admin.txt holding stale credentials while Bazarr has the new password hash.
+      writeAdminCredentials(installDir, state.admin.username, adminPassword, installStartedAt, {
+        uid: state.puid,
+        gid: state.pgid,
+      });
       const existingBazarrLikelyRunning =
         existingBazarrYaml !== undefined ||
         hadExistingBazarrDb ||
@@ -865,6 +875,13 @@ export async function runInstall(
           });
         }
       }
+      // When recreating a missing/empty config.yaml over an existing install or
+      // DB while reusing state.secrets.bazarr_flask_secret, set session_generation
+      // to a positive epoch-seconds value rather than 0 so previously revoked
+      // cookies (including gen 0) can never be revived (bazarr/app/auth/generation.py).
+      const initialSessionGeneration = existingBazarrLikelyRunning
+        ? Math.max(1, Math.floor(d.now() / 1000))
+        : 0;
       const outcome = writeBazarrConfigFile(
         bazarrConfigPath,
         {
@@ -875,6 +892,7 @@ export async function runInstall(
           sonarrApiKey: apiKeys["sonarr"] ?? "",
           radarrApiKey: apiKeys["radarr"] ?? "",
           emptyEnabledProviders: isRecoveringExistingBazarrDb,
+          sessionGeneration: initialSessionGeneration,
         },
         state.puid,
         state.pgid,

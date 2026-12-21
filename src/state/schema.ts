@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 export const StrictIsoDatetime = z.string().datetime({ offset: true });
+export const ADMIN_USERNAME_RE = /^[A-Za-z0-9._@-]{1,64}$/;
 
 export const PendingHubJobSchema = z.preprocess(
   (v) =>
@@ -21,7 +22,14 @@ export const StateSchema = z.object({
   install_dir: z.string(),
   storage_root: z.string(),
   extra_paths: z.array(z.string()).default([]),
-  admin: z.object({ username: z.string() }),
+  admin: z.object({
+    username: z
+      .string()
+      .regex(
+        ADMIN_USERNAME_RE,
+        "Admin username must be 1-64 characters using letters, digits, ., _, @, or -",
+      ),
+  }),
   services_enabled: z.array(z.string()),
   gpu: z.object({
     vendor: z.enum(["intel", "amd", "nvidia", "none"]),

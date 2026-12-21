@@ -157,8 +157,8 @@ describe("writeBazarrConfigFile (atomic 0600 + reconfigure merge)", () => {
     expect(outcome).toBe("merged");
     expect(statSync(path).mode & 0o777).toBe(0o600);
     const written = readFileSync(path, "utf-8");
-    expect(written).toContain("secrets_encryption_key: fernet-123");
-    expect(written).toContain("apikey: keep-me");
+    expect(written).toContain('secrets_encryption_key: "fernet-123"');
+    expect(written).toContain('apikey: "keep-me"');
   });
 
   test("uses an exclusive randomized temp file and never follows a pre-existing predictable tmp symlink", () => {
@@ -185,10 +185,10 @@ describe("writeBazarrConfigFile (atomic 0600 + reconfigure merge)", () => {
       expect(outcome).toBe("created");
       expect(readFileSync(externalTarget, "utf-8")).toBe("keep-me");
       const rendered = readFileSync(cfgPath, "utf-8");
-      expect(rendered).toContain(`apikey: ${"a".repeat(32)}`);
-      expect(rendered).toContain(`flask_secret_key: ${"b".repeat(32)}`);
-      expect(rendered).toContain("username: admin");
-      expect(rendered).toContain("password: pbkdf2:dead:beef");
+      expect(rendered).toContain(`apikey: "${"a".repeat(32)}"`);
+      expect(rendered).toContain(`flask_secret_key: "${"b".repeat(32)}"`);
+      expect(rendered).toContain('username: "admin"');
+      expect(rendered).toContain('password: "pbkdf2:dead:beef"');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -432,7 +432,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     const cfgTxt = readFileSync(join(bzCfgDir, "config.yaml"), "utf-8");
     expect(cfgTxt).toContain(fernetToken);
     expect(cfgTxt).not.toContain("state-bazarr-key");
-    expect(cfgTxt).toContain("secrets_encryption_key: test-master-key-for-bazarr-283");
+    expect(cfgTxt).toContain('secrets_encryption_key: "test-master-key-for-bazarr-283"');
     expect(statSync(join(bzCfgDir, "config.yaml")).mode & 0o777).toBe(0o600);
     expect(seenStatusKey).toBe("user-rotated-api-key-9876543210");
     expect(readState(installDir)?.api_keys["bazarr"]).toBe("user-rotated-api-key-9876543210");
@@ -501,7 +501,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     expect(finalKey).toMatch(/^[0-9a-f]{32}$/);
     expect(finalKey).not.toBe("revoked-old-key");
     const cfgTxt = readFileSync(join(bzCfgDir, "config.yaml"), "utf-8");
-    expect(cfgTxt).toContain(`apikey: ${finalKey}`);
+    expect(cfgTxt).toContain(`apikey: "${finalKey}"`);
     expect(cfgTxt).not.toContain("revoked-old-key");
   });
 
@@ -1550,8 +1550,8 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
     );
     expect(outcome).toBe("created");
     const rendered = readFileSync(cfgPath, "utf-8");
-    expect(rendered).toContain("apikey: BZKEY123");
-    expect(rendered).toContain("username: admin");
+    expect(rendered).toContain('apikey: "BZKEY123"');
+    expect(rendered).toContain('username: "admin"');
 
     // Whitespace/comment-only YAML is also treated as fresh, while explicit `null` and sequences still throw.
     writeFileSync(cfgPath, "   \n# initialized empty config\n");
@@ -1621,7 +1621,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         execFn: mockExecOk,
       },
     );
-    expect(readFileSync(cfgPath, "utf-8")).toContain("username: admin");
+    expect(readFileSync(cfgPath, "utf-8")).toContain('username: "admin"');
     expect(readFileSync(cfgPath, "utf-8")).toContain("openrouter_provider_routing: smartfast");
     expect(readFileSync(cfgPath, "utf-8")).toContain("upgrade_manual: false");
     expect(readFileSync(cfgPath, "utf-8")).toContain("upgrade_translated: false");
@@ -2324,7 +2324,7 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           join(staleSecretDir, "config", "bazarr", "config", "config.yaml"),
           "utf-8",
         );
-        expect(renderedPlain).toContain(`flask_secret_key: ${savedPlain}`);
+        expect(renderedPlain).toContain(`flask_secret_key: "${savedPlain}"`);
         expect(renderedPlain).not.toContain("enc:v1:");
 
         // Case B: existing config.yaml with enc:v1:... + matching master key -> decrypted plaintext
@@ -2384,8 +2384,8 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           ),
         ).rejects.toThrow(/failed to restart bazarr/);
         const mergedCfg = readFileSync(join(rfCfgDir, "config.yaml"), "utf-8");
-        expect(mergedCfg).toContain("flask_secret_key: user-rotated-api-key-9876543210");
-        expect(mergedCfg).not.toContain(`flask_secret_key: ${fernetToken}`);
+        expect(mergedCfg).toContain('flask_secret_key: "user-rotated-api-key-9876543210"');
+        expect(mergedCfg).not.toContain(fernetToken);
         const rfState = readState(restartFailDir);
         expect(rfState?.secrets?.bazarr_flask_secret).toBe("user-rotated-api-key-9876543210");
         expect(rfState?.install_completed_at).toBeUndefined();
@@ -2617,6 +2617,100 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         });
         expect(pfUpdateRestarts).toBe(1);
         expect(readState(pullFailDir)?.bazarr_restart_pending).toBeUndefined();
+
+        // Case F: Failure BETWEEN Step 7 Bazarr write and Step 8b (e.g. Step 8 getHostIpFn throws) ->
+        // admin.txt ALREADY holds the new password AND bazarr_restart_pending: true is persisted,
+        // so show-password / resume / update all agree on the rotated credentials.
+        const midFailDir = mkdtempSync(join(tmpdir(), "arrstack-mid-fail-cred-"));
+        const midFailStorage = mkdtempSync(join(tmpdir(), "arrstack-mid-fail-data-"));
+        dirsToClean.push(midFailDir, midFailStorage);
+        const mfCfgDir = join(midFailDir, "config", "bazarr", "config");
+        mkdirSync(mfCfgDir, { recursive: true });
+        writeFileSync(
+          join(mfCfgDir, "config.yaml"),
+          "auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  apikey: mid-key\n  session_generation: 1\ngeneral:\n  flask_secret_key: plain-flask\n",
+        );
+        writeFileSync(
+          join(midFailDir, "admin.txt"),
+          "username: admin\npassword: OldPassword111!\ncreated: 2026-12-19T00:00:00.000Z\n",
+          { mode: 0o600 },
+        );
+        const mfState: State = {
+          ...baseState,
+          install_dir: midFailDir,
+          storage_root: midFailStorage,
+          services_enabled: ["bazarr"],
+          api_keys: { bazarr: "mid-key" },
+          install_completed_at: "2026-12-19T00:00:00.000Z",
+        };
+        writeState(midFailDir, mfState);
+        await expect(
+          runInstall(mfState, "BrandNewPass888!", () => {}, {
+            getHostIpFn: async () => {
+              throw new Error("simulated Step 8 failure before Step 8b");
+            },
+            waitForHealthFn: async () => {},
+            execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+          }),
+        ).rejects.toThrow(/simulated Step 8 failure before Step 8b/);
+        expect(readAdminCredentials(midFailDir)?.password).toBe("BrandNewPass888!");
+        expect(readState(midFailDir)?.bazarr_restart_pending).toBe(true);
+
+        // Case G: Recreating a missing/empty config.yaml over an existing Bazarr DB while reusing
+        // state.secrets.bazarr_flask_secret sets session_generation > 0 (never 0) so revoked cookies
+        // cannot be revived, and invalid admin usernames are rejected upfront.
+        const recreateDbDir = mkdtempSync(join(tmpdir(), "arrstack-recreate-db-gen-"));
+        const recreateDbStorage = mkdtempSync(join(tmpdir(), "arrstack-recreate-db-data-"));
+        dirsToClean.push(recreateDbDir, recreateDbStorage);
+        mkdirSync(join(recreateDbDir, "config", "bazarr", "db"), { recursive: true });
+        writeFileSync(join(recreateDbDir, "config", "bazarr", "db", "bazarr.db"), "sqlite-marker");
+        await runInstall(
+          {
+            ...baseState,
+            install_dir: recreateDbDir,
+            storage_root: recreateDbStorage,
+            services_enabled: ["bazarr"],
+            secrets: { bazarr_flask_secret: "reused-flask-signing-key" },
+            install_completed_at: "2026-12-19T00:00:00.000Z",
+          },
+          "AdminPass123!",
+          () => {},
+          {
+            now: () => Date.parse("2026-12-21T01:00:00.000Z"),
+            getHostIpFn: async () => "127.0.0.1",
+            waitForHealthFn: async () => {},
+            legacyConfirmTimeoutMs: 20,
+            legacyConfirmIntervalMs: 5,
+            bazarrPingWaitMs: 20,
+            execFn: async (cmd) => {
+              const argv = Array.isArray(cmd) ? cmd : [cmd];
+              if (argv.includes("config") && argv.includes("--format")) {
+                return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+              }
+              return { ok: true, code: 0, stdout: "", stderr: "" };
+            },
+          },
+        );
+        const recreatedCfg = readFileSync(
+          join(recreateDbDir, "config", "bazarr", "config", "config.yaml"),
+          "utf-8",
+        );
+        const genMatch = recreatedCfg.match(/session_generation:\s*(\d+)/);
+        expect(genMatch).not.toBeNull();
+        expect(Number(genMatch![1])).toBeGreaterThan(0);
+
+        await expect(
+          runInstall(
+            {
+              ...baseState,
+              install_dir: recreateDbDir,
+              storage_root: recreateDbStorage,
+              admin: { username: "bad user=name" },
+            },
+            "AdminPass123!",
+            () => {},
+          ),
+        ).rejects.toThrow(/Invalid admin username/i);
       } finally {
         globalThis.fetch = origFetch;
       }

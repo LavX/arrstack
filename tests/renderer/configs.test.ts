@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import YAML from "yaml";
 import { renderServarrConfig } from "../../src/renderer/servarr-config";
 import {
   renderBazarrConfig,
@@ -43,8 +45,8 @@ describe("bazarr config.yaml", () => {
 
   test("contains auth section with username and pbkdf2 password", () => {
     const output = renderBazarrConfig(opts);
-    expect(output).toContain("username: admin");
-    expect(output).toContain("password: pbkdf2:deadbeef:cafef00d");
+    expect(output).toContain('username: "admin"');
+    expect(output).toContain('password: "pbkdf2:deadbeef:cafef00d"');
   });
 
   test("use_sonarr and use_radarr are true", () => {
@@ -110,14 +112,14 @@ describe("bazarr config.yaml", () => {
     ].join("\n");
 
     const merged = mergeBazarrConfig(existing, opts);
-    expect(merged).toContain("secrets_encryption_key: fernet-master-key-xyz");
-    expect(merged).toContain("apikey: existing-bazarr-key");
-    expect(merged).toContain("flask_secret_key: existing-flask");
+    expect(merged).toContain('secrets_encryption_key: "fernet-master-key-xyz"');
+    expect(merged).toContain('apikey: "existing-bazarr-key"');
+    expect(merged).toContain('flask_secret_key: "existing-flask"');
     expect(merged).toContain("trusted_proxy: 127.0.0.1,172.18.0.2");
     expect(merged).toContain("my-os-user");
     expect(merged).toContain("my-os-password");
     // Missing radarr block is filled in cleanly without clobbering existing settings.
-    expect(merged).toContain("apikey: radarr-key");
+    expect(merged).toContain('apikey: "radarr-key"');
   });
 
   test("readExistingBazarrApiKey reads auth.apikey specifically even when sonarr.apikey appears first", () => {
@@ -160,9 +162,9 @@ describe("bazarr config.yaml", () => {
       forceApiKey: true,
       syncCredentials: true,
     });
-    expect(merged).toContain("apikey: bazarr-key");
-    expect(merged).toContain("password: pbkdf2:deadbeef:cafef00d");
-    expect(merged).toContain("secrets_encryption_key: fernet-xyz");
+    expect(merged).toContain('apikey: "bazarr-key"');
+    expect(merged).toContain('password: "pbkdf2:deadbeef:cafef00d"');
+    expect(merged).toContain('secrets_encryption_key: "fernet-xyz"');
   });
 
   test("decrypts Bazarr+ 2.8+ Fernet enc:v1: auth.apikey using general.secrets_encryption_key", () => {
@@ -227,21 +229,21 @@ describe("bazarr config.yaml", () => {
       ...opts,
       flaskSecretKey: readExistingBazarrFlaskSecret(flaskEncrypted)!,
     });
-    expect(mergedRecovered).toContain("flask_secret_key: user-rotated-api-key-9876543210");
-    expect(mergedRecovered).not.toContain(`flask_secret_key: ${fernetToken}`);
+    expect(mergedRecovered).toContain('flask_secret_key: "user-rotated-api-key-9876543210"');
+    expect(mergedRecovered).not.toContain(fernetToken);
 
     const mergedFallback = mergeBazarrConfig(
       flaskEncrypted.replace("test-master-key-for-bazarr-283", "wrong-key"),
       { ...opts, flaskSecretKey: "fresh-plaintext-flask-secret" },
     );
-    expect(mergedFallback).toContain("flask_secret_key: fresh-plaintext-flask-secret");
+    expect(mergedFallback).toContain('flask_secret_key: "fresh-plaintext-flask-secret"');
     expect(mergedFallback).not.toContain("enc:v1:");
 
     const mergedPlain = mergeBazarrConfig("general:\n  flask_secret_key: keep-my-plain-secret\n", {
       ...opts,
       flaskSecretKey: "other-secret",
     });
-    expect(mergedPlain).toContain("flask_secret_key: keep-my-plain-secret");
+    expect(mergedPlain).toContain('flask_secret_key: "keep-my-plain-secret"');
 
     // Reader and merge agree byte-for-byte on padded plaintext, numeric, and whitespace-only values.
     const paddedYaml = "auth:\n  type: form\ngeneral:\n  flask_secret_key: '  key  '\n";
@@ -261,7 +263,7 @@ describe("bazarr config.yaml", () => {
         flaskSecretKey: "resolved-fallback-secret",
       });
       expect(readExistingBazarrFlaskSecret(mergedMalformed)).toBe("resolved-fallback-secret");
-      expect(mergedMalformed).toContain("flask_secret_key: resolved-fallback-secret");
+      expect(mergedMalformed).toContain('flask_secret_key: "resolved-fallback-secret"');
     }
 
     // mergeBazarrConfig normalizes invalid explicit auth.type values to "form" and sets credentials,
@@ -272,15 +274,15 @@ describe("bazarr config.yaml", () => {
       });
       expect(validateBazarrAuthConfig(mergedInvalid).ok).toBe(true);
       expect(mergedInvalid).toContain("type: form");
-      expect(mergedInvalid).toContain("username: admin");
-      expect(mergedInvalid).toContain("password: pbkdf2:deadbeef:cafef00d");
+      expect(mergedInvalid).toContain('username: "admin"');
+      expect(mergedInvalid).toContain('password: "pbkdf2:deadbeef:cafef00d"');
     }
     const mergedNull = mergeBazarrConfig("auth:\n  type: null\n", opts, {
       syncCredentials: true,
     });
     expect(validateBazarrAuthConfig(mergedNull).ok).toBe(true);
     expect(mergedNull).toContain("type: null");
-    expect(mergedNull).not.toContain("username: admin");
+    expect(mergedNull).not.toContain('username: "admin"');
 
     // auth.session_generation advances whenever (auth.type, auth.username, auth.password)
     // changes (revoking prior signed cookies), and stays unchanged when identity does not change.
@@ -315,17 +317,65 @@ describe("bazarr config.yaml", () => {
     );
     expect(unchangedNullAuth).toContain("session_generation: 2");
 
-    // Fresh renderBazarrConfig preserves tricky plaintext Flask secrets and string credentials
-    // byte-for-byte across YAML parse round-trips (spaces, digits, `#`, `: `, newlines).
-    for (const trickySecret of ["  key  ", "123", "key # suffix", "a: b", "line1\nline2"]) {
+    // Fresh renderBazarrConfig AND mergeBazarrConfig double-quote and escape all YAML 1.1
+    // (ruamel / Dynaconf) tricky scalars: dates, timestamps, underscore ints, binary ints,
+    // merge key `=`, DEL/C1 control chars, spaces, digits, `#`, `: `, and newlines.
+    const trickyValues = [
+      "2026-12-21",
+      "2025-01-01T10:00:00Z",
+      "1_000",
+      "0b101",
+      "=",
+      "a\x7fb",
+      "  key  ",
+      "123",
+      "key # suffix",
+      "a: b",
+      "line1\nline2",
+    ];
+    for (const tricky of trickyValues) {
       const rendered = renderBazarrConfig({
         ...opts,
-        flaskSecretKey: trickySecret,
-        sonarrApiKey: trickySecret,
-        radarrApiKey: trickySecret,
+        username: tricky,
+        flaskSecretKey: tricky,
+        sonarrApiKey: tricky,
+        radarrApiKey: tricky,
       });
       expect(validateBazarrAuthConfig(rendered).ok).toBe(true);
-      expect(readExistingBazarrFlaskSecret(rendered)).toBe(trickySecret);
+      expect(readExistingBazarrFlaskSecret(rendered)).toBe(tricky);
+      expect(rendered).not.toContain("\x7f");
+      const parsedRendered = YAML.parse(rendered);
+      expect(parsedRendered.auth.username).toBe(tricky);
+      expect(parsedRendered.general.flask_secret_key).toBe(tricky);
+      expect(parsedRendered.sonarr.apikey).toBe(tricky);
+      expect(parsedRendered.radarr.apikey).toBe(tricky);
+
+      const merged = mergeBazarrConfig(rendered, {
+        ...opts,
+        username: tricky,
+        flaskSecretKey: tricky,
+        sonarrApiKey: tricky,
+        radarrApiKey: tricky,
+      });
+      expect(merged).not.toContain("\x7f");
+      const parsedMerged = YAML.parse(merged);
+      expect(parsedMerged.auth.username).toBe(tricky);
+      expect(parsedMerged.general.flask_secret_key).toBe(tricky);
+      expect(parsedMerged.sonarr.apikey).toBe(tricky);
+      expect(parsedMerged.radarr.apikey).toBe(tricky);
+
+      // Cross-check with Python YAML 1.1 safe_load (same scalar resolver family as ruamel/Dynaconf)
+      const pyCheck = spawnSync(
+        "python3",
+        [
+          "-c",
+          "import sys, yaml, json; d = yaml.safe_load(sys.stdin.read()); assert isinstance(d['auth']['username'], str) and isinstance(d['general']['flask_secret_key'], str); print(json.dumps([d['auth']['username'], d['general']['flask_secret_key']]))",
+        ],
+        { input: merged, encoding: "utf-8" },
+      );
+      if (pyCheck.status === 0) {
+        expect(JSON.parse(pyCheck.stdout.trim())).toEqual([tricky, tricky]);
+      }
     }
 
     // validateBazarrAuthConfig requires a YAML mapping with explicit form, basic, or null auth.type.

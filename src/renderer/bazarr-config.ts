@@ -470,8 +470,8 @@ function canonicalPythonOmapKey(doc: YAML.Document, keyNode: unknown): string | 
     if (Number.isNaN(num)) return null;
     if (!Number.isFinite(num)) return num < 0 ? "float:-inf" : "float:inf";
     if (Object.is(num, -0) || num === 0) return "num:0";
-    if (Number.isInteger(num) && Math.abs(num) < 1e21) {
-      return `num:${BigInt(Math.trunc(num)).toString()}`;
+    if (Number.isInteger(num)) {
+      return `num:${BigInt(num).toString()}`;
     }
     return `float:${num}`;
   };
@@ -629,6 +629,12 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
             validationError = `config.yaml has invalid ${tag} node`;
             return visit.BREAK;
           }
+          for (const entry of node.items) {
+            if (isPair(entry) && isYamlMergeKey(entry.key)) {
+              validationError = `config.yaml has unquoted merge key in ${tag}`;
+              return visit.BREAK;
+            }
+          }
           if (tag === "tag:yaml.org,2002:omap") {
             const seenKeys = new Set<string>();
             for (const entry of node.items) {
@@ -726,12 +732,16 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
     },
   });
   if (validationError !== null) return validationError;
+  return checkManagedSectionKeysInDoc(doc);
+}
 
-  // Reject explicitly non-string tagged mapping keys (e.g. `!!binary type`,
-  // `!!binary auth`) at the root or inside managed sections (`auth`, `general`,
-  // `sonarr`, `radarr`), including inherited `<<:` merge maps, so they never
-  // spoof managed section/field names or cause duplicate-key collisions when
-  // `yaml` v2 re-parses the document.
+// Reject explicitly non-string tagged mapping keys (e.g. `!!binary type`,
+// `!!binary auth`) at the root or inside managed sections (`auth`, `general`,
+// `sonarr`, `radarr`), including inherited `<<:` merge maps, so they never
+// spoof managed section/field names or cause duplicate-key collisions when
+// `yaml` v2 re-parses the document.
+function checkManagedSectionKeysInDoc(doc: YAML.Document): string | null {
+  if (!isMap(doc.contents)) return null;
   const checkManagedMapKeys = (
     map: YAMLMap,
     contextName: string,
@@ -1533,6 +1543,7 @@ export function readExistingBazarrAuthType(
     const doc = parseBazarrYamlDocument(existingYaml);
     if (doc.errors.length > 0 || !isMap(doc.contents)) return undefined;
     if (findConflictingSectionsInDoc(doc).length > 0) return undefined;
+    if (checkManagedSectionKeysInDoc(doc) !== null) return undefined;
     const authSection = getSectionNode(doc, "auth");
     if (!authSection) return undefined;
     return resolveBazarrAuthTypeNode(doc, getMapEntryWithMerge(doc, authSection, "type"));
@@ -1552,6 +1563,9 @@ function readPlaintextOrDecryptedBazarrAuth(existingYaml: string): {
       return { authType: undefined, username: undefined, password: undefined };
     }
     if (findConflictingSectionsInDoc(doc).length > 0) {
+      return { authType: undefined, username: undefined, password: undefined };
+    }
+    if (checkManagedSectionKeysInDoc(doc) !== null) {
       return { authType: undefined, username: undefined, password: undefined };
     }
     const authSection = getSectionNode(doc, "auth");
@@ -1730,6 +1744,38 @@ const PRESERVED_BINARY_TAG: ScalarTag = {
   },
 };
 
+// Preserve `!!omap` entries as a `YAMLSeq` of `Pair` nodes without `yaml` v2's
+// string-only duplicate check so distinct Python key types (e.g. `!!binary YWJj`
+// vs `YWJj`, or `2024-01-01` vs `"2024-01-01"`) do not falsely collide before
+// `validateYamlDocForDynaconf` enforces exact Python-equality uniqueness.
+const PRESERVED_OMAP_TAG = {
+  collection: "seq" as const,
+  identify: () => false,
+  default: false,
+  tag: "tag:yaml.org,2002:omap",
+  resolve(seq: YAMLSeq, onError: (msg: string) => void) {
+    const out = new YAMLSeq(seq.schema);
+    out.tag = "tag:yaml.org,2002:omap";
+    out.flow = seq.flow;
+    out.comment = seq.comment;
+    out.commentBefore = seq.commentBefore;
+    out.spaceBefore = seq.spaceBefore;
+    if ((seq as any).srcToken) (out as any).srcToken = (seq as any).srcToken;
+    for (const item of seq.items) {
+      if (isMap(item)) {
+        if (item.items.length !== 1) {
+          onError("Expected a single key: value pair in !!omap entry");
+          continue;
+        }
+        out.items.push(item.items[0]);
+      } else {
+        out.items.push(item);
+      }
+    }
+    return out;
+  },
+};
+
 function parseBazarrYamlDocument(yamlText: string): YAML.Document {
   const doc = YAML.parseDocument(yamlText, {
     keepSourceTokens: true,
@@ -1739,6 +1785,7 @@ function parseBazarrYamlDocument(yamlText: string): YAML.Document {
       SIGNED_FLOAT_TAG,
       PRESERVED_TIMESTAMP_TAG,
       PRESERVED_BINARY_TAG,
+      PRESERVED_OMAP_TAG,
       ...tags.map((t) => {
         if (typeof t !== "object" || t === null || "collection" in t) return t;
         if (t.tag === "tag:yaml.org,2002:bool") {

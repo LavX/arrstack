@@ -1013,6 +1013,9 @@ describe("bazarr config.yaml", () => {
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{1: a}, {true: b}]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{0: a}, {false: b}]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{1: a}, {1.0: b}]\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{1e21: a}, {1000000000000000000000: b}]\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{<<: {a: b}}]\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!pairs [{<<: {a: b}}]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool maybe\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool |\n    no\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool |-\n    no \n",
@@ -1052,6 +1055,10 @@ describe("bazarr config.yaml", () => {
       mergeBazarrConfig(binaryAuthKeyYaml, opts, { syncCredentials: true }),
     ).toThrow(/non-string explicitly tagged key/i);
 
+    const inheritedWithBinaryKeyYaml = "auth:\n  <<: {type: basic}\n  !!binary type: form\n  apikey: abc\n";
+    expect(validateBazarrAuthConfig(inheritedWithBinaryKeyYaml).ok).toBe(false);
+    expect(readExistingBazarrAuthType(inheritedWithBinaryKeyYaml)).toBeUndefined();
+
     // Explicitly string-tagged `!!str <<` keys are literal string keys, never YAML merge
     // instructions (both inside managed sections and at the root).
     const strTaggedMergeSection = "auth:\n  apikey: abc\n  !!str <<: {type: form}\n";
@@ -1087,10 +1094,14 @@ describe("bazarr config.yaml", () => {
       ["provider:\n  v: !!pairs [{a: 1}, {b: 2}]\n", "!!pairs"],
       ["provider:\n  v: !!pairs [{a: 1},]\n", "!!pairs"],
       ["provider:\n  v: !!pairs [{1: a}, {true: b}]\n", "!!pairs"],
+      ['provider:\n  v: !!pairs [{"<<": {a: b}}]\n', "!!pairs"],
       ["provider:\n  v: !!pairs\n    - a: 1\n    # trailing comment\n", "!!pairs"],
       ["provider:\n  v: !!omap [{a: 1}, {b: 2}]\n", "!!omap"],
       ["provider:\n  v: !!omap [{a: 1},]\n", "!!omap"],
       ['provider:\n  v: !!omap [{1: a}, {"1": b}]\n', "!!omap"],
+      ["provider:\n  v: !!omap [{!!binary YWJj: a}, {YWJj: b}]\n", "!!omap"],
+      ['provider:\n  v: !!omap [{2024-01-01: a}, {"2024-01-01": b}]\n', "!!omap"],
+      ["provider:\n  v: !!omap [{!!str <<: {a: b}}]\n", "!!omap"],
       ["provider:\n  v: !!omap\n    - a: 1\n    # trailing comment\n", "!!omap"],
     ] as const) {
       const validTagYaml = `auth:\n  type: form\n  apikey: abc\n${snippet}`;

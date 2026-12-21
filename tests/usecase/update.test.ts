@@ -2062,6 +2062,41 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
   }
   expect(readState(genUpdateDir)?.bazarr_session_generation).toBe(25);
 
+  // 4c. Pending authenticated restart rejects a rolled-back on-disk session_generation
+  // below persisted bazarr_session_generation BEFORE any Docker calls.
+  const staleGenDir = makeInstallDir(true, false);
+  writeAdminCredentials(staleGenDir, "admin", "AdminPass123!");
+  seedBazarrConfig(
+    staleGenDir,
+    `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n  session_generation: 20\n`,
+  );
+  writeState(staleGenDir, {
+    ...VALID_STATE,
+    install_dir: staleGenDir,
+    services_enabled: ["bazarr", "flaresolverr"],
+    api_keys: { bazarr: "BZKEY" },
+    bazarr_restart_pending: true,
+    bazarr_restart_expected_auth_type: "form",
+    bazarr_session_generation: 21,
+    install_completed_at: "2026-12-19T00:00:00.000Z",
+  });
+  let staleGenDockerCalls = 0;
+  const { deps: staleGenDeps } = makeDeps({
+    captureImages: async () => {
+      staleGenDockerCalls += 1;
+      return new Map();
+    },
+    execFn: async () => {
+      staleGenDockerCalls += 1;
+      return { ok: true, code: 0, stdout: "", stderr: "" };
+    },
+  });
+  await expect(silently(() => runUpdate(staleGenDir, staleGenDeps))).rejects.toThrow(
+    /session_generation.*install --resume/i,
+  );
+  expect(staleGenDockerCalls).toBe(0);
+  expect(readState(staleGenDir)?.bazarr_restart_pending).toBe(true);
+
   // 5. Padded, whitespace-only, NBSP, or non-string HTTP-header-incompatible auth.apikey in
   // config.yaml aborts BEFORE any Docker calls with an actionable rotation diagnostic,
   // leaving config.yaml untouched.

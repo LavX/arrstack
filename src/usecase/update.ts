@@ -83,6 +83,13 @@ interface UpdateSummary {
   changed: boolean;
 }
 
+function bazarrMeetsExpectedSessionGen(yaml: string, s: State): boolean {
+  if (s.bazarr_restart_expected_auth_type === null) return true;
+  const minGen = s.bazarr_session_generation ?? 0;
+  if (minGen <= 0) return true;
+  return (readExistingBazarrSessionGeneration(yaml) ?? 0) >= minGen;
+}
+
 export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>): Promise<void> {
   const composeFile = join(installDir, "docker-compose.yml");
   if (!existsSync(composeFile)) {
@@ -238,10 +245,11 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
             preDeployAdminCreds.password,
             expectedPreDeployUser,
             state.bazarr_restart_expected_auth_type,
-          )
+          ) ||
+          !bazarrMeetsExpectedSessionGen(bazarrYaml, state)
         ) {
           throw new Error(
-            `Bazarr+ config.yaml credentials do not match pending recovery state while bazarr_restart_pending is set. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+            `Bazarr+ config.yaml credentials or session_generation do not match pending recovery state while bazarr_restart_pending is set. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
           );
         }
       }
@@ -552,10 +560,11 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
             adminCreds.password,
             expectedAdminUser,
             activeState.bazarr_restart_expected_auth_type,
-          )
+          ) ||
+          !bazarrMeetsExpectedSessionGen(currentBazarrYaml, activeState)
         ) {
           throw new Error(
-            `Bazarr+ config.yaml credentials do not match pending recovery state while bazarr_restart_pending is set. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+            `Bazarr+ config.yaml credentials or session_generation do not match pending recovery state while bazarr_restart_pending is set. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
           );
         }
         verifiedDiskGen = Math.max(
@@ -584,10 +593,11 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
               adminCreds.password,
               expectedAdminUser,
               activeState.bazarr_restart_expected_auth_type,
-            )
+            ) ||
+            !bazarrMeetsExpectedSessionGen(postRestartBazarrYaml, activeState)
           ) {
             throw new Error(
-              `Bazarr+ config.yaml credentials were overwritten during restart. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+              `Bazarr+ config.yaml credentials or session_generation were overwritten during restart. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
             );
           }
           verifiedDiskGen = Math.max(

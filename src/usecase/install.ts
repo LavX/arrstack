@@ -1403,6 +1403,10 @@ export async function runInstall(
         bazarrConfigWritten &&
         startedAtMs !== null &&
         startedAtMs >= bazarrConfigWrittenAtMs;
+      const meetsExpectedStep10Gen = (yaml: string): boolean =>
+        writtenBazarrAuthType === null ||
+        bazarrSessionGen <= 0 ||
+        (readExistingBazarrSessionGeneration(yaml) ?? 0) >= bazarrSessionGen;
       const preCheckYaml = bazarrConfigWritten
         ? readRegularFileNoFollow(installDir, bazarrConfigPathForRestart)
         : null;
@@ -1414,7 +1418,8 @@ export async function runInstall(
             bazarrHash,
             writtenBazarrAuthType,
             state.admin.username,
-          ));
+          ) &&
+          meetsExpectedStep10Gen(preCheckYaml));
       if (alreadyRestartedAfterWrite && credentialsStillMatch) {
         log.info("bazarr-restart", "bazarr started after config write; skipping redundant restart");
         const diskGen =
@@ -1453,7 +1458,8 @@ export async function runInstall(
               bazarrHash,
               writtenBazarrAuthType,
               state.admin.username,
-            )
+            ) ||
+            !meetsExpectedStep10Gen(preRestartYaml)
           ) {
             const preRestartDiskAuthType =
               preRestartYaml !== null ? readExistingBazarrAuthType(preRestartYaml) : undefined;
@@ -1519,7 +1525,8 @@ export async function runInstall(
               bazarrHash,
               writtenBazarrAuthType,
               state.admin.username,
-            )
+            ) ||
+            !meetsExpectedStep10Gen(postRestartYaml)
           ) {
             throw new Error(
               "Bazarr+ config.yaml credentials were overwritten during restart; re-run install --resume to retry",

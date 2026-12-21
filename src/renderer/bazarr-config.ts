@@ -261,9 +261,6 @@ function parseNonNegativeSafeInt(val: unknown): number | undefined {
   if (typeof val === "number" && Number.isSafeInteger(val) && val >= 0) {
     return val;
   }
-  if (typeof val === "bigint" && val >= 0n && val <= BigInt(Number.MAX_SAFE_INTEGER)) {
-    return Number(val);
-  }
   if (typeof val === "string" && /^\d+$/.test(val)) {
     const n = Number(val);
     return Number.isSafeInteger(n) && n >= 0 ? n : undefined;
@@ -300,9 +297,11 @@ export function validateBazarrYamlForDynaconf(
 ): { ok: true } | { ok: false; reason: string } {
   const doc = parseYamlDoc(yamlText);
   if (doc.errors.length > 0) {
+    // Emit only the error code, never doc.errors[0].message, which includes
+    // surrounding config.yaml source lines that can contain credentials.
     return {
       ok: false,
-      reason: `config.yaml has invalid YAML syntax: ${doc.errors[0].message}`,
+      reason: `config.yaml has invalid YAML syntax (${doc.errors[0].code})`,
     };
   }
   if (!isPlainYamlMap(doc.contents)) {
@@ -576,6 +575,20 @@ export function bazarrConfigMatchesAdminPassword(
   return verifyBazarrPbkdf2Hash(plaintextPassword, password);
 }
 
+function cloneDetached(doc: YAML.Document, node: unknown): unknown {
+  const resolved = resolveNode(doc, node);
+  const cloned =
+    resolved && typeof (resolved as { clone?: () => unknown }).clone === "function"
+      ? (resolved as { clone: () => unknown }).clone()
+      : doc.createNode(resolved);
+  visit(cloned as Parameters<typeof visit>[0], (_key, n) => {
+    if (n && typeof n === "object" && "anchor" in n) {
+      delete (n as { anchor?: string }).anchor;
+    }
+  });
+  return cloned;
+}
+
 // Expand any `<<:` merge keys directly inside `map` so editing a section never
 // duplicates or drops inherited keys.
 function flattenMergeKeys(doc: YAML.Document, map: YAMLMap): void {
@@ -603,7 +616,7 @@ function flattenMergeKeys(doc: YAML.Document, map: YAMLMap): void {
         const k = getKeyName(sp.key);
         if (k === undefined || existingKeys.has(k)) continue;
         existingKeys.add(k);
-        nextItems.push(new Pair(new Scalar(k), doc.createNode(resolveNode(doc, sp.value))));
+        nextItems.push(new Pair(new Scalar(k), cloneDetached(doc, sp.value)));
       }
     }
   }
@@ -636,8 +649,9 @@ export function mergeBazarrConfig(
     const pair = findPair(rootMap, name);
     const val = pair ? resolveNode(outDoc, pair.value) : undefined;
     if (isPlainYamlMap(val)) {
-      // Clone if aliased so editing one section never mutates another.
-      const target = isAlias(pair!.value) ? (val.clone() as YAMLMap) : val;
+      // Clone detached (stripping anchors) if aliased so editing one section
+      // never mutates another or emits duplicate YAML anchors.
+      const target = isAlias(pair!.value) ? (cloneDetached(outDoc, val) as YAMLMap) : val;
       if (isAlias(pair!.value)) pair!.value = target;
       flattenMergeKeys(outDoc, target);
       return target;
@@ -650,6 +664,12 @@ export function mergeBazarrConfig(
     }
     return fresh;
   };
+  // Materialize all target sections upfront before mutating any of them so
+  // shared aliases (e.g. `sonarr: *arr`, `radarr: *arr`) clone pre-edit data.
+  const authMap = ensureSection("auth");
+  const generalMap = ensureSection("general");
+  const sonarrMap = opts.sonarrApiKey ? ensureSection("sonarr") : undefined;
+  const radarrMap = opts.radarrApiKey ? ensureSection("radarr") : undefined;
 
   const quotedPaths = new Set([
     "auth.apikey",
@@ -696,7 +716,6 @@ export function mergeBazarrConfig(
   };
 
   // Auth section
-  const authMap = ensureSection("auth");
   if (mergeOpts.forceApiKey || !isNonEmptyString(authMap, "apikey")) {
     setField("auth", authMap, "apikey", opts.bazarrApiKey);
   }
@@ -743,7 +762,6 @@ export function mergeBazarrConfig(
   }
 
   // General section
-  const generalMap = ensureSection("general");
   const existingFlask = getStringField(outDoc, generalMap, "flask_secret_key");
   if (!isValidBazarrFlaskSecret(existingFlask)) {
     setField("general", generalMap, "flask_secret_key", opts.flaskSecretKey);
@@ -756,8 +774,7 @@ export function mergeBazarrConfig(
   }
 
   // Sonarr section
-  if (opts.sonarrApiKey) {
-    const sonarrMap = ensureSection("sonarr");
+  if (opts.sonarrApiKey && sonarrMap) {
     if (!isNonEmptyString(sonarrMap, "apikey")) {
       setField("sonarr", sonarrMap, "apikey", opts.sonarrApiKey);
     }
@@ -767,8 +784,7 @@ export function mergeBazarrConfig(
   }
 
   // Radarr section
-  if (opts.radarrApiKey) {
-    const radarrMap = ensureSection("radarr");
+  if (opts.radarrApiKey && radarrMap) {
     if (!isNonEmptyString(radarrMap, "apikey")) {
       setField("radarr", radarrMap, "apikey", opts.radarrApiKey);
     }

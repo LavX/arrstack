@@ -459,6 +459,31 @@ describe("bazarr config.yaml", () => {
     expect(validateBazarrYamlForDynaconf("AUTH:\n  type: null\n").ok).toBe(false);
     expect(validateBazarrYamlForDynaconf("auth:\n  type: form\n  type: null\n").ok).toBe(false);
 
+    // YAML syntax errors must not leak secret lines in diagnostics.
+    const dupSecretRes = validateBazarrYamlForDynaconf(
+      'auth:\n  apikey: "SUPER_SECRET_KEY_1"\n  apikey: "SUPER_SECRET_KEY_2"\n',
+    );
+    expect(dupSecretRes.ok).toBe(false);
+    if (!dupSecretRes.ok) {
+      expect(dupSecretRes.reason).not.toContain("SUPER_SECRET_KEY");
+    }
+
+    // Shared section aliases clone cleanly without duplicating anchors or bleeding sonarr into radarr.
+    const sharedAliasMerged = mergeBazarrConfig(
+      ["arr: &arr", "  ssl: true", "sonarr: *arr", "radarr: *arr", "auth:", "  type: form", ""].join(
+        "\n",
+      ),
+      opts,
+      { syncCredentials: true },
+    );
+    expect(sharedAliasMerged.match(/&arr\b/g)?.length ?? 0).toBe(1);
+    const parsedShared = YAML.parse(sharedAliasMerged);
+    expect(parsedShared.sonarr.ip).toBe("sonarr");
+    expect(parsedShared.sonarr.port).toBe(8989);
+    expect(parsedShared.radarr.ip).toBe("radarr");
+    expect(parsedShared.radarr.port).toBe(7878);
+    expect(parsedShared.radarr.apikey).toBe(opts.radarrApiKey);
+
     expect(validateBazarrAuthConfig("auth:\n  type: form\n").ok).toBe(true);
     expect(validateBazarrAuthConfig("auth:\n  type: basic\n").ok).toBe(true);
     expect(validateBazarrAuthConfig("auth:\n  type: null\n").ok).toBe(true);

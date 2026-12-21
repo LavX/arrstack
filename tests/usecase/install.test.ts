@@ -3803,19 +3803,19 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         install_completed_at: "2026-12-19T00:00:00.000Z",
       };
       writeState(nullOvDir, nullOvState);
+      const initialNullOvStateRaw = readFileSync(join(nullOvDir, "state.json"), "utf-8");
       await expect(
         runInstall(nullOvState, "NewPass123!", () => {}, {
           getHostIpFn: async () => "127.0.0.1",
           waitForHealthFn: async () => {},
           execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
         }),
-      ).rejects.toThrow(/4300-digit/);
-      const nullOvDiskState = readState(nullOvDir);
-      expect(nullOvDiskState?.bazarr_session_generation).toBe(nines4300);
-      expect(nullOvDiskState?.caddy_recreate_pending).toBeUndefined();
-      expect(nullOvDiskState?.install_in_progress).toBeUndefined();
+      ).rejects.toThrow(/reserved for credential update.*4300-digit/);
+      expect(readFileSync(join(nullOvDir, "state.json"), "utf-8")).toBe(initialNullOvStateRaw);
       expect(readFileSync(join(nullOvDir, "Caddyfile"), "utf-8")).toBe("# stale caddyfile\n");
       expect(existsSync(join(nullOvDir, "admin.txt"))).toBe(false);
+      expect(existsSync(join(nullOvDir, "install.log"))).toBe(false);
+      expect(existsSync(join(nullOvDir, ".env"))).toBe(false);
 
       // Resume honors a higher persisted bazarr_restart_expected_session_generation (50 > 20)
       // in the high-water calculation so Step 7 advances to 51 instead of regressing to 21.

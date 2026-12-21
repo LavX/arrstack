@@ -2113,6 +2113,64 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
   }
   expect(readState(rollbackDir)?.bazarr_restart_pending).toBeUndefined();
   expect(readState(rollbackDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
+  expect(readState(rollbackDir)?.bazarr_session_generation).toBe(21);
+
+  // 4c. Clearing bazarr_restart_pending preserves the maximum of durable
+  // bazarr_session_generation, pending bazarr_restart_expected_session_generation,
+  // and verified on-disk auth.session_generation (both safe ints and bigints).
+  const promoteDir = makeInstallDir(true, false);
+  writeAdminCredentials(promoteDir, "admin", "AdminPass123!");
+  seedBazarrConfig(
+    promoteDir,
+    `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n  session_generation: 50\n`,
+  );
+  writeState(promoteDir, {
+    ...VALID_STATE,
+    install_dir: promoteDir,
+    services_enabled: ["bazarr", "flaresolverr"],
+    api_keys: { bazarr: "BZKEY" },
+    bazarr_restart_pending: true,
+    bazarr_restart_expected_auth_type: "form",
+    bazarr_restart_expected_session_generation: 50,
+    bazarr_session_generation: 20,
+    install_completed_at: "2026-12-19T00:00:00.000Z",
+  });
+  const origFetchPromote = globalThis.fetch;
+  globalThis.fetch = (async () => new Response(JSON.stringify({ data: [] }), { status: 200 })) as any;
+  try {
+    const { deps: promoteDeps } = makeDeps();
+    await silently(() => runUpdate(promoteDir, promoteDeps));
+    expect(readState(promoteDir)?.bazarr_restart_pending).toBeUndefined();
+    expect(readState(promoteDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
+    expect(readState(promoteDir)?.bazarr_session_generation).toBe(50);
+
+    // Also preserves bigint generations > Number.MAX_SAFE_INTEGER losslessly
+    // when the verified on-disk generation exceeds the pending marker.
+    const bigPendingGen = "9007199254740995";
+    const bigDiskGen = "9007199254740999";
+    seedBazarrConfig(
+      promoteDir,
+      `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n  session_generation: ${bigDiskGen}\n`,
+    );
+    writeState(promoteDir, {
+      ...VALID_STATE,
+      install_dir: promoteDir,
+      services_enabled: ["bazarr", "flaresolverr"],
+      api_keys: { bazarr: "BZKEY" },
+      bazarr_restart_pending: true,
+      bazarr_restart_expected_auth_type: "form",
+      bazarr_restart_expected_session_generation: bigPendingGen,
+      bazarr_session_generation: 20,
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    const { deps: bigPromoteDeps } = makeDeps();
+    await silently(() => runUpdate(promoteDir, bigPromoteDeps));
+    expect(readState(promoteDir)?.bazarr_restart_pending).toBeUndefined();
+    expect(readState(promoteDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
+    expect(readState(promoteDir)?.bazarr_session_generation).toBe(bigDiskGen);
+  } finally {
+    globalThis.fetch = origFetchPromote;
+  }
 
   // 5. Padded, whitespace-only, NBSP, or non-string HTTP-header-incompatible auth.apikey in
   // config.yaml aborts BEFORE any Docker calls with an actionable rotation diagnostic,

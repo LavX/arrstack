@@ -93,6 +93,10 @@ function parseOptionalSessionGenBigInt(raw: number | string | undefined): bigint
   return undefined;
 }
 
+function serializeSessionGen(gen: bigint): number | string {
+  return gen <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(gen) : gen.toString();
+}
+
 function resolveExpectedRestartSessionGen(s: State): bigint | undefined {
   const explicit = parseOptionalSessionGenBigInt(s.bazarr_restart_expected_session_generation);
   if (explicit !== undefined) return explicit > 0n ? explicit : undefined;
@@ -548,6 +552,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
     // Skip the restart (and still clear the marker) only when `up -d` recreated
     // Bazarr+ after `upStartedAtMs` AND credentials verified cleanly.
     if (activeState.bazarr_restart_pending) {
+      let verifiedBazarrYaml: string | null = null;
       if (activeState.services_enabled.includes("bazarr")) {
         if (stateNeedsWrite) {
           saveState({
@@ -577,6 +582,7 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
             `Bazarr+ config.yaml credentials or session_generation do not match pending recovery state while bazarr_restart_pending is set. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
           );
         }
+        verifiedBazarrYaml = currentBazarrYaml;
         const bazarrStartedAtMs = await getBazarrContainerStartedAtMs(installDir, d.execFn);
         const recreatedDuringUp =
           bazarrStartedAtMs !== null && bazarrStartedAtMs >= upStartedAtMs;
@@ -609,6 +615,23 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
               `Bazarr+ config.yaml credentials or session_generation were overwritten during restart. Finish credential recovery with: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
             );
           }
+          verifiedBazarrYaml = postRestartBazarrYaml;
+        }
+      }
+      // Preserve the durable high-water mark before clearing the pending
+      // restart generation marker so a later rollback + `install --resume`
+      // never regresses below an already-issued or verified on-disk generation.
+      let highWaterGen = parseOptionalSessionGenBigInt(activeState.bazarr_session_generation) ?? 0n;
+      const pendingExpectedGen = parseOptionalSessionGenBigInt(
+        activeState.bazarr_restart_expected_session_generation,
+      );
+      if (pendingExpectedGen !== undefined && pendingExpectedGen > highWaterGen) {
+        highWaterGen = pendingExpectedGen;
+      }
+      if (verifiedBazarrYaml !== null) {
+        const verifiedDiskGen = readExistingBazarrSessionGeneration(verifiedBazarrYaml);
+        if (verifiedDiskGen !== undefined && verifiedDiskGen > highWaterGen) {
+          highWaterGen = verifiedDiskGen;
         }
       }
       const {
@@ -617,7 +640,10 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
         bazarr_restart_expected_session_generation: _clearedBazarrRestartGen,
         ...rest
       } = activeState;
-      activeState = rest;
+      activeState =
+        highWaterGen > 0n
+          ? { ...rest, bazarr_session_generation: serializeSessionGen(highWaterGen) }
+          : rest;
       stateNeedsWrite = true;
     }
 

@@ -485,6 +485,78 @@ function bazarrConfigMeetsExpectedSessionGen(
   return diskGen !== undefined && diskGen >= expectedGen;
 }
 
+interface BazarrSessionGenerationPlan {
+  candidateSessionGen: bigint;
+  nextSessionGeneration: bigint;
+  forceAuthTypeOnResume: "form" | "basic" | undefined;
+  expectedAuthTypeForWrite: "form" | "basic" | null;
+  willEmitNextSessionGen: boolean;
+  effectiveSessionGenForWrite: bigint;
+}
+
+// Single source of truth for Bazarr+ auth.type and next auth.session_generation
+// planning, shared between read-only preflight and Step 7 so both paths always
+// agree on representability and monotonic advancement.
+function planBazarrSessionGeneration(opts: {
+  highWaterGen: bigint;
+  existingYaml: string | undefined;
+  prevDiskAuthType: "form" | "basic" | null | undefined;
+  existingBazarrLikelyRunning: boolean;
+  bazarrRestartPending: boolean;
+  bazarrRestartExpectedAuthType: "form" | "basic" | null | undefined;
+  epochSec: bigint;
+}): BazarrSessionGenerationPlan {
+  let candidateSessionGen = opts.highWaterGen;
+  if (opts.existingYaml !== undefined) {
+    const diskGen = readExistingBazarrSessionGeneration(opts.existingYaml);
+    if (diskGen !== undefined && diskGen > candidateSessionGen) {
+      candidateSessionGen = diskGen;
+    }
+  }
+  // When merging an existing config.yaml, advance past the durable high-water
+  // mark (prevGen + 1). When recreating a missing/empty config.yaml over an
+  // existing install/DB (or when prior generation history exists), jump to
+  // max(candidateSessionGen + 1, epochSeconds, 1) so repeated recoveries or
+  // clock rollbacks can never revive previously revoked cookies.
+  const nextSessionGeneration: bigint =
+    opts.existingYaml !== undefined
+      ? candidateSessionGen + 1n
+      : opts.existingBazarrLikelyRunning || candidateSessionGen > 0n
+        ? candidateSessionGen + 1n > opts.epochSec
+          ? candidateSessionGen + 1n
+          : opts.epochSec
+        : 0n;
+  const forceAuthTypeOnResume =
+    opts.bazarrRestartPending &&
+    (opts.bazarrRestartExpectedAuthType === "form" ||
+      opts.bazarrRestartExpectedAuthType === "basic") &&
+    opts.prevDiskAuthType !== opts.bazarrRestartExpectedAuthType
+      ? opts.bazarrRestartExpectedAuthType
+      : undefined;
+  const expectedAuthTypeForWrite: "form" | "basic" | null =
+    forceAuthTypeOnResume ??
+    (opts.existingYaml !== undefined
+      ? opts.prevDiskAuthType !== undefined
+        ? opts.prevDiskAuthType
+        : "form"
+      : opts.bazarrRestartPending && opts.bazarrRestartExpectedAuthType === null
+        ? null
+        : "form");
+  const willEmitNextSessionGen =
+    opts.existingYaml === undefined || expectedAuthTypeForWrite !== null;
+  const effectiveSessionGenForWrite = willEmitNextSessionGen
+    ? nextSessionGeneration
+    : candidateSessionGen;
+  return {
+    candidateSessionGen,
+    nextSessionGeneration,
+    forceAuthTypeOnResume,
+    expectedAuthTypeForWrite,
+    willEmitNextSessionGen,
+    effectiveSessionGenForWrite,
+  };
+}
+
 export async function runInstall(
   rawState: State,
   adminPassword: string,
@@ -531,6 +603,7 @@ export async function runInstall(
   // immediately with actionable recovery guidance if an existing state.json is
   // corrupt or unreadable so we never overwrite it.
   let diskState: State | null = null;
+  let preflightBazarrRaw: string | null = null;
   if (existsSync(installDir)) {
     for (const rootFile of rootFilesToPreflight) {
       assertSafeSubpathNoSymlinks(installDir, join(installDir, rootFile), { allowMissing: true });
@@ -541,7 +614,6 @@ export async function runInstall(
     // cleanly without leaving a partially modified installation.
     if (state.services_enabled.includes("bazarr")) {
       const preflightBazarrPath = join(installDir, "config", "bazarr", "config", "config.yaml");
-      let preflightBazarrRaw: string | null = null;
       try {
         preflightBazarrRaw = readRegularFileNoFollow(installDir, preflightBazarrPath);
       } catch (err: any) {
@@ -603,18 +675,10 @@ export async function runInstall(
         pfHighWaterGen = pfExpectedRestartGen;
       }
     }
-    const pfBazarrPath = join(installDir, "config", "bazarr", "config", "config.yaml");
-    const pfBazarrRaw = existsSync(installDir)
-      ? readRegularFileNoFollow(installDir, pfBazarrPath)
-      : null;
     const pfExistingYaml =
-      pfBazarrRaw !== null && !isEmptyBazarrYaml(pfBazarrRaw) ? pfBazarrRaw : undefined;
-    if (pfExistingYaml !== undefined) {
-      const pfYamlGen = readExistingBazarrSessionGeneration(pfExistingYaml);
-      if (pfYamlGen !== undefined && pfYamlGen > pfHighWaterGen) {
-        pfHighWaterGen = pfYamlGen;
-      }
-    }
+      preflightBazarrRaw !== null && !isEmptyBazarrYaml(preflightBazarrRaw)
+        ? preflightBazarrRaw
+        : undefined;
     const pfRestartPending = Boolean(
       state.bazarr_restart_pending ?? diskState?.bazarr_restart_pending,
     );
@@ -624,30 +688,24 @@ export async function runInstall(
         : diskState?.bazarr_restart_expected_auth_type;
     const pfDiskAuthType =
       pfExistingYaml !== undefined ? readExistingBazarrAuthType(pfExistingYaml) : undefined;
-    const pfAuthDisabled =
-      pfExistingYaml !== undefined
-        ? pfDiskAuthType === null &&
-          !(pfRestartPending && (pfExpectedAuthType === "form" || pfExpectedAuthType === "basic"))
-        : pfRestartPending && pfExpectedAuthType === null;
-    const pfWillEmitNext = pfExistingYaml === undefined || !pfAuthDisabled;
     const pfLikelyRunning =
       pfExistingYaml !== undefined ||
       existsSync(join(installDir, "config", "bazarr", "db", "bazarr.db")) ||
       Boolean(diskState?.install_completed_at);
     const pfEpoch = BigInt(Math.max(Math.floor(d.now() / 1000), 1));
-    const pfNextGen: bigint =
-      pfExistingYaml !== undefined
-        ? pfHighWaterGen + 1n
-        : pfLikelyRunning || pfHighWaterGen > 0n
-          ? pfHighWaterGen + 1n > pfEpoch
-            ? pfHighWaterGen + 1n
-            : pfEpoch
-          : 0n;
-    const pfEffectiveGen = pfWillEmitNext ? pfNextGen : pfHighWaterGen;
+    const pfPlan = planBazarrSessionGeneration({
+      highWaterGen: pfHighWaterGen,
+      existingYaml: pfExistingYaml,
+      prevDiskAuthType: pfDiskAuthType,
+      existingBazarrLikelyRunning: pfLikelyRunning,
+      bazarrRestartPending: pfRestartPending,
+      bazarrRestartExpectedAuthType: pfExpectedAuthType,
+      epochSec: pfEpoch,
+    });
     assertRepresentableSessionGeneration(
-      pfEffectiveGen,
+      pfPlan.effectiveSessionGenForWrite,
       installDir,
-      pfWillEmitNext ? "reserved for credential update" : "existing config.yaml",
+      pfPlan.willEmitNextSessionGen ? "reserved for credential update" : "existing config.yaml",
     );
   }
   // Enforce ADMIN_USERNAME_RE on newly submitted usernames BEFORE creating
@@ -1161,37 +1219,25 @@ export async function runInstall(
       // Compute and validate the next session_generation BEFORE mutating
       // admin.txt or state.json so a 4300-digit overflow never contaminates
       // persisted recovery state.
-      let candidateSessionGen = bazarrSessionGen;
-      if (existingBazarrYaml !== undefined) {
-        const diskGen = readExistingBazarrSessionGeneration(existingBazarrYaml);
-        if (diskGen !== undefined && diskGen > candidateSessionGen) {
-          candidateSessionGen = diskGen;
-        }
-      }
       const existingBazarrLikelyRunning =
         existingBazarrYaml !== undefined ||
         hadExistingBazarrDb ||
         Boolean(diskState?.install_completed_at);
-      // When merging an existing config.yaml, advance past the durable high-water
-      // mark (prevGen + 1). When recreating a missing/empty config.yaml over an
-      // existing install/DB (or when prior generation history exists), jump to
-      // max(bazarrSessionGen + 1, epochSeconds, 1) so repeated recoveries or
-      // clock rollbacks can never revive previously revoked cookies.
       const epochSec = BigInt(Math.max(Math.floor(d.now() / 1000), 1));
-      const nextSessionGeneration: bigint =
-        existingBazarrYaml !== undefined
-          ? candidateSessionGen + 1n
-          : existingBazarrLikelyRunning || candidateSessionGen > 0n
-            ? candidateSessionGen + 1n > epochSec
-              ? candidateSessionGen + 1n
-              : epochSec
-            : 0n;
-      const forceAuthTypeOnResume =
-        bazarrRestartPending &&
-        (bazarrRestartExpectedAuthType === "form" || bazarrRestartExpectedAuthType === "basic") &&
-        prevDiskAuthType !== bazarrRestartExpectedAuthType
-          ? bazarrRestartExpectedAuthType
-          : undefined;
+      const {
+        forceAuthTypeOnResume,
+        expectedAuthTypeForWrite,
+        willEmitNextSessionGen,
+        effectiveSessionGenForWrite,
+      } = planBazarrSessionGeneration({
+        highWaterGen: bazarrSessionGen,
+        existingYaml: existingBazarrYaml,
+        prevDiskAuthType,
+        existingBazarrLikelyRunning,
+        bazarrRestartPending,
+        bazarrRestartExpectedAuthType,
+        epochSec,
+      });
       if (forceAuthTypeOnResume !== undefined) {
         const diskSummary =
           existingBazarrYaml === undefined
@@ -1212,20 +1258,6 @@ export async function runInstall(
           'pending restart expected auth.type null, but existing config.yaml has a missing or invalid auth.type; normalizing to "form" for safety',
         );
       }
-      const expectedAuthTypeForWrite: "form" | "basic" | null =
-        forceAuthTypeOnResume ??
-        (existingBazarrYaml !== undefined
-          ? prevDiskAuthType !== undefined
-            ? prevDiskAuthType
-            : "form"
-          : bazarrRestartPending && bazarrRestartExpectedAuthType === null
-            ? null
-            : "form");
-      const willEmitNextSessionGen =
-        existingBazarrYaml === undefined || expectedAuthTypeForWrite !== null;
-      const effectiveSessionGenForWrite = willEmitNextSessionGen
-        ? nextSessionGeneration
-        : candidateSessionGen;
       assertRepresentableSessionGeneration(
         effectiveSessionGenForWrite,
         installDir,

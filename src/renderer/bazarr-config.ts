@@ -246,8 +246,9 @@ function isPlainYamlMap(node: unknown): node is YAMLMap {
 // (`dynaconf/vendor/box/box.py:281-296`): non-`[A-Za-z0-9_]` runs between
 // valid identifier characters collapse to a single `_` (so `"session generation"`,
 // `"session-generation"`, `"session generation "`, and `["session", "generation"]`
-// resolve to `session_generation`, while leading non-identifier chars keep a
-// trailing `_` per Python's `[:lastValid + 1]` slice).
+// resolve to `session_generation`, while keys with both leading and trailing
+// non-identifier chars like `" auth "` or `"--auth--"` keep a trailing `_`
+// per Python's `[:lastValid + 1]` slice).
 function dynaconfBoxSafeAttrLower(raw: string): string {
   const out: string[] = [];
   let lastValid = 0;

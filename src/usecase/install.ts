@@ -464,11 +464,14 @@ function assertRepresentableSessionGeneration(
   gen: bigint,
   installDir: string,
   context: string,
+  stateField:
+    | "bazarr_session_generation"
+    | "bazarr_restart_expected_session_generation" = "bazarr_session_generation",
 ): void {
   if (gen.toString().length > BAZARR_MAX_SESSION_GENERATION_DIGITS) {
     throw new Error(
       `Bazarr+ auth.session_generation (${context}) exceeds Python's ${BAZARR_MAX_SESSION_GENERATION_DIGITS}-digit decimal integer limit. ` +
-        `Stop Bazarr+, reset auth.session_generation in ${join(installDir, "config", "bazarr", "config", "config.yaml")} and bazarr_session_generation in ${join(installDir, "state.json")} to a smaller non-negative integer, then re-run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+        `Stop Bazarr+, reset auth.session_generation in ${join(installDir, "config", "bazarr", "config", "config.yaml")} and ${stateField} (and any bazarr_session_generation / bazarr_restart_expected_session_generation entries) in ${join(installDir, "state.json")} to a smaller non-negative integer, then re-run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
     );
   }
 }
@@ -848,6 +851,7 @@ export async function runInstall(
         bazarrRestartExpectedSessionGen,
         installDir,
         "persisted pending restart generation in state.json",
+        "bazarr_restart_expected_session_generation",
       );
     }
   }
@@ -1141,19 +1145,16 @@ export async function runInstall(
           : bazarrRestartPending && bazarrRestartExpectedAuthType === null
             ? null
             : "form");
-      if (expectedAuthTypeForWrite !== null) {
-        assertRepresentableSessionGeneration(
-          nextSessionGeneration,
-          installDir,
-          "reserved for credential update",
-        );
-      } else {
-        assertRepresentableSessionGeneration(
-          candidateSessionGen,
-          installDir,
-          "existing config.yaml",
-        );
-      }
+      const willEmitNextSessionGen =
+        existingBazarrYaml === undefined || expectedAuthTypeForWrite !== null;
+      const effectiveSessionGenForWrite = willEmitNextSessionGen
+        ? nextSessionGeneration
+        : candidateSessionGen;
+      assertRepresentableSessionGeneration(
+        effectiveSessionGenForWrite,
+        installDir,
+        willEmitNextSessionGen ? "reserved for credential update" : "existing config.yaml",
+      );
       // Persist admin.txt, reserve the next bazarr_session_generation durably,
       // AND persist bazarr_restart_pending BEFORE rewriting Bazarr config.yaml
       // so a failure anywhere between Step 7 and Step 8b can never leave
@@ -1162,18 +1163,16 @@ export async function runInstall(
         uid: state.puid,
         gid: state.pgid,
       });
-      if (expectedAuthTypeForWrite !== null && nextSessionGeneration > bazarrSessionGen) {
-        bazarrSessionGen = nextSessionGeneration;
-      } else if (candidateSessionGen > bazarrSessionGen) {
-        bazarrSessionGen = candidateSessionGen;
+      if (effectiveSessionGenForWrite > bazarrSessionGen) {
+        bazarrSessionGen = effectiveSessionGenForWrite;
       }
       if (existingBazarrLikelyRunning || bazarrSessionGen > 0n) {
         if (existingBazarrLikelyRunning) {
           bazarrRestartPending = true;
           bazarrRestartExpectedAuthType = expectedAuthTypeForWrite;
           bazarrRestartExpectedSessionGen =
-            expectedAuthTypeForWrite !== null && nextSessionGeneration > 0n
-              ? nextSessionGeneration
+            expectedAuthTypeForWrite !== null && effectiveSessionGenForWrite > 0n
+              ? effectiveSessionGenForWrite
               : undefined;
         }
         const freshBazarrHistory =
@@ -1225,7 +1224,7 @@ export async function runInstall(
         radarrApiKey: apiKeys["radarr"] ?? "",
         emptyEnabledProviders: isRecoveringExistingBazarrDb,
         authType: expectedAuthTypeForWrite,
-        sessionGeneration: nextSessionGeneration,
+        sessionGeneration: effectiveSessionGenForWrite,
       };
       const bazarrMergeOpts: MergeBazarrConfigOptions = {
         forceApiKey,
@@ -1618,21 +1617,27 @@ export async function runInstall(
             const reapplyEpoch = BigInt(Math.max(Math.floor(d.now() / 1000), 1));
             const reapplyGen =
               bazarrSessionGen + 1n > reapplyEpoch ? bazarrSessionGen + 1n : reapplyEpoch;
-            if (writtenBazarrAuthType !== null) {
-              assertRepresentableSessionGeneration(
-                reapplyGen,
-                installDir,
-                "reserved for restart recovery",
-              );
-              bazarrSessionGen = reapplyGen;
-              bazarrRestartExpectedSessionGen = reapplyGen;
-              persistSnapshotState();
+            const reapplyWillRecreate =
+              preRestartYaml === null || isEmptyBazarrYaml(preRestartYaml);
+            const effectiveReapplyGen =
+              writtenBazarrAuthType !== null || reapplyWillRecreate ? reapplyGen : bazarrSessionGen;
+            assertRepresentableSessionGeneration(
+              effectiveReapplyGen,
+              installDir,
+              "reserved for restart recovery",
+            );
+            if (effectiveReapplyGen > bazarrSessionGen) {
+              bazarrSessionGen = effectiveReapplyGen;
             }
+            if (writtenBazarrAuthType !== null) {
+              bazarrRestartExpectedSessionGen = effectiveReapplyGen;
+            }
+            persistSnapshotState();
             writeBazarrConfigFile(
               bazarrConfigPathForRestart,
               {
                 ...lastBazarrWriteOpts,
-                sessionGeneration: reapplyGen,
+                sessionGeneration: effectiveReapplyGen,
               },
               state.puid,
               state.pgid,
@@ -1653,6 +1658,20 @@ export async function runInstall(
                 bazarrRestartExpectedSessionGen = reappliedGen;
               }
               persistSnapshotState();
+            }
+            if (
+              reappliedYaml === null ||
+              !bazarrConfigMatchesPasswordHash(
+                reappliedYaml,
+                bazarrHash,
+                writtenBazarrAuthType,
+                state.admin.username,
+              ) ||
+              !bazarrConfigMeetsExpectedSessionGen(reappliedYaml, bazarrRestartExpectedSessionGen)
+            ) {
+              throw new Error(
+                "Bazarr+ config.yaml credentials or session_generation could not be reapplied before restart; re-run install --resume to retry",
+              );
             }
           }
         }

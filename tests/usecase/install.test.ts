@@ -16,6 +16,7 @@ import { UnsafePathError } from "../../src/lib/fs.js";
 import { buildStateFromWizard, type WizardState } from "../../src/ui/wizard/useWizardState.js";
 import { isInstallIncomplete } from "../../src/usecase/doctor.js";
 import { runUpdate } from "../../src/usecase/update.js";
+import { readExistingBazarrSessionGeneration } from "../../src/renderer/bazarr-config.js";
 import type { State } from "../../src/state/schema.js";
 
 // Import the unexported runStep via a local re-implementation for isolation
@@ -3768,6 +3769,99 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
         }),
       ).rejects.toThrow(/persisted in state\.json.*4300-digit/i);
+
+      // Oversized bazarr_restart_expected_session_generation explicitly names that field.
+      const oversizedPendingGenState: State = {
+        ...baseOvState,
+        bazarr_session_generation: 11,
+        bazarr_restart_pending: true,
+        bazarr_restart_expected_auth_type: "form",
+        bazarr_restart_expected_session_generation: "9".repeat(4301),
+      };
+      writeState(overflowDir, oversizedPendingGenState);
+      await expect(
+        runInstall(oversizedPendingGenState, "NewPass123!", () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        }),
+      ).rejects.toThrow(/bazarr_restart_expected_session_generation/);
+
+      // Disabled-auth recovery (`auth.type: null`) over missing/empty config.yaml with a
+      // 4300-nines persisted generation fails preflight BEFORE writing admin.txt or state.json.
+      const nullOvDir = mkdtempSync(join(tmpdir(), "arrstack-null-gen-ov-"));
+      const nullOvStorage = mkdtempSync(join(tmpdir(), "arrstack-null-gen-ov-data-"));
+      dirsToClean.push(nullOvDir, nullOvStorage);
+      const nullOvState: State = {
+        ...makeBaseState(nullOvDir, nullOvStorage),
+        bazarr_restart_pending: true,
+        bazarr_restart_expected_auth_type: null,
+        bazarr_session_generation: nines4300,
+        install_completed_at: "2026-12-19T00:00:00.000Z",
+      };
+      writeState(nullOvDir, nullOvState);
+      await expect(
+        runInstall(nullOvState, "NewPass123!", () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+        }),
+      ).rejects.toThrow(/4300-digit/);
+      expect(readState(nullOvDir)?.bazarr_session_generation).toBe(nines4300);
+      expect(existsSync(join(nullOvDir, "admin.txt"))).toBe(false);
+
+      // Step 10 detects a generation-only rollback (same password hash, username, and auth.type,
+      // but rolled back from generation 21 to 20 during pull/up), reapplies a strictly higher
+      // generation BEFORE invoking `docker compose restart bazarr`, and clears pending state.
+      const genOnlyDir = mkdtempSync(join(tmpdir(), "arrstack-gen-only-rollback-"));
+      const genOnlyStorage = mkdtempSync(join(tmpdir(), "arrstack-gen-only-rollback-data-"));
+      dirsToClean.push(genOnlyDir, genOnlyStorage);
+      const genOnlyCfg = join(genOnlyDir, "config", "bazarr", "config", "config.yaml");
+      mkdirSync(join(genOnlyDir, "config", "bazarr", "config"), { recursive: true });
+      writeFileSync(
+        genOnlyCfg,
+        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
+      );
+      const genOnlyState: State = {
+        ...makeBaseState(genOnlyDir, genOnlyStorage),
+        bazarr_session_generation: 20,
+        install_completed_at: "2026-12-19T00:00:00.000Z",
+      };
+      writeState(genOnlyDir, genOnlyState);
+      let genAtRestart: bigint | undefined;
+      await runInstall(genOnlyState, "NewPass123!", () => {}, {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        now: () => 1_800_000_000_000,
+        execFn: async (cmd) => {
+          const argv = Array.isArray(cmd) ? cmd : [cmd];
+          if (argv.includes("config") && argv.includes("--format")) {
+            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+          }
+          if (argv.includes("pull")) {
+            // Roll back ONLY session_generation (21 -> 20), keeping identical hash/username/type.
+            const cur = readFileSync(genOnlyCfg, "utf-8");
+            writeFileSync(genOnlyCfg, cur.replace(/session_generation:\s*21\b/, "session_generation: 20"));
+          }
+          if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+            return { ok: true, code: 0, stdout: "bz-old-cid\n", stderr: "" };
+          }
+          if (argv.includes("inspect") && argv.includes("bz-old-cid")) {
+            return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
+          }
+          if (argv.includes("restart") && argv.includes("bazarr")) {
+            genAtRestart = readExistingBazarrSessionGeneration(readFileSync(genOnlyCfg, "utf-8"));
+          }
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        },
+      });
+      expect(genAtRestart).toBe(1_800_000_000n);
+      expect(readState(genOnlyDir)?.bazarr_session_generation).toBe(1_800_000_000);
+      expect(readState(genOnlyDir)?.bazarr_restart_pending).toBeUndefined();
+      expect(readState(genOnlyDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
     } finally {
       globalThis.fetch = origFetch;
       for (const d of dirsToClean) {

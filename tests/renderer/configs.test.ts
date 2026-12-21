@@ -653,13 +653,28 @@ describe("bazarr config.yaml", () => {
       "auth:\n  type: form\n  apikey: abc\ngeneral:\n  use sonarr: false\n",
       "auth:\n  type: form\n  apikey: abc\ngeneral:\n  flask-secret-key: abc\n",
       "auth:\n  type: form\n  apikey: abc\nsonarr:\n  Port: 9999\n",
-      "auth:\n  type: form\n  apikey: abc\n\"--auth--\": {type: null}\n",
+      'auth:\n  type: form\n  apikey: abc\n"auth--": {type: null}\n',
     ]) {
       expect(validateBazarrAuthConfig(rejectedNumericOrDirective).ok).toBe(false);
       expect(() =>
         mergeBazarrConfig(rejectedNumericOrDirective, opts, { syncCredentials: true }),
       ).toThrow();
     }
+    // Non-colliding Box._safe_attr keys (`--auth--` -> `auth_`, `--session-generation--` ->
+    // `session_generation_`) are NOT falsely rejected, and explicitly higher opts.sessionGeneration
+    // advances session_generation even when login credentials are unchanged.
+    const nonCollidingSafeAttrYaml =
+      'auth:\n  type: form\n  username: "admin"\n  password: "' +
+      opts.passwordHash +
+      '"\n  apikey: abc\n  session_generation: 20\n  "--session-generation--": 9999\n"--auth--": {type: null}\n';
+    expect(validateBazarrAuthConfig(nonCollidingSafeAttrYaml).ok).toBe(true);
+    const mergedHigherRequestedGen = mergeBazarrConfig(
+      nonCollidingSafeAttrYaml,
+      { ...opts, sessionGeneration: 1800000000n },
+      { syncCredentials: true },
+    );
+    expect(validateBazarrAuthConfig(mergedHigherRequestedGen).ok).toBe(true);
+    expect(readExistingBazarrSessionGeneration(mergedHigherRequestedGen)).toBe(1800000000n);
     // Incrementing a 4300-digit all-nines session_generation would overflow Python's 4300-digit
     // decimal limit (4301 digits) and is refused cleanly before writing an unloadable file.
     const maxDigitsGenYaml = `auth:\n  type: form\n  username: old\n  password: old\n  apikey: abc\n  session_generation: ${nines4300}\n`;

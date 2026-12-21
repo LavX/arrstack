@@ -248,23 +248,20 @@ function isPlainYamlMap(node: unknown): node is YAMLMap {
 // `"session-generation"`, `"  Session Generation  "`, and `["session", "generation"]`
 // all resolve to `session_generation` inside a `DynaBox`).
 function dynaconfBoxSafeAttrLower(raw: string): string {
-  let out = "";
-  let lastValid = -1;
+  const out: string[] = [];
+  let lastValid = 0;
   for (let i = 0; i < raw.length; i += 1) {
     const ch = raw[i];
     if (/[A-Za-z0-9_]/.test(ch)) {
       lastValid = i;
-      out += ch;
+      out.push(ch);
     } else if (out.length === 0) {
       continue;
     } else if (lastValid === i - 1) {
-      out += "_";
+      out.push("_");
     }
   }
-  if (lastValid < raw.length - 1 && out.endsWith("_")) {
-    out = out.slice(0, -1);
-  }
-  return out.toLowerCase();
+  return out.join("").slice(0, lastValid + 1).toLowerCase();
 }
 
 function findConflictingSectionsInDoc(doc: YAML.Document): string[] {
@@ -2502,18 +2499,17 @@ export function mergeBazarrConfig(
     prevAuthType !== nextAuthType ||
     prevAuthUsername !== getValidDynaconfString("auth", "username") ||
     prevAuthPassword !== getValidDynaconfString("auth", "password");
-  if (loginChanged) {
-    const prevGen =
-      parseBazarrNonNegativeIntNode(getSectionFieldNode("auth", "session_generation"), outDoc) ??
-      0n;
-    const requestedGen =
-      typeof opts.sessionGeneration === "bigint" && opts.sessionGeneration >= 0n
-        ? opts.sessionGeneration
-        : typeof opts.sessionGeneration === "number" &&
-            Number.isInteger(opts.sessionGeneration) &&
-            opts.sessionGeneration >= 0
-          ? BigInt(opts.sessionGeneration)
-          : 0n;
+  const prevGen =
+    parseBazarrNonNegativeIntNode(getSectionFieldNode("auth", "session_generation"), outDoc) ?? 0n;
+  const requestedGen =
+    typeof opts.sessionGeneration === "bigint" && opts.sessionGeneration >= 0n
+      ? opts.sessionGeneration
+      : typeof opts.sessionGeneration === "number" &&
+          Number.isInteger(opts.sessionGeneration) &&
+          opts.sessionGeneration >= 0
+        ? BigInt(opts.sessionGeneration)
+        : 0n;
+  if (loginChanged || requestedGen > prevGen) {
     const minNext = requestedGen > prevGen ? requestedGen : prevGen + 1n;
     if (minNext.toString().length > PYTHON_MAX_INT_STR_DIGITS) {
       throw new Error(

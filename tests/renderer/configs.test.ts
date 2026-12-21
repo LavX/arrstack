@@ -563,6 +563,56 @@ describe("bazarr config.yaml", () => {
       expect(validateBazarrAuthConfig(fixedAuthYaml).ok).toBe(true);
       expect(fixedAuthYaml).toMatch(/^\s+type: form$/m);
     }
+
+    // Explicit non-string YAML tags on synchronized credential / secret fields (`!!int`, `!!bool`,
+    // `!!null`) are replaced cleanly without leaking invalid tags or `.nan`.
+    const taggedCredsYaml = mergeBazarrConfig(
+      [
+        "auth:",
+        "  type: form",
+        "  apikey: !!bool true",
+        "  username: !!int 1",
+        "  password: !!bool false",
+        "general:",
+        '  flask_secret_key: !!null ""',
+        "",
+      ].join("\n"),
+      opts,
+      { forceApiKey: true, syncCredentials: true },
+    );
+    expect(taggedCredsYaml).not.toContain("!!int");
+    expect(taggedCredsYaml).not.toContain("!!bool");
+    expect(taggedCredsYaml).not.toContain("!!null");
+    expect(taggedCredsYaml).not.toContain(".nan");
+    expect(
+      bazarrConfigMatchesPasswordHash(taggedCredsYaml, opts.passwordHash, "form", opts.username),
+    ).toBe(true);
+    expect(readExistingBazarrFlaskSecret(taggedCredsYaml)).toBe(opts.flaskSecretKey);
+
+    // YAML aliases on auth.type (`*mode`, `*null_mode`) and auth.session_generation (`*generation`)
+    // resolve to their anchored targets so auth mode is preserved and generation advances monotonically.
+    const aliasedGenYaml = [
+      "general:",
+      "  port: &generation 6767",
+      "mode: &mode basic",
+      "auth:",
+      "  type: *mode",
+      "  apikey: keep-alias-key",
+      "  session_generation: *generation",
+      "",
+    ].join("\n");
+    expect(readExistingBazarrSessionGeneration(aliasedGenYaml)).toBe(6767n);
+    const mergedAliased = mergeBazarrConfig(aliasedGenYaml, opts, { syncCredentials: true });
+    expect(mergedAliased).toContain("type: *mode");
+    expect(mergedAliased).toContain("session_generation: 6768");
+    expect(
+      bazarrConfigMatchesPasswordHash(mergedAliased, opts.passwordHash, "basic", opts.username),
+    ).toBe(true);
+
+    const aliasedNullYaml = "n: &n null\nauth:\n  type: *n\n  apikey: keep-null-alias\n";
+    const mergedAliasedNull = mergeBazarrConfig(aliasedNullYaml, opts, { syncCredentials: true });
+    expect(mergedAliasedNull).toContain("type: *n");
+    expect(mergedAliasedNull).not.toContain('username: "admin"');
     expect(
       mergeBazarrConfig(
         "auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: 1_000\n",

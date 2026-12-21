@@ -242,6 +242,16 @@ export function writeBazarrConfigFile(
   if (!authCheck.ok) {
     throw new Error(`refusing to write invalid Bazarr config.yaml (${authCheck.reason})`);
   }
+  const writtenAuthType = readExistingBazarrAuthType(content);
+  if (
+    (outcome === "created" || mergeOpts.syncCredentials) &&
+    writtenAuthType !== null &&
+    !bazarrConfigMatchesPasswordHash(content, opts.passwordHash, writtenAuthType, opts.username)
+  ) {
+    throw new Error(
+      "refusing to write Bazarr config.yaml: synchronized credentials failed YAML round-trip check",
+    );
+  }
   if (outcome === "created" && isValidBazarrFlaskSecret(opts.flaskSecretKey)) {
     const roundTrippedSecret = readExistingBazarrFlaskSecret(content);
     if (roundTrippedSecret !== opts.flaskSecretKey) {
@@ -1376,16 +1386,25 @@ export async function runInstall(
           ) {
             const preRestartDiskAuthType =
               preRestartYaml !== null ? readExistingBazarrAuthType(preRestartYaml) : undefined;
-            // Never silently downgrade an enabled auth mode back to `null` if
-            // authentication was enabled in the Bazarr+ UI while Compose ran.
+            // Never silently downgrade an enabled auth mode back to `null`, and
+            // fail closed early if an invalid/unexpected auth.type appeared on
+            // disk while pending restart expected `auth.type: null`.
             if (
               writtenBazarrAuthType === null &&
-              (preRestartDiskAuthType === "form" || preRestartDiskAuthType === "basic")
+              preRestartYaml !== null &&
+              preRestartDiskAuthType !== null
             ) {
+              const modeLabel =
+                preRestartDiskAuthType === undefined
+                  ? "an invalid/missing value"
+                  : JSON.stringify(preRestartDiskAuthType);
+              const keepHint =
+                preRestartDiskAuthType === "form" || preRestartDiskAuthType === "basic"
+                  ? `To keep authentication enabled, update "bazarr_restart_expected_auth_type" to ${JSON.stringify(preRestartDiskAuthType)} in ${join(installDir, "state.json")}; otherwise `
+                  : `Restore a valid auth.type in ${bazarrConfigPathForRestart}, or `;
               throw new Error(
-                `Bazarr+ config.yaml auth.type changed to ${JSON.stringify(preRestartDiskAuthType)} during deploy while pending restart expected auth.type: null. ` +
-                  `To keep authentication enabled, update "bazarr_restart_expected_auth_type" to ${JSON.stringify(preRestartDiskAuthType)} in ${join(installDir, "state.json")}; ` +
-                  `otherwise disable authentication in the Bazarr+ UI (or stop the bazarr container before setting auth.type: null in ${bazarrConfigPathForRestart}) ` +
+                `Bazarr+ config.yaml auth.type changed to ${modeLabel} during deploy while pending restart expected auth.type: null. ` +
+                  `${keepHint}disable authentication in the Bazarr+ UI (or stop the bazarr container before setting auth.type: null in ${bazarrConfigPathForRestart}) ` +
                   `and re-run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
               );
             }

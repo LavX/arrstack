@@ -1,5 +1,5 @@
 import { createDecipheriv, createHash, createHmac, timingSafeEqual } from "node:crypto";
-import YAML, { Scalar, isMap, isScalar, visit, type ScalarTag } from "yaml";
+import YAML, { Scalar, isAlias, isMap, isScalar, visit, type ScalarTag } from "yaml";
 import { verifyBazarrPbkdf2Hash } from "../auth/hash.js";
 import { renderFile } from "./engine.js";
 
@@ -278,12 +278,23 @@ export function readExistingBazarrFlaskSecret(existingYaml: string): string | un
   }
 }
 
-function parseBazarrSessionGenerationNode(node: unknown): bigint | undefined {
-  if (!isScalar(node)) return undefined;
+function resolveYamlNode(doc: YAML.Document, node: unknown): unknown {
+  let cur: unknown = node;
+  const seen = new Set<unknown>();
+  while (isAlias(cur) && !seen.has(cur)) {
+    seen.add(cur);
+    cur = cur.resolve(doc);
+  }
+  return cur;
+}
+
+function parseBazarrSessionGenerationNode(node: unknown, doc?: YAML.Document): bigint | undefined {
+  const resolved = doc ? resolveYamlNode(doc, node) : node;
+  if (!isScalar(resolved)) return undefined;
   // Reject explicit non-int YAML tags (e.g. `!!str 5`), matching Bazarr+'s
   // integer validator.
-  if (node.tag && node.tag !== "tag:yaml.org,2002:int") return undefined;
-  const raw = node.value;
+  if (resolved.tag && resolved.tag !== "tag:yaml.org,2002:int") return undefined;
+  const raw = resolved.value;
   // With `intAsBigInt: true`, every YAML integer resolves to `bigint` while
   // every float (`1.0`, `1e3`, `1.5`, `1e30`) resolves to `number`. Reject
   // floats to match Bazarr+'s strict `isinstance(v, int)` validator.
@@ -292,7 +303,7 @@ function parseBazarrSessionGenerationNode(node: unknown): bigint | undefined {
   // lowercase-prefix YAML integer forms (`1_000`, `0b1101`, `0o77`, `0x1_0`)
   // that `yaml` v2 leaves as plain strings. Quoted strings and uppercase
   // prefixes (`0X10`, `0B11`) are rejected just as Bazarr+ rejects them.
-  if (typeof raw === "string" && (node.type === Scalar.PLAIN || node.type === undefined)) {
+  if (typeof raw === "string" && (resolved.type === Scalar.PLAIN || resolved.type === undefined)) {
     const s = raw.startsWith("+") ? raw.slice(1) : raw;
     if (/^0b[01_]+$/.test(s)) {
       const digits = s.slice(2).replace(/_/g, "");
@@ -318,7 +329,7 @@ export function readExistingBazarrSessionGeneration(existingYaml: string): bigin
   try {
     const doc = YAML.parseDocument(existingYaml, { intAsBigInt: true });
     if (doc.errors.length > 0 || !isMap(doc.contents)) return undefined;
-    return parseBazarrSessionGenerationNode(doc.getIn(["auth", "session_generation"], true));
+    return parseBazarrSessionGenerationNode(doc.getIn(["auth", "session_generation"], true), doc);
   } catch {
     return undefined;
   }
@@ -502,13 +513,11 @@ export function mergeBazarrConfig(
       outDoc.set(name, outDoc.createNode({}));
     }
   };
-  const getVal = (section: string, key: string): unknown => outDoc.getIn([section, key]);
+  const getVal = (section: string, key: string): unknown => {
+    const resolved = resolveYamlNode(outDoc, outDoc.getIn([section, key], true));
+    return isScalar(resolved) ? resolved.value : outDoc.getIn([section, key]);
+  };
   const hasKey = (section: string, key: string): boolean => outDoc.hasIn([section, key]);
-
-  ensureSection("auth");
-  if (mergeOpts.forceApiKey || !getVal("auth", "apikey")) {
-    outDoc.setIn(["auth", "apikey"], opts.bazarrApiKey);
-  }
   const replaceScalarClean = (path: string[], nextValue: unknown): void => {
     const existing = outDoc.getIn(path, true);
     const fresh = new Scalar(nextValue);
@@ -520,12 +529,16 @@ export function mergeBazarrConfig(
     outDoc.setIn(path, fresh);
   };
 
+  ensureSection("auth");
+  if (mergeOpts.forceApiKey || !getVal("auth", "apikey")) {
+    replaceScalarClean(["auth", "apikey"], opts.bazarrApiKey);
+  }
+
   // Preserve valid explicit auth.type ("form", "basic", or deliberate null).
   // Normalize missing or invalid values (e.g. "", "Form", "bogus", booleans,
   // `!!bool false`, `!!int 1`) to a fresh "form" scalar so Bazarr+ does not
   // reset invalid validators to None at boot. Refuse to downgrade an enabled
-  // auth mode to null against the actual document being merged (prevents TOCTOU
-  // auth downgrades).
+  // auth mode to null against the actual document being merged.
   // Match Bazarr+'s _auth_identity() = (type, username, password) contract
   // (bazarr/app/config.py:882-894, 4486-4488, 5135-5154): advance
   // auth.session_generation whenever the effective login identity changes
@@ -536,7 +549,9 @@ export function mergeBazarrConfig(
   const prevAuthPassword = getVal("auth", "password");
   if (opts.authType === null && (prevAuthType === "form" || prevAuthType === "basic")) {
     throw new Error(
-      `Refusing to downgrade existing Bazarr auth.type (${JSON.stringify(prevAuthType)}) to null during config merge`,
+      `Refusing to downgrade existing Bazarr auth.type (${JSON.stringify(prevAuthType)}) to null during config merge; ` +
+        `update bazarr_restart_expected_auth_type in state.json to ${JSON.stringify(prevAuthType)} to keep authentication enabled, ` +
+        `or disable authentication in the Bazarr+ UI (or stop the container before setting auth.type: null) and re-run install --resume`,
     );
   }
   const isValidAuthType =
@@ -550,10 +565,10 @@ export function mergeBazarrConfig(
   const authDisabled = nextAuthType === null;
   if (!authDisabled) {
     if (mergeOpts.syncCredentials || !getVal("auth", "username")) {
-      outDoc.setIn(["auth", "username"], opts.username);
+      replaceScalarClean(["auth", "username"], opts.username);
     }
     if (mergeOpts.syncCredentials || !getVal("auth", "password")) {
-      outDoc.setIn(["auth", "password"], opts.passwordHash);
+      replaceScalarClean(["auth", "password"], opts.passwordHash);
     }
   }
   const loginChanged =
@@ -562,7 +577,8 @@ export function mergeBazarrConfig(
     prevAuthPassword !== getVal("auth", "password");
   if (loginChanged) {
     const prevGen =
-      parseBazarrSessionGenerationNode(outDoc.getIn(["auth", "session_generation"], true)) ?? 0n;
+      parseBazarrSessionGenerationNode(outDoc.getIn(["auth", "session_generation"], true), outDoc) ??
+      0n;
     const requestedGen =
       typeof opts.sessionGeneration === "bigint" && opts.sessionGeneration >= 0n
         ? opts.sessionGeneration
@@ -584,32 +600,32 @@ export function mergeBazarrConfig(
 
   ensureSection("general");
   if (!isValidBazarrFlaskSecret(getVal("general", "flask_secret_key"))) {
-    outDoc.setIn(["general", "flask_secret_key"], opts.flaskSecretKey);
+    replaceScalarClean(["general", "flask_secret_key"], opts.flaskSecretKey);
   }
   if (!hasKey("general", "setup_complete") || getVal("general", "setup_complete") === undefined) {
-    outDoc.setIn(["general", "setup_complete"], true);
+    replaceScalarClean(["general", "setup_complete"], true);
   }
   if (!hasKey("general", "trusted_proxy") || getVal("general", "trusted_proxy") === undefined) {
-    outDoc.setIn(["general", "trusted_proxy"], "127.0.0.1");
+    replaceScalarClean(["general", "trusted_proxy"], "127.0.0.1");
   }
 
   if (opts.sonarrApiKey) {
     ensureSection("sonarr");
-    if (!getVal("sonarr", "apikey")) outDoc.setIn(["sonarr", "apikey"], opts.sonarrApiKey);
-    if (!getVal("sonarr", "ip")) outDoc.setIn(["sonarr", "ip"], "sonarr");
-    if (!getVal("sonarr", "port")) outDoc.setIn(["sonarr", "port"], 8989);
+    if (!getVal("sonarr", "apikey")) replaceScalarClean(["sonarr", "apikey"], opts.sonarrApiKey);
+    if (!getVal("sonarr", "ip")) replaceScalarClean(["sonarr", "ip"], "sonarr");
+    if (!getVal("sonarr", "port")) replaceScalarClean(["sonarr", "port"], 8989);
     if (!hasKey("general", "use_sonarr") || getVal("general", "use_sonarr") === undefined) {
-      outDoc.setIn(["general", "use_sonarr"], true);
+      replaceScalarClean(["general", "use_sonarr"], true);
     }
   }
 
   if (opts.radarrApiKey) {
     ensureSection("radarr");
-    if (!getVal("radarr", "apikey")) outDoc.setIn(["radarr", "apikey"], opts.radarrApiKey);
-    if (!getVal("radarr", "ip")) outDoc.setIn(["radarr", "ip"], "radarr");
-    if (!getVal("radarr", "port")) outDoc.setIn(["radarr", "port"], 7878);
+    if (!getVal("radarr", "apikey")) replaceScalarClean(["radarr", "apikey"], opts.radarrApiKey);
+    if (!getVal("radarr", "ip")) replaceScalarClean(["radarr", "ip"], "radarr");
+    if (!getVal("radarr", "port")) replaceScalarClean(["radarr", "port"], 7878);
     if (!hasKey("general", "use_radarr") || getVal("general", "use_radarr") === undefined) {
-      outDoc.setIn(["general", "use_radarr"], true);
+      replaceScalarClean(["general", "use_radarr"], true);
     }
   }
 

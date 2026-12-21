@@ -50,6 +50,13 @@ import {
   type BazarrConfigOptions,
   type MergeBazarrConfigOptions,
 } from "../renderer/bazarr-config.js";
+import {
+  accumulateBazarrSessionGenFromYaml,
+  bazarrConfigMeetsExpectedSessionGen,
+  parseOptionalSessionGenBigInt,
+  parseSessionGenBigInt,
+  serializeSessionGen,
+} from "./bazarr-session-gen.js";
 import { renderQbitConfig } from "../renderer/qbit-config.js";
 import { renderRecyclarrConfig } from "../renderer/recyclarr-config.js";
 import { renderJellyfinEncoding } from "../renderer/jellyfin-encoding.js";
@@ -436,30 +443,6 @@ export function prepareCaddyAutosaveDir(
   }
 }
 
-function parseSessionGenBigInt(raw: number | string | undefined): bigint {
-  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
-    return BigInt(raw);
-  }
-  if (typeof raw === "string" && /^\d+$/.test(raw)) {
-    return BigInt(raw);
-  }
-  return 0n;
-}
-
-function parseOptionalSessionGenBigInt(raw: number | string | undefined): bigint | undefined {
-  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0) {
-    return BigInt(raw);
-  }
-  if (typeof raw === "string" && /^\d+$/.test(raw)) {
-    return BigInt(raw);
-  }
-  return undefined;
-}
-
-function serializeSessionGen(gen: bigint): number | string {
-  return gen <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(gen) : gen.toString();
-}
-
 function assertRepresentableSessionGeneration(
   gen: bigint,
   installDir: string,
@@ -476,18 +459,7 @@ function assertRepresentableSessionGeneration(
   }
 }
 
-function bazarrConfigMeetsExpectedSessionGen(
-  yamlText: string,
-  expectedGen: bigint | undefined,
-): boolean {
-  if (expectedGen === undefined || expectedGen <= 0n) return true;
-  const diskGen = readExistingBazarrSessionGeneration(yamlText);
-  return diskGen !== undefined && diskGen >= expectedGen;
-}
-
 interface BazarrSessionGenerationPlan {
-  candidateSessionGen: bigint;
-  nextSessionGeneration: bigint;
   forceAuthTypeOnResume: "form" | "basic" | undefined;
   expectedAuthTypeForWrite: "form" | "basic" | null;
   willEmitNextSessionGen: boolean;
@@ -506,13 +478,10 @@ function planBazarrSessionGeneration(opts: {
   bazarrRestartExpectedAuthType: "form" | "basic" | null | undefined;
   epochSec: bigint;
 }): BazarrSessionGenerationPlan {
-  let candidateSessionGen = opts.highWaterGen;
-  if (opts.existingYaml !== undefined) {
-    const diskGen = readExistingBazarrSessionGeneration(opts.existingYaml);
-    if (diskGen !== undefined && diskGen > candidateSessionGen) {
-      candidateSessionGen = diskGen;
-    }
-  }
+  const candidateSessionGen = accumulateBazarrSessionGenFromYaml(
+    opts.highWaterGen,
+    opts.existingYaml,
+  );
   // When merging an existing config.yaml, advance past the durable high-water
   // mark (prevGen + 1). When recreating a missing/empty config.yaml over an
   // existing install/DB (or when prior generation history exists), jump to
@@ -548,8 +517,6 @@ function planBazarrSessionGeneration(opts: {
     ? nextSessionGeneration
     : candidateSessionGen;
   return {
-    candidateSessionGen,
-    nextSessionGeneration,
     forceAuthTypeOnResume,
     expectedAuthTypeForWrite,
     willEmitNextSessionGen,
@@ -1653,9 +1620,23 @@ export async function runInstall(
             state.admin.username,
           ) &&
           bazarrConfigMeetsExpectedSessionGen(preCheckYaml, bazarrRestartExpectedSessionGen));
+      let preCheckGenPromoted = false;
+      if (credentialsStillMatch && preCheckYaml !== null) {
+        const promotedPreCheckGen = accumulateBazarrSessionGenFromYaml(
+          bazarrSessionGen,
+          preCheckYaml,
+        );
+        if (promotedPreCheckGen > bazarrSessionGen) {
+          bazarrSessionGen = promotedPreCheckGen;
+          preCheckGenPromoted = true;
+          if (writtenBazarrAuthType !== null) {
+            bazarrRestartExpectedSessionGen = promotedPreCheckGen;
+          }
+        }
+      }
       if (alreadyRestartedAfterWrite && credentialsStillMatch) {
         log.info("bazarr-restart", "bazarr started after config write; skipping redundant restart");
-        if (bazarrRestartPending) {
+        if (bazarrRestartPending || preCheckGenPromoted) {
           bazarrRestartPending = false;
           bazarrRestartExpectedAuthType = undefined;
           bazarrRestartExpectedSessionGen = undefined;
@@ -1676,6 +1657,8 @@ export async function runInstall(
           if (writtenBazarrAuthType !== null && bazarrSessionGen > 0n) {
             bazarrRestartExpectedSessionGen = bazarrSessionGen;
           }
+          persistSnapshotState();
+        } else if (preCheckGenPromoted) {
           persistSnapshotState();
         }
         if (!startedAtKnown) {
@@ -1722,6 +1705,7 @@ export async function runInstall(
                   `and re-run: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
               );
             }
+            bazarrSessionGen = accumulateBazarrSessionGenFromYaml(bazarrSessionGen, preRestartYaml);
             const reapplyEpoch = BigInt(Math.max(Math.floor(d.now() / 1000), 1));
             const reapplyGen =
               bazarrSessionGen + 1n > reapplyEpoch ? bazarrSessionGen + 1n : reapplyEpoch;
@@ -1758,12 +1742,14 @@ export async function runInstall(
               installDir,
             );
             const reappliedYaml = readRegularFileNoFollow(installDir, bazarrConfigPathForRestart);
-            const reappliedGen =
-              reappliedYaml !== null ? readExistingBazarrSessionGeneration(reappliedYaml) : undefined;
-            if (reappliedGen !== undefined && reappliedGen > bazarrSessionGen) {
-              bazarrSessionGen = reappliedGen;
+            const promotedReappliedGen = accumulateBazarrSessionGenFromYaml(
+              bazarrSessionGen,
+              reappliedYaml,
+            );
+            if (promotedReappliedGen > bazarrSessionGen) {
+              bazarrSessionGen = promotedReappliedGen;
               if (writtenBazarrAuthType !== null) {
-                bazarrRestartExpectedSessionGen = reappliedGen;
+                bazarrRestartExpectedSessionGen = promotedReappliedGen;
               }
               persistSnapshotState();
             }
@@ -1780,6 +1766,21 @@ export async function runInstall(
               throw new Error(
                 "Bazarr+ config.yaml credentials or session_generation could not be reapplied before restart; re-run install --resume to retry",
               );
+            }
+          } else {
+            // Promote any higher verified on-disk generation observed right
+            // before restart so a mid-restart flush rollback is rejected and
+            // never loses the higher high-water mark.
+            const promotedPreRestartGen = accumulateBazarrSessionGenFromYaml(
+              bazarrSessionGen,
+              preRestartYaml,
+            );
+            if (promotedPreRestartGen > bazarrSessionGen) {
+              bazarrSessionGen = promotedPreRestartGen;
+              if (writtenBazarrAuthType !== null) {
+                bazarrRestartExpectedSessionGen = promotedPreRestartGen;
+              }
+              persistSnapshotState();
             }
           }
         }
@@ -1806,6 +1807,10 @@ export async function runInstall(
               "Bazarr+ config.yaml credentials were overwritten during restart; re-run install --resume to retry",
             );
           }
+          bazarrSessionGen = accumulateBazarrSessionGenFromYaml(
+            bazarrSessionGen,
+            postRestartYaml,
+          );
         }
         bazarrRestartPending = false;
         bazarrRestartExpectedAuthType = undefined;

@@ -3915,4 +3915,176 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       }
     }
   });
+
+  test("runInstall promotes higher verified session_generation on both restart paths and rejects mid-restart drop", async () => {
+    const dirsToClean: string[] = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: any) => {
+      const url = typeof input === "string" ? input : String(input?.url ?? input);
+      if (url.includes("/api/system/ping")) return new Response("ok", { status: 200 });
+      if (url.includes("/api/system/status")) return new Response(JSON.stringify({}), { status: 200 });
+      if (url.includes("/api/system/settings")) return new Response(JSON.stringify({}), { status: 200 });
+      if (url.includes("/api/plugins")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      if (url.includes("/api/providers")) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as any;
+    try {
+      // 1. Already-recreated path: Step 7 reserves/writes 21, then Bazarr+
+      // advances on-disk generation to 50 with matching credentials and a fresh
+      // container StartedAt. Final state.json must record 50 (not 21).
+      const recreatedDir = mkdtempSync(join(tmpdir(), "arrstack-inst-prom-recreated-"));
+      const recreatedStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-prom-recreated-data-"));
+      dirsToClean.push(recreatedDir, recreatedStorage);
+      const recreatedCfg = join(recreatedDir, "config", "bazarr", "config", "config.yaml");
+      mkdirSync(join(recreatedDir, "config", "bazarr", "config"), { recursive: true });
+      writeFileSync(
+        recreatedCfg,
+        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
+      );
+      const recreatedState: State = {
+        ...makeBaseState(recreatedDir, recreatedStorage),
+        bazarr_session_generation: 20,
+        install_completed_at: "2026-12-19T00:00:00.000Z",
+      };
+      writeState(recreatedDir, recreatedState);
+      let restartedOnRecreated = false;
+      await runInstall(recreatedState, "NewPass123!", () => {}, {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        execFn: async (cmd) => {
+          const argv = Array.isArray(cmd) ? cmd : [cmd];
+          if (argv.includes("config") && argv.includes("--format")) {
+            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+          }
+          if (argv.includes("up")) {
+            const cur = readFileSync(recreatedCfg, "utf-8");
+            writeFileSync(recreatedCfg, cur.replace(/session_generation:\s*21\b/, "session_generation: 50"));
+          }
+          if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+            return { ok: true, code: 0, stdout: "bz-fresh-cid\n", stderr: "" };
+          }
+          if (argv.includes("inspect") && argv.includes("bz-fresh-cid")) {
+            return {
+              ok: true,
+              code: 0,
+              stdout: `${new Date(Date.now() + 60_000).toISOString()}\n`,
+              stderr: "",
+            };
+          }
+          if (argv.includes("restart") && argv.includes("bazarr")) {
+            restartedOnRecreated = true;
+          }
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        },
+      });
+      expect(restartedOnRecreated).toBe(false);
+      expect(readState(recreatedDir)?.bazarr_session_generation).toBe(50);
+      expect(readState(recreatedDir)?.bazarr_restart_pending).toBeUndefined();
+
+      // 2. Explicit restart path: Step 7 reserves/writes 21, then during
+      // `docker compose restart bazarr` Bazarr+ persists generation 65 with
+      // matching credentials. Final state.json must record 65 (not 21).
+      const explicitDir = mkdtempSync(join(tmpdir(), "arrstack-inst-prom-restart-"));
+      const explicitStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-prom-restart-data-"));
+      dirsToClean.push(explicitDir, explicitStorage);
+      const explicitCfg = join(explicitDir, "config", "bazarr", "config", "config.yaml");
+      mkdirSync(join(explicitDir, "config", "bazarr", "config"), { recursive: true });
+      writeFileSync(
+        explicitCfg,
+        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
+      );
+      const explicitState: State = {
+        ...makeBaseState(explicitDir, explicitStorage),
+        bazarr_session_generation: 20,
+        install_completed_at: "2026-12-19T00:00:00.000Z",
+      };
+      writeState(explicitDir, explicitState);
+      await runInstall(explicitState, "NewPass123!", () => {}, {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        execFn: async (cmd) => {
+          const argv = Array.isArray(cmd) ? cmd : [cmd];
+          if (argv.includes("config") && argv.includes("--format")) {
+            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+          }
+          if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+            return { ok: true, code: 0, stdout: "bz-old-cid\n", stderr: "" };
+          }
+          if (argv.includes("inspect") && argv.includes("bz-old-cid")) {
+            return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
+          }
+          if (argv.includes("restart") && argv.includes("bazarr")) {
+            const cur = readFileSync(explicitCfg, "utf-8");
+            writeFileSync(explicitCfg, cur.replace(/session_generation:\s*21\b/, "session_generation: 65"));
+          }
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        },
+      });
+      expect(readState(explicitDir)?.bazarr_session_generation).toBe(65);
+      expect(readState(explicitDir)?.bazarr_restart_pending).toBeUndefined();
+
+      // 3. Explicit restart rollback rejection: pre-restart config.yaml is
+      // verified at generation 50, then `restart` flushes back to 21 (still
+      // matching credentials). runInstall must reject, keep pending set, and
+      // durably preserve 50 in state.json so a later resume advances to 51.
+      const dropDir = mkdtempSync(join(tmpdir(), "arrstack-inst-prom-drop-"));
+      const dropStorage = mkdtempSync(join(tmpdir(), "arrstack-inst-prom-drop-data-"));
+      dirsToClean.push(dropDir, dropStorage);
+      const dropCfg = join(dropDir, "config", "bazarr", "config", "config.yaml");
+      mkdirSync(join(dropDir, "config", "bazarr", "config"), { recursive: true });
+      writeFileSync(
+        dropCfg,
+        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
+      );
+      const dropState: State = {
+        ...makeBaseState(dropDir, dropStorage),
+        bazarr_session_generation: 20,
+        install_completed_at: "2026-12-19T00:00:00.000Z",
+      };
+      writeState(dropDir, dropState);
+      await expect(
+        runInstall(dropState, "NewPass123!", () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            if (argv.includes("up")) {
+              const cur = readFileSync(dropCfg, "utf-8");
+              writeFileSync(dropCfg, cur.replace(/session_generation:\s*21\b/, "session_generation: 50"));
+            }
+            if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+              return { ok: true, code: 0, stdout: "bz-old-cid\n", stderr: "" };
+            }
+            if (argv.includes("inspect") && argv.includes("bz-old-cid")) {
+              return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
+            }
+            if (argv.includes("restart") && argv.includes("bazarr")) {
+              const cur = readFileSync(dropCfg, "utf-8");
+              writeFileSync(dropCfg, cur.replace(/session_generation:\s*50\b/, "session_generation: 21"));
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        }),
+      ).rejects.toThrow(/overwritten during restart/i);
+      expect(readState(dropDir)?.bazarr_restart_pending).toBe(true);
+      expect(readState(dropDir)?.bazarr_session_generation).toBe(50);
+    } finally {
+      globalThis.fetch = origFetch;
+      for (const d of dirsToClean) {
+        rmSync(d, { recursive: true, force: true });
+      }
+    }
+  });
 });

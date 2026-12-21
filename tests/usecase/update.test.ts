@@ -2168,6 +2168,115 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
     expect(readState(promoteDir)?.bazarr_restart_pending).toBeUndefined();
     expect(readState(promoteDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
     expect(readState(promoteDir)?.bazarr_session_generation).toBe(bigDiskGen);
+
+    // 4d. If a higher generation (100) is verified before restart and Bazarr+
+    // flushes back to the lower pending threshold (50) during restart (keeping
+    // matching credentials), update rejects the regression, keeps
+    // bazarr_restart_pending set, and durably preserves 100 in state.json.
+    seedBazarrConfig(
+      promoteDir,
+      `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n  session_generation: 100\n`,
+    );
+    writeState(promoteDir, {
+      ...VALID_STATE,
+      install_dir: promoteDir,
+      services_enabled: ["bazarr", "flaresolverr"],
+      api_keys: { bazarr: "BZKEY" },
+      bazarr_restart_pending: true,
+      bazarr_restart_expected_auth_type: "form",
+      bazarr_restart_expected_session_generation: 50,
+      bazarr_session_generation: 20,
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    const { deps: midRestartDropDeps } = makeDeps({
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
+        if (argv.includes("restart") && argv.includes("bazarr")) {
+          seedBazarrConfig(
+            promoteDir,
+            `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n  session_generation: 50\n`,
+          );
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await expect(silently(() => runUpdate(promoteDir, midRestartDropDeps))).rejects.toThrow(
+      /overwritten during restart/i,
+    );
+    expect(readState(promoteDir)?.bazarr_restart_pending).toBe(true);
+    expect(readState(promoteDir)?.bazarr_session_generation).toBe(100);
+
+    // 4e. On the recreatedDuringUp branch (StartedAt >= upStartedAtMs), update
+    // clears bazarr_restart_pending without restarting and promotes the higher
+    // verified on-disk generation (100) over both durable (20) and pending (50).
+    seedBazarrConfig(
+      promoteDir,
+      `auth:\n  type: form\n  username: "admin"\n  password: "${matchingHash}"\n  apikey: BZKEY\n  session_generation: 100\n`,
+    );
+    writeState(promoteDir, {
+      ...VALID_STATE,
+      install_dir: promoteDir,
+      services_enabled: ["bazarr", "flaresolverr"],
+      api_keys: { bazarr: "BZKEY" },
+      bazarr_restart_pending: true,
+      bazarr_restart_expected_auth_type: "form",
+      bazarr_restart_expected_session_generation: 50,
+      bazarr_session_generation: 20,
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    let recreatedClock = 1_800_000_000_000;
+    const { deps: recreatedPromoteDeps } = makeDeps({
+      now: () => {
+        recreatedClock += 1_000;
+        return recreatedClock;
+      },
+      execFn: async (cmd) => {
+        const argv = Array.isArray(cmd) ? cmd : [cmd];
+        if (argv.includes("config") && argv.includes("--format")) {
+          return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+        }
+        if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+          return { ok: true, code: 0, stdout: "bz-recreated-cid\n", stderr: "" };
+        }
+        if (argv.includes("inspect") && argv.includes("bz-recreated-cid")) {
+          return {
+            ok: true,
+            code: 0,
+            stdout: `${new Date(recreatedClock + 60_000).toISOString()}\n`,
+            stderr: "",
+          };
+        }
+        return { ok: true, code: 0, stdout: "", stderr: "" };
+      },
+    });
+    await silently(() => runUpdate(promoteDir, recreatedPromoteDeps));
+    expect(readState(promoteDir)?.bazarr_restart_pending).toBeUndefined();
+    expect(readState(promoteDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
+    expect(readState(promoteDir)?.bazarr_session_generation).toBe(100);
+
+    // 4f. When Bazarr+ is no longer in services_enabled, clearing a stale
+    // bazarr_restart_pending still folds the higher pending generation (50) into
+    // durable bazarr_session_generation (20 -> 50).
+    const disabledPromoteDir = makeInstallDir(true, false);
+    writeState(disabledPromoteDir, {
+      ...VALID_STATE,
+      install_dir: disabledPromoteDir,
+      services_enabled: ["sonarr"],
+      api_keys: { sonarr: "SONARRKEY" },
+      bazarr_restart_pending: true,
+      bazarr_restart_expected_auth_type: "form",
+      bazarr_restart_expected_session_generation: 50,
+      bazarr_session_generation: 20,
+      install_completed_at: "2026-12-19T00:00:00.000Z",
+    });
+    const { deps: disabledPromoteDeps } = makeDeps();
+    await silently(() => runUpdate(disabledPromoteDir, disabledPromoteDeps));
+    expect(readState(disabledPromoteDir)?.bazarr_restart_pending).toBeUndefined();
+    expect(readState(disabledPromoteDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
+    expect(readState(disabledPromoteDir)?.bazarr_session_generation).toBe(50);
   } finally {
     globalThis.fetch = origFetchPromote;
   }

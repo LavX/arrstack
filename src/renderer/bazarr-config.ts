@@ -6,7 +6,6 @@ import YAML, {
   YAMLSeq,
   isAlias,
   isMap,
-  isNode,
   isPair,
   isScalar,
   isSeq,
@@ -432,6 +431,14 @@ function parseDynaconfFloatValue(raw: string): number | undefined {
   return sign * Number(s);
 }
 
+function extractPairsOrOmapEntry(doc: YAML.Document, item: unknown): Pair | null {
+  const resolved = resolveYamlNode(doc, item);
+  if (isMap(resolved)) {
+    return resolved.items.length === 1 && isPair(resolved.items[0]) ? resolved.items[0] : null;
+  }
+  return isPair(resolved) ? resolved : null;
+}
+
 // Compute a Python-equality-compatible key fingerprint for `!!omap` and
 // mapping duplicate-key detection (`True == 1 == 1.0`, `False == 0 == -0.0`,
 // `1_0 == 10 == 0xa`, `.nan == .NaN` via Dynaconf's shared `nan_value`
@@ -450,11 +457,13 @@ function canonicalPythonKey(
     if (!allowTopLevelSeqTuple) return "__UNHASHABLE__";
     if (resolved.tag === "tag:yaml.org,2002:omap") return "__UNHASHABLE__";
     if (resolved.tag === "tag:yaml.org,2002:pairs") {
+      if (resolved.items.length === 0) return "tuple:[]";
       const pairKeys: [string, string][] = [];
       for (const item of resolved.items) {
-        if (!isPair(item)) return "__UNHASHABLE__";
-        const k = canonicalPythonKey(doc, item.key, false);
-        const v = canonicalPythonKey(doc, item.value, false);
+        const pair = extractPairsOrOmapEntry(doc, item);
+        if (!pair) return "__UNHASHABLE__";
+        const k = canonicalPythonKey(doc, pair.key, false);
+        const v = canonicalPythonKey(doc, pair.value, false);
         if (k === "__UNHASHABLE__" || v === "__UNHASHABLE__") return "__UNHASHABLE__";
         pairKeys.push([k, v]);
       }
@@ -587,8 +596,18 @@ function validateYamlMapKeys(doc: YAML.Document, map: YAMLMap): string | null {
 
 function validateAllMapKeysInDoc(doc: YAML.Document): string | null {
   let err: string | null = null;
+  const pairsOrOmapEntryMaps = new Set<unknown>();
   visit(doc, {
+    Seq(_key, node) {
+      if (node.tag === "tag:yaml.org,2002:omap" || node.tag === "tag:yaml.org,2002:pairs") {
+        for (const item of node.items) {
+          if (isMap(item)) pairsOrOmapEntryMaps.add(item);
+        }
+      }
+      return undefined;
+    },
     Map(_key, node) {
+      if (pairsOrOmapEntryMaps.has(node)) return undefined;
       err = validateYamlMapKeys(doc, node);
       if (err !== null) return visit.BREAK;
       return undefined;
@@ -634,6 +653,8 @@ function isValidDynaconfPairsOrOmapSeq(node: YAMLSeq): boolean {
       if (item.key !== undefined) continue;
       const val = item.value;
       if (!val) return false;
+      // Alias entries (`[*e]`) are validated against their resolved AST node.
+      if (val.type === "alias") continue;
       const isMapToken =
         val.type === "block-map" ||
         (val.type === "flow-collection" && val.start?.source === "{");
@@ -667,8 +688,10 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
     return "config.yaml is not valid YAML";
   }
   let validationError: string | null = null;
+  const pairsOrOmapEntryMaps = new Set<unknown>();
+  const pairsOrOmapSeqs = new Set<unknown>();
   visit(doc, {
-    Node(key, node) {
+    Node(key, node, path) {
       if (validationError !== null) return visit.BREAK;
       const tag = (node as { tag?: unknown }).tag;
       if (typeof tag === "string" && tag.length > 0) {
@@ -700,17 +723,23 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
             validationError = `config.yaml has invalid ${tag} node`;
             return visit.BREAK;
           }
+          pairsOrOmapSeqs.add(node);
+          const seenKeys = tag === "tag:yaml.org,2002:omap" ? new Set<string>() : null;
           for (const entry of node.items) {
-            if (isPair(entry) && isYamlMergeKey(entry.key)) {
+            if (isMap(entry)) {
+              pairsOrOmapEntryMaps.add(entry);
+            }
+            const pair = extractPairsOrOmapEntry(doc, entry);
+            if (!pair) {
+              validationError = `config.yaml has invalid ${tag} node`;
+              return visit.BREAK;
+            }
+            if (isYamlMergeKey(pair.key)) {
               validationError = `config.yaml has unquoted merge key in ${tag}`;
               return visit.BREAK;
             }
-          }
-          if (tag === "tag:yaml.org,2002:omap") {
-            const seenKeys = new Set<string>();
-            for (const entry of node.items) {
-              if (!isPair(entry)) continue;
-              const canonical = canonicalPythonKey(doc, entry.key, false);
+            if (seenKeys !== null) {
+              const canonical = canonicalPythonKey(doc, pair.key, false);
               if (canonical === "__UNHASHABLE__") {
                 validationError = "config.yaml has unhashable key in !!omap";
                 return visit.BREAK;
@@ -756,10 +785,27 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
       }
 
       if (isMap(node)) {
-        const mapErr = validateYamlMapKeys(doc, node);
-        if (mapErr !== null) {
-          validationError = mapErr;
-          return visit.BREAK;
+        if (!pairsOrOmapEntryMaps.has(node)) {
+          const mapErr = validateYamlMapKeys(doc, node);
+          if (mapErr !== null) {
+            validationError = mapErr;
+            return visit.BREAK;
+          }
+        }
+        return undefined;
+      }
+
+      if (isAlias(node)) {
+        const parent = path[path.length - 1];
+        if (!pairsOrOmapSeqs.has(parent)) {
+          const resolved = resolveYamlNode(doc, node);
+          if (isMap(resolved) && pairsOrOmapEntryMaps.has(resolved)) {
+            const mapErr = validateYamlMapKeys(doc, resolved);
+            if (mapErr !== null) {
+              validationError = mapErr;
+              return visit.BREAK;
+            }
+          }
         }
         return undefined;
       }
@@ -1510,10 +1556,10 @@ function expandMergeKeysInMap(
   const mergePairs = map.items.filter((pair) => isYamlMergeKey(pair.key));
   if (mergePairs.length === 0) return;
 
-  const existingKeys = new Set<unknown>();
+  const existingKeys = new Set<string>();
   for (const pair of map.items) {
     if (isYamlMergeKey(pair.key)) continue;
-    existingKeys.add(getYamlKeyValue(doc, pair.key));
+    existingKeys.add(canonicalPythonKey(doc, pair.key, true));
   }
 
   const collectMergedPairs = (src: YAMLMap, seen: Set<unknown>): Pair[] => {
@@ -1551,7 +1597,7 @@ function expandMergeKeysInMap(
     for (const target of targets) {
       if (!isMap(target)) continue;
       for (const pair of collectMergedPairs(target, new Set(visited))) {
-        const k = getYamlKeyValue(doc, pair.key);
+        const k = canonicalPythonKey(doc, pair.key, true);
         if (existingKeys.has(k)) continue;
         existingKeys.add(k);
         toAdd.push(cloneMaterialized(doc, pair) as Pair);
@@ -1830,51 +1876,27 @@ const PRESERVED_BINARY_TAG: ScalarTag = {
   },
 };
 
-// Preserve `!!omap` entries as a `YAMLSeq` of `Pair` nodes without `yaml` v2's
-// string-only duplicate check so distinct Python key types (e.g. `!!binary YWJj`
-// vs `YWJj`, or `2024-01-01` vs `"2024-01-01"`) do not falsely collide before
-// `validateYamlDocForDynaconf` enforces exact Python-equality uniqueness.
-const PRESERVED_OMAP_TAG = {
-  collection: "seq" as const,
-  identify: () => false,
-  default: false,
-  tag: "tag:yaml.org,2002:omap",
-  resolve(seq: YAMLSeq, onError: (msg: string) => void) {
-    const out = new YAMLSeq(seq.schema);
-    out.tag = "tag:yaml.org,2002:omap";
-    out.flow = seq.flow;
-    out.comment = seq.comment;
-    out.commentBefore = seq.commentBefore;
-    out.spaceBefore = seq.spaceBefore;
-    if ((seq as any).srcToken) (out as any).srcToken = (seq as any).srcToken;
-    for (const item of seq.items) {
-      if (isMap(item)) {
-        if (item.items.length !== 1) {
-          onError("Expected a single key: value pair in !!omap entry");
-          continue;
-        }
-        const pair = item.items[0]!;
-        if (item.commentBefore && isNode(pair.key)) {
-          pair.key.commentBefore = pair.key.commentBefore
-            ? `${item.commentBefore}\n${pair.key.commentBefore}`
-            : item.commentBefore;
-        }
-        if (item.comment) {
-          const target = isNode(pair.value) ? pair.value : isNode(pair.key) ? pair.key : null;
-          if (target) {
-            target.comment = target.comment
-              ? `${item.comment}\n${target.comment}`
-              : item.comment;
-          }
-        }
-        out.items.push(pair);
-      } else {
-        out.items.push(item);
-      }
-    }
-    return out;
-  },
-};
+// Preserve `!!omap` and `!!pairs` entries as their original `YAMLMap` / `Alias`
+// sequence items without unwrapping pairs, so entry anchors (unique or reused),
+// comments, flow/block formatting, and distinct Python key types survive
+// round-trips intact while `validateYamlDocForDynaconf` enforces exact
+// Dynaconf 3.2.13 structure and uniqueness rules.
+function makePreservedPairsOrOmapTag(
+  tag: "tag:yaml.org,2002:omap" | "tag:yaml.org,2002:pairs",
+) {
+  return {
+    collection: "seq" as const,
+    identify: () => false,
+    default: false,
+    tag,
+    resolve(seq: YAMLSeq) {
+      return seq;
+    },
+  };
+}
+
+const PRESERVED_OMAP_TAG = makePreservedPairsOrOmapTag("tag:yaml.org,2002:omap");
+const PRESERVED_PAIRS_TAG = makePreservedPairsOrOmapTag("tag:yaml.org,2002:pairs");
 
 function parseBazarrYamlDocument(yamlText: string): YAML.Document {
   const doc = YAML.parseDocument(yamlText, {
@@ -1887,6 +1909,7 @@ function parseBazarrYamlDocument(yamlText: string): YAML.Document {
       PRESERVED_TIMESTAMP_TAG,
       PRESERVED_BINARY_TAG,
       PRESERVED_OMAP_TAG,
+      PRESERVED_PAIRS_TAG,
       ...tags.map((t) => {
         if (typeof t !== "object" || t === null || "collection" in t) return t;
         if (t.tag === "tag:yaml.org,2002:bool") {

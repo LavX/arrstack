@@ -3788,12 +3788,15 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
       ).rejects.toThrow(/bazarr_restart_expected_session_generation/);
 
       // Disabled-auth recovery (`auth.type: null`) over missing/empty config.yaml with a
-      // 4300-nines persisted generation fails preflight BEFORE writing admin.txt or state.json.
+      // 4300-nines persisted generation AND an outdated Caddyfile fails preflight BEFORE
+      // Step 6 mutates Caddyfile, state.json, or admin.txt.
       const nullOvDir = mkdtempSync(join(tmpdir(), "arrstack-null-gen-ov-"));
       const nullOvStorage = mkdtempSync(join(tmpdir(), "arrstack-null-gen-ov-data-"));
       dirsToClean.push(nullOvDir, nullOvStorage);
+      writeFileSync(join(nullOvDir, "Caddyfile"), "# stale caddyfile\n");
       const nullOvState: State = {
         ...makeBaseState(nullOvDir, nullOvStorage),
+        services_enabled: ["caddy", "bazarr"],
         bazarr_restart_pending: true,
         bazarr_restart_expected_auth_type: null,
         bazarr_session_generation: nines4300,
@@ -3807,8 +3810,51 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
         }),
       ).rejects.toThrow(/4300-digit/);
-      expect(readState(nullOvDir)?.bazarr_session_generation).toBe(nines4300);
+      const nullOvDiskState = readState(nullOvDir);
+      expect(nullOvDiskState?.bazarr_session_generation).toBe(nines4300);
+      expect(nullOvDiskState?.caddy_recreate_pending).toBeUndefined();
+      expect(nullOvDiskState?.install_in_progress).toBeUndefined();
+      expect(readFileSync(join(nullOvDir, "Caddyfile"), "utf-8")).toBe("# stale caddyfile\n");
       expect(existsSync(join(nullOvDir, "admin.txt"))).toBe(false);
+
+      // Resume honors a higher persisted bazarr_restart_expected_session_generation (50 > 20)
+      // in the high-water calculation so Step 7 advances to 51 instead of regressing to 21.
+      const pendingMinDir = mkdtempSync(join(tmpdir(), "arrstack-pending-min-gen-"));
+      const pendingMinStorage = mkdtempSync(join(tmpdir(), "arrstack-pending-min-gen-data-"));
+      dirsToClean.push(pendingMinDir, pendingMinStorage);
+      const pendingMinCfg = join(pendingMinDir, "config", "bazarr", "config", "config.yaml");
+      mkdirSync(join(pendingMinDir, "config", "bazarr", "config"), { recursive: true });
+      writeFileSync(
+        pendingMinCfg,
+        "auth:\n  type: form\n  username: old\n  password: old\n  apikey: keep-key\n  session_generation: 20\ngeneral:\n  flask_secret_key: plain-flask\n",
+      );
+      const pendingMinState: State = {
+        ...makeBaseState(pendingMinDir, pendingMinStorage),
+        bazarr_restart_pending: true,
+        bazarr_restart_expected_auth_type: "form",
+        bazarr_restart_expected_session_generation: 50,
+        bazarr_session_generation: 20,
+        install_completed_at: "2026-12-19T00:00:00.000Z",
+      };
+      writeState(pendingMinDir, pendingMinState);
+      await runInstall(pendingMinState, "NewPass123!", () => {}, {
+        getHostIpFn: async () => "127.0.0.1",
+        waitForHealthFn: async () => {},
+        legacyConfirmTimeoutMs: 20,
+        legacyConfirmIntervalMs: 5,
+        bazarrPingWaitMs: 20,
+        execFn: async (cmd) => {
+          const argv = Array.isArray(cmd) ? cmd : [cmd];
+          if (argv.includes("config") && argv.includes("--format")) {
+            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+          }
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        },
+      });
+      expect(readExistingBazarrSessionGeneration(readFileSync(pendingMinCfg, "utf-8"))).toBe(51n);
+      expect(readState(pendingMinDir)?.bazarr_session_generation).toBe(51);
+      expect(readState(pendingMinDir)?.bazarr_restart_pending).toBeUndefined();
+      expect(readState(pendingMinDir)?.bazarr_restart_expected_session_generation).toBeUndefined();
 
       // Step 10 detects a generation-only rollback (same password hash, username, and auth.type,
       // but rolled back from generation 21 to 20 during pull/up), reapplies a strictly higher

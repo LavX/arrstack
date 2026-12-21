@@ -245,8 +245,9 @@ function isPlainYamlMap(node: unknown): node is YAMLMap {
 // Exact Dynaconf 3.2.13 `Box._safe_attr` lowercase normalization
 // (`dynaconf/vendor/box/box.py:281-296`): non-`[A-Za-z0-9_]` runs between
 // valid identifier characters collapse to a single `_` (so `"session generation"`,
-// `"session-generation"`, `"  Session Generation  "`, and `["session", "generation"]`
-// all resolve to `session_generation` inside a `DynaBox`).
+// `"session-generation"`, `"session generation "`, and `["session", "generation"]`
+// resolve to `session_generation`, while leading non-identifier chars keep a
+// trailing `_` per Python's `[:lastValid + 1]` slice).
 function dynaconfBoxSafeAttrLower(raw: string): string {
   const out: string[] = [];
   let lastValid = 0;
@@ -274,7 +275,7 @@ function findConflictingSectionsInDoc(doc: YAML.Document): string[] {
     // splits dotted keys into nested assignments, strips surrounding whitespace,
     // collapses non-identifier runs to `_`, and compares case-insensitively.
     // Any top-level key targeting a managed section other than the exact lowercase
-    // section name (`AUTH`, ` auth `, `--auth--`, `auth.type`, `auth__type`, etc.)
+    // section name (`AUTH`, ` auth `, `auth--`, `auth.type`, `auth__type`, etc.)
     // shadows or overrides that section.
     const rootSegment = key.replaceAll("__", ".").split(".", 1)[0].trim().toLowerCase();
     const safeRoot = dynaconfBoxSafeAttrLower(key);

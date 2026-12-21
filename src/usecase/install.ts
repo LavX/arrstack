@@ -580,6 +580,76 @@ export async function runInstall(
       }
     }
   }
+  // Preflight persisted and next Bazarr+ session_generation representability
+  // BEFORE creating install.log or mutating .env, Caddyfile, state.json, or
+  // admin.txt so a 4300-digit overflow never contaminates recovery state.
+  if (state.services_enabled.includes("bazarr")) {
+    const pfStateGen = parseSessionGenBigInt(state.bazarr_session_generation);
+    const pfDiskStateGen = parseSessionGenBigInt(diskState?.bazarr_session_generation);
+    const pfExpectedRestartGen = parseOptionalSessionGenBigInt(
+      state.bazarr_restart_expected_session_generation ??
+        diskState?.bazarr_restart_expected_session_generation,
+    );
+    let pfHighWaterGen = pfStateGen > pfDiskStateGen ? pfStateGen : pfDiskStateGen;
+    assertRepresentableSessionGeneration(pfHighWaterGen, installDir, "persisted in state.json");
+    if (pfExpectedRestartGen !== undefined) {
+      assertRepresentableSessionGeneration(
+        pfExpectedRestartGen,
+        installDir,
+        "persisted pending restart generation in state.json",
+        "bazarr_restart_expected_session_generation",
+      );
+      if (pfExpectedRestartGen > pfHighWaterGen) {
+        pfHighWaterGen = pfExpectedRestartGen;
+      }
+    }
+    const pfBazarrPath = join(installDir, "config", "bazarr", "config", "config.yaml");
+    const pfBazarrRaw = existsSync(installDir)
+      ? readRegularFileNoFollow(installDir, pfBazarrPath)
+      : null;
+    const pfExistingYaml =
+      pfBazarrRaw !== null && !isEmptyBazarrYaml(pfBazarrRaw) ? pfBazarrRaw : undefined;
+    if (pfExistingYaml !== undefined) {
+      const pfYamlGen = readExistingBazarrSessionGeneration(pfExistingYaml);
+      if (pfYamlGen !== undefined && pfYamlGen > pfHighWaterGen) {
+        pfHighWaterGen = pfYamlGen;
+      }
+    }
+    const pfRestartPending = Boolean(
+      state.bazarr_restart_pending ?? diskState?.bazarr_restart_pending,
+    );
+    const pfExpectedAuthType =
+      state.bazarr_restart_expected_auth_type !== undefined
+        ? state.bazarr_restart_expected_auth_type
+        : diskState?.bazarr_restart_expected_auth_type;
+    const pfDiskAuthType =
+      pfExistingYaml !== undefined ? readExistingBazarrAuthType(pfExistingYaml) : undefined;
+    const pfAuthDisabled =
+      pfExistingYaml !== undefined
+        ? pfDiskAuthType === null &&
+          !(pfRestartPending && (pfExpectedAuthType === "form" || pfExpectedAuthType === "basic"))
+        : pfRestartPending && pfExpectedAuthType === null;
+    const pfWillEmitNext = pfExistingYaml === undefined || !pfAuthDisabled;
+    const pfLikelyRunning =
+      pfExistingYaml !== undefined ||
+      existsSync(join(installDir, "config", "bazarr", "db", "bazarr.db")) ||
+      Boolean(diskState?.install_completed_at);
+    const pfEpoch = BigInt(Math.max(Math.floor(d.now() / 1000), 1));
+    const pfNextGen: bigint =
+      pfExistingYaml !== undefined
+        ? pfHighWaterGen + 1n
+        : pfLikelyRunning || pfHighWaterGen > 0n
+          ? pfHighWaterGen + 1n > pfEpoch
+            ? pfHighWaterGen + 1n
+            : pfEpoch
+          : 0n;
+    const pfEffectiveGen = pfWillEmitNext ? pfNextGen : pfHighWaterGen;
+    assertRepresentableSessionGeneration(
+      pfEffectiveGen,
+      installDir,
+      pfWillEmitNext ? "reserved for credential update" : "existing config.yaml",
+    );
+  }
   // Enforce ADMIN_USERNAME_RE on newly submitted usernames BEFORE creating
   // installDir or install.log, while allowing legacy installs to keep their
   // existing persisted username unchanged unless it starts with a Dynaconf
@@ -844,6 +914,12 @@ export async function runInstall(
     state.bazarr_restart_expected_session_generation ??
       diskState?.bazarr_restart_expected_session_generation,
   );
+  if (
+    bazarrRestartExpectedSessionGen !== undefined &&
+    bazarrRestartExpectedSessionGen > bazarrSessionGen
+  ) {
+    bazarrSessionGen = bazarrRestartExpectedSessionGen;
+  }
   if (state.services_enabled.includes("bazarr")) {
     assertRepresentableSessionGeneration(bazarrSessionGen, installDir, "persisted in state.json");
     if (bazarrRestartExpectedSessionGen !== undefined) {

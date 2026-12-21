@@ -1014,8 +1014,19 @@ describe("bazarr config.yaml", () => {
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{0: a}, {false: b}]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{1: a}, {1.0: b}]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{1e21: a}, {1000000000000000000000: b}]\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{.nan: a}, {.nan: b}]\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{.NaN: a}, {.nan: b}]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{<<: {a: b}}]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!pairs [{<<: {a: b}}]\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider: {1: a, true: b}\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider: {0: a, false: b}\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider: {1: a, 1.0: b}\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider: {.nan: a, .NaN: b}\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider: !!set {1: null, true: null}\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider: {[1]: a, [true]: b}\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider: {[[1]]: a}\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider: {{a: 1}: b}\n",
+      "auth:\n  type: form\n  apikey: abc\na: &a {x: 1}\nb: &b {y: 2}\nc:\n  <<: *a\n  <<: *b\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool maybe\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool |\n    no\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool |-\n    no \n",
@@ -1102,7 +1113,23 @@ describe("bazarr config.yaml", () => {
       ["provider:\n  v: !!omap [{!!binary YWJj: a}, {YWJj: b}]\n", "!!omap"],
       ['provider:\n  v: !!omap [{2024-01-01: a}, {"2024-01-01": b}]\n', "!!omap"],
       ["provider:\n  v: !!omap [{!!str <<: {a: b}}]\n", "!!omap"],
+      ["provider:\n  v: !!omap [{!!str <<: 2}]\n", '!!str "<<": 2'],
+      ["provider:\n  v: !!omap [{!!str <<: [1, 2]}]\n", '!!str "<<"'],
+      ["provider:\n  v: !!pairs [{!!str <<: 2}]\n", '!!str "<<": 2'],
+      ["provider:\n  v: !!pairs [{!!str <<: [1, 2]}]\n", '!!str "<<"'],
+      ["provider: {!!str <<: 2}\n", '!!str "<<": 2'],
+      ["provider: {!!str <<: [1, 2]}\n", '!!str "<<"'],
+      ["provider: {!!str <<: {a: b}}\n", '!!str "<<"'],
       ["provider:\n  v: !!omap\n    - a: 1\n    # trailing comment\n", "!!omap"],
+      ["provider: !!omap\n  # before a\n  - {a: 1} # keep me\n  - {b: 2}\n", "# keep me"],
+      ["provider: !!omap [\n  # before a\n  {a: 1}, # keep flow\n  {b: 2}\n]\n", "# keep flow"],
+      ['provider: {1: a, "1": b}\n', '"1": b'],
+      ['provider: {2024-01-01: a, "2024-01-01": b}\n', '"2024-01-01": b'],
+      ["provider: {!!binary YWJj: a, YWJj: b}\n", "!!binary YWJj"],
+      ["provider: !!set {!!binary YWJj: null, YWJj: null}\n", "!!set"],
+      ['provider: {[1]: a, ["1"]: b}\n', '"1"'],
+      ["a: &a {x: 1}\nc:\n  <<: *a\n  x: 2\n", "x: 2"],
+      ["a: &a {x: 1}\nc:\n  <<: *a\n  !!str <<: 2\n", '!!str "<<": 2'],
     ] as const) {
       const validTagYaml = `auth:\n  type: form\n  apikey: abc\n${snippet}`;
       expect(validateBazarrAuthConfig(validTagYaml).ok).toBe(true);
@@ -1111,6 +1138,7 @@ describe("bazarr config.yaml", () => {
       expect(mergedTagYaml).toContain(expectedSubstr);
       expect(validateBazarrAuthConfig(mergedTagYaml).ok).toBe(true);
     }
+    expect(readExistingBazarrAuthType("auth: {type: form, type: null, apikey: abc}\n")).toBeUndefined();
     const numTypeCheck = validateBazarrAuthConfig("auth:\n  type: 123\n  apikey: abc\n");
     expect(numTypeCheck.ok).toBe(false);
     if (!numTypeCheck.ok) {

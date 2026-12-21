@@ -2169,6 +2169,14 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
       /invalid auth\.type/i,
     ],
     [
+      "auth:\n  !!binary type: form\n  apikey: abc\n",
+      /non-string explicitly tagged key/i,
+    ],
+    [
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{1: a}, {true: b}]\n",
+      /duplicate key in !!omap/i,
+    ],
+    [
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!pairs\n    -\n",
       /invalid tag:yaml\.org,2002:pairs/i,
     ],

@@ -390,12 +390,154 @@ function isValidDynaconfTaggedBool(node: Scalar): boolean {
   return typeof node.value === "string" && DYNACONF_BOOL_VALUES.has(node.value.toLowerCase());
 }
 
+function parseDynaconfBigIntValue(raw: string): bigint | undefined {
+  let s = raw.replace(/_/g, "");
+  if (s.length === 0) return undefined;
+  let neg = false;
+  if (s[0] === "-") {
+    neg = true;
+    s = s.slice(1);
+  } else if (s[0] === "+") {
+    s = s.slice(1);
+  }
+  if (s.length === 0) return undefined;
+  let mag: bigint;
+  try {
+    if (s === "0") mag = 0n;
+    else if (s.startsWith("0b")) mag = BigInt(`0b${s.slice(2)}`);
+    else if (s.startsWith("0x")) mag = BigInt(`0x${s.slice(2)}`);
+    else if (s.startsWith("0o")) mag = BigInt(`0o${s.slice(2)}`);
+    else if (/^[0-9]+$/.test(s)) mag = BigInt(s);
+    else return undefined;
+  } catch {
+    return undefined;
+  }
+  return neg ? -mag : mag;
+}
+
+function parseDynaconfFloatValue(raw: string): number | undefined {
+  let s = raw.replace(/_/g, "").toLowerCase();
+  if (s.length === 0) return undefined;
+  let sign = 1;
+  if (s[0] === "-") {
+    sign = -1;
+    s = s.slice(1);
+  } else if (s[0] === "+") {
+    s = s.slice(1);
+  }
+  if (s === ".inf") return sign * Infinity;
+  if (s === ".nan") return Number.NaN;
+  if (!/^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:e[-+]?[0-9]+)?$/.test(s)) return undefined;
+  return sign * Number(s);
+}
+
+// Compute a Python-equality-compatible key fingerprint for `!!omap` duplicate
+// key detection (`True == 1 == 1.0`, `False == 0 == -0.0`, `1_0 == 10 == 0xa`,
+// `b"a" != "a"`, `"1" != 1`, normalized UTC timestamps). Returns `null` for
+// NaN (distinct in Python) or `"__UNHASHABLE__"` for non-scalar collections.
+function canonicalPythonOmapKey(doc: YAML.Document, keyNode: unknown): string | null {
+  const resolved = resolveYamlNode(doc, keyNode);
+  if (!isScalar(resolved)) return "__UNHASHABLE__";
+  const tag = resolved.tag;
+  if (tag === "tag:yaml.org,2002:null" || (!tag && resolved.value === null)) {
+    return "null";
+  }
+  if (tag === "tag:yaml.org,2002:str") {
+    return `str:${String(resolved.value ?? "")}`;
+  }
+  if (tag === "tag:yaml.org,2002:binary") {
+    const b64 = String(resolved.value ?? "").replace(/\s+/g, "");
+    return `bytes:${Buffer.from(b64, "base64").toString("hex")}`;
+  }
+  if (tag === "tag:yaml.org,2002:bool" || (!tag && typeof resolved.value === "boolean")) {
+    let b: boolean;
+    if (typeof resolved.value === "boolean") {
+      b = resolved.value;
+    } else {
+      const lower = String(resolved.value).toLowerCase();
+      b = lower === "true" || lower === "y" || lower === "yes" || lower === "on";
+    }
+    return b ? "num:1" : "num:0";
+  }
+  if (tag === "tag:yaml.org,2002:int" || (!tag && typeof resolved.value === "bigint")) {
+    const bi =
+      typeof resolved.value === "bigint"
+        ? resolved.value
+        : parseDynaconfBigIntValue(String(resolved.value));
+    return bi !== undefined ? `num:${bi.toString()}` : `str:${String(resolved.value)}`;
+  }
+  const canonicalFloat = (num: number): string | null => {
+    if (Number.isNaN(num)) return null;
+    if (!Number.isFinite(num)) return num < 0 ? "float:-inf" : "float:inf";
+    if (Object.is(num, -0) || num === 0) return "num:0";
+    if (Number.isInteger(num) && Math.abs(num) < 1e21) {
+      return `num:${BigInt(Math.trunc(num)).toString()}`;
+    }
+    return `float:${num}`;
+  };
+  if (tag === "tag:yaml.org,2002:float" || (!tag && typeof resolved.value === "number")) {
+    const num =
+      typeof resolved.value === "number"
+        ? resolved.value
+        : parseDynaconfFloatValue(String(resolved.value));
+    return num !== undefined ? canonicalFloat(num) : `str:${String(resolved.value)}`;
+  }
+  const canonicalTimestamp = (raw: string): string | undefined => {
+    const m = DYNACONF_CONSTRUCTOR_TIMESTAMP_RE.exec(raw);
+    if (!m) return undefined;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    if (m[4] === undefined) return `date:${year}-${month}-${day}`;
+    const hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = Number(m[6]);
+    let fraction = 0;
+    const fracRaw = m[7];
+    if (fracRaw && fracRaw.length > 0) {
+      fraction = Number(fracRaw.slice(0, 6).padEnd(6, "0"));
+      if (fracRaw.length > 6 && Number(fracRaw[6]) > 4) fraction += 1;
+    }
+    const dt = new Date(0);
+    dt.setUTCFullYear(year, month - 1, day);
+    dt.setUTCHours(hour, minute, second, 0);
+    let ms = dt.getTime();
+    if (m[8] !== undefined && m[9] !== undefined) {
+      const tzHour = Number(m[9]);
+      const tzMinute = m[10] !== undefined ? Number(m[10]) : 0;
+      ms -= (tzHour * 60 + tzMinute) * 60_000 * (m[8] === "-" ? -1 : 1);
+    }
+    return `datetime:${ms}.${fraction}`;
+  };
+  if (tag === "tag:yaml.org,2002:timestamp") {
+    return canonicalTimestamp(String(resolved.value)) ?? `str:${String(resolved.value)}`;
+  }
+  if (!tag && (resolved.type === Scalar.PLAIN || resolved.type === undefined) && typeof resolved.value === "string") {
+    const raw = resolved.value;
+    const first = raw[0] ?? "";
+    if (DYNACONF_INT_FIRST_CHARS.includes(first) && DYNACONF_PLAIN_INT_RE.test(raw)) {
+      const bi = parseDynaconfBigIntValue(raw);
+      if (bi !== undefined) return `num:${bi.toString()}`;
+    }
+    if (DYNACONF_FLOAT_FIRST_CHARS.includes(first) && DYNACONF_PLAIN_FLOAT_RE.test(raw)) {
+      const num = parseDynaconfFloatValue(raw);
+      if (num !== undefined) return canonicalFloat(num);
+    }
+    if (DYNACONF_TIMESTAMP_FIRST_CHARS.includes(first) && DYNACONF_PLAIN_TIMESTAMP_RE.test(raw)) {
+      const ts = canonicalTimestamp(raw);
+      if (ts !== undefined) return ts;
+    }
+  }
+  return `str:${String(resolved.value ?? "")}`;
+}
+
 function isValidDynaconfPairsOrOmapSeq(node: YAMLSeq): boolean {
   const srcToken = (
     node as {
       srcToken?: {
         type?: string;
         items?: Array<{
+          start?: Array<{ type?: string }>;
           key?: unknown;
           value?: {
             type?: string;
@@ -411,11 +553,15 @@ function isValidDynaconfPairsOrOmapSeq(node: YAMLSeq): boolean {
     for (let idx = 0; idx < srcToken.items.length; idx += 1) {
       const item = srcToken.items[idx];
       if (!item) return false;
-      // Only skip a trailing-comma separator entry at the end of a flow
-      // sequence (`[{a: 1},]`). Empty block-sequence entries (`-`) are null
-      // elements that Dynaconf rejects with ConstructorError.
+      // Skip only a trailing-comma separator entry at the end of a flow
+      // sequence (`[{a: 1},]`) or a comment/whitespace-only CST tail entry in a
+      // block sequence (which lacks a `seq-item-ind` `-` token). Reject actual
+      // empty block-sequence elements (`-` and `- # comment`).
       if (item.key === undefined && item.value === undefined) {
         if (isFlowSeq && idx === srcToken.items.length - 1) continue;
+        const hasSeqItemInd =
+          Array.isArray(item.start) && item.start.some((tok) => tok?.type === "seq-item-ind");
+        if (!isFlowSeq && !hasSeqItemInd) continue;
         return false;
       }
       // Compact flow-pair syntax (`[a: 1, b: 2]`) is a valid single-entry map.
@@ -482,6 +628,24 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
           if (!isSeq(node) || !isValidDynaconfPairsOrOmapSeq(node)) {
             validationError = `config.yaml has invalid ${tag} node`;
             return visit.BREAK;
+          }
+          if (tag === "tag:yaml.org,2002:omap") {
+            const seenKeys = new Set<string>();
+            for (const entry of node.items) {
+              if (!isPair(entry)) continue;
+              const canonical = canonicalPythonOmapKey(doc, entry.key);
+              if (canonical === "__UNHASHABLE__") {
+                validationError = "config.yaml has unhashable key in !!omap";
+                return visit.BREAK;
+              }
+              if (canonical !== null) {
+                if (seenKeys.has(canonical)) {
+                  validationError = "config.yaml has duplicate key in !!omap";
+                  return visit.BREAK;
+                }
+                seenKeys.add(canonical);
+              }
+            }
           }
           return undefined;
         }
@@ -561,7 +725,55 @@ function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
       return undefined;
     },
   });
-  return validationError;
+  if (validationError !== null) return validationError;
+
+  // Reject explicitly non-string tagged mapping keys (e.g. `!!binary type`,
+  // `!!binary auth`) at the root or inside managed sections (`auth`, `general`,
+  // `sonarr`, `radarr`), including inherited `<<:` merge maps, so they never
+  // spoof managed section/field names or cause duplicate-key collisions when
+  // `yaml` v2 re-parses the document.
+  const checkManagedMapKeys = (
+    map: YAMLMap,
+    contextName: string,
+    visited = new Set<unknown>(),
+  ): string | null => {
+    if (visited.has(map)) return null;
+    visited.add(map);
+    for (const pair of map.items) {
+      if (isYamlMergeKey(pair.key)) {
+        const rawVal = resolveYamlNode(doc, pair.value);
+        const sources: unknown[] = isSeq(rawVal)
+          ? rawVal.items.map((item) => resolveYamlNode(doc, item))
+          : [rawVal];
+        for (const src of sources) {
+          if (isMap(src)) {
+            const err = checkManagedMapKeys(src, contextName, visited);
+            if (err) return err;
+          }
+        }
+        continue;
+      }
+      const resolvedKey = resolveYamlNode(doc, pair.key);
+      if (
+        isScalar(resolvedKey) &&
+        resolvedKey.tag &&
+        resolvedKey.tag !== "tag:yaml.org,2002:str"
+      ) {
+        return `config.yaml has non-string explicitly tagged key (${resolvedKey.tag} ${String(resolvedKey.value)}) in ${contextName}`;
+      }
+    }
+    return null;
+  };
+  const rootKeyErr = checkManagedMapKeys(doc.contents, "root");
+  if (rootKeyErr) return rootKeyErr;
+  for (const secName of BAZARR_MANAGED_SECTIONS) {
+    const secMap = getSectionNode(doc, secName);
+    if (secMap) {
+      const secKeyErr = checkManagedMapKeys(secMap, `${secName} section`);
+      if (secKeyErr) return secKeyErr;
+    }
+  }
+  return null;
 }
 
 function validateMasterEncryptionKeyInDoc(doc: YAML.Document): string | null {
@@ -1005,7 +1217,14 @@ function isYamlMergeKey(key: unknown): boolean {
 
 function getYamlKeyValue(doc: YAML.Document, key: unknown): unknown {
   const resolved = resolveYamlNode(doc, key);
-  return isScalar(resolved) ? resolved.value : resolved;
+  if (!isScalar(resolved)) return resolved;
+  // Explicitly non-string tagged keys (e.g. `!!binary type: form`,
+  // `!!timestamp ...`) construct non-string Python keys (bytes/date) in
+  // Dynaconf and must never match string section or field names.
+  if (resolved.tag && resolved.tag !== "tag:yaml.org,2002:str") {
+    return Symbol.for(`yaml-tagged:${resolved.tag}:${String(resolved.value)}`);
+  }
+  return resolved.value;
 }
 
 // Deep-clone a YAML AST node while resolving every inner `Alias` at its exact
@@ -1597,8 +1816,33 @@ export function mergeBazarrConfig(
   materializeAliasedKeysInMap(outDoc, outDoc.contents);
   expandMergeKeysInMap(outDoc, outDoc.contents);
 
+  const rootMap = outDoc.contents;
+  const findStringPair = (map: YAMLMap, keyName: string): Pair | undefined =>
+    map.items.find(
+      (pair) => !isYamlMergeKey(pair.key) && getYamlKeyValue(outDoc, pair.key) === keyName,
+    );
+  const getSectionMap = (name: string): YAMLMap | undefined => {
+    const pair = findStringPair(rootMap, name);
+    return pair && isMap(pair.value) ? pair.value : undefined;
+  };
+  const getSectionFieldNode = (section: string, key: string): unknown => {
+    const secMap = getSectionMap(section);
+    return secMap ? findStringPair(secMap, key)?.value : undefined;
+  };
+  const setSectionFieldNode = (section: string, key: string, nextNode: unknown): void => {
+    const secMap = getSectionMap(section);
+    if (!secMap) return;
+    const pair = findStringPair(secMap, key);
+    if (pair) {
+      pair.value = nextNode;
+    } else {
+      secMap.items.push(new Pair(new Scalar(key), nextNode));
+    }
+  };
+
   const ensureSection = (name: string): void => {
-    const existing = outDoc.get(name, true);
+    const existingPair = findStringPair(rootMap, name);
+    const existing = existingPair?.value;
     if (isAlias(existing)) {
       const resolved = resolveYamlNode(outDoc, existing);
       if (isMap(resolved)) {
@@ -1606,7 +1850,7 @@ export function mergeBazarrConfig(
         if (isMap(cloned)) {
           materializeAliasedKeysInMap(outDoc, cloned);
           expandMergeKeysInMap(outDoc, cloned);
-          outDoc.set(name, cloned);
+          existingPair!.value = cloned;
           return;
         }
       }
@@ -1630,7 +1874,12 @@ export function mergeBazarrConfig(
       const removedAnchors = collectAnchoredNodes(existing);
       rescueAliasesToNodes(outDoc, removedAnchors, existing);
     }
-    outDoc.set(name, outDoc.createNode({}));
+    const freshMap = outDoc.createNode({});
+    if (existingPair) {
+      existingPair.value = freshMap;
+    } else {
+      rootMap.items.push(new Pair(new Scalar(name), freshMap));
+    }
   };
   // Materialize all installer-managed sections upfront before editing any keys
   // so cross-section aliases/merges always read pre-edit state cleanly.
@@ -1646,26 +1895,31 @@ export function mergeBazarrConfig(
   const isNonEmptyString = (val: unknown): val is string =>
     typeof val === "string" && val.trim().length > 0;
   const isValidDynaconfNonEmptyString = (section: string, key: string): boolean => {
-    const res = resolveDynaconfStringScalar(outDoc, outDoc.getIn([section, key], true));
+    const res = resolveDynaconfStringScalar(outDoc, getSectionFieldNode(section, key));
     return res.kind === "string" && res.value.trim().length > 0;
   };
   // Bazarr+ validates Sonarr/Radarr ports as integers in 1..65535
   // (bazarr/app/config.py:1110, 1194).
   const isValidBazarrPort = (section: string, key: string): boolean => {
-    const port = parseBazarrNonNegativeIntNode(outDoc.getIn([section, key], true), outDoc);
+    const port = parseBazarrNonNegativeIntNode(getSectionFieldNode(section, key), outDoc);
     return port !== undefined && port >= 1n && port <= 65535n;
   };
   const getVal = (section: string, key: string): unknown => {
-    const resolved = resolveYamlNode(outDoc, outDoc.getIn([section, key], true));
-    return isScalar(resolved) ? resolved.value : outDoc.getIn([section, key]);
+    const raw = getSectionFieldNode(section, key);
+    const resolved = resolveYamlNode(outDoc, raw);
+    return isScalar(resolved) ? resolved.value : resolved;
   };
-  const hasKey = (section: string, key: string): boolean => outDoc.hasIn([section, key]);
+  const hasKey = (section: string, key: string): boolean => {
+    const secMap = getSectionMap(section);
+    return secMap !== undefined && findStringPair(secMap, key) !== undefined;
+  };
   const replaceScalarClean = (
-    path: string[],
+    path: [string, string],
     nextValue: unknown,
     preserveAnchorRef = false,
   ): void => {
-    const existing = outDoc.getIn(path, true);
+    const [section, key] = path;
+    const existing = getSectionFieldNode(section, key);
     const fresh = new Scalar(nextValue);
     if (isScalar(existing)) {
       if (existing.comment) fresh.comment = existing.comment;
@@ -1686,7 +1940,7 @@ export function mergeBazarrConfig(
       const removedAnchors = collectAnchoredNodes(existing);
       rescueAliasesToNodes(outDoc, removedAnchors, existing);
     }
-    outDoc.setIn(path, fresh);
+    setSectionFieldNode(section, key, fresh);
   };
 
   ensureSection("auth");
@@ -1696,15 +1950,16 @@ export function mergeBazarrConfig(
 
   // Preserve valid explicit auth.type ("form", "basic", or deliberate null).
   // Normalize missing or invalid values (e.g. "", "Form", "bogus", booleans,
-  // `!!bool false`, `!!int 1`) to a fresh "form" scalar so Bazarr+ does not
-  // reset invalid validators to None at boot. Refuse to downgrade an enabled
-  // auth mode to null against the actual document being merged.
+  // `!!bool false`, `!!int 1`, `!!binary form`) to a fresh "form" scalar so
+  // Bazarr+ does not reset invalid validators to None at boot. Refuse to
+  // downgrade an enabled auth mode to null against the actual document being
+  // merged.
   // Match Bazarr+'s _auth_identity() = (type, username, password) contract
   // (bazarr/app/config.py:882-894, 4486-4488, 5135-5154): advance
   // auth.session_generation whenever the effective login identity changes
   // (whether via credential sync, repairing an invalid auth.type, or filling
   // missing credentials).
-  const prevAuthType = resolveBazarrAuthTypeNode(outDoc, outDoc.getIn(["auth", "type"], true));
+  const prevAuthType = resolveBazarrAuthTypeNode(outDoc, getSectionFieldNode("auth", "type"));
   const prevAuthUsername = getVal("auth", "username");
   const prevAuthPassword = getVal("auth", "password");
   if (opts.authType === null && (prevAuthType === "form" || prevAuthType === "basic")) {
@@ -1721,7 +1976,7 @@ export function mergeBazarrConfig(
   } else if (!isValidAuthType) {
     replaceScalarClean(["auth", "type"], "form");
   }
-  const nextAuthType = resolveBazarrAuthTypeNode(outDoc, outDoc.getIn(["auth", "type"], true));
+  const nextAuthType = resolveBazarrAuthTypeNode(outDoc, getSectionFieldNode("auth", "type"));
   const authDisabled = nextAuthType === null;
   if (!authDisabled) {
     if (mergeOpts.syncCredentials || !isNonEmptyString(getVal("auth", "username"))) {
@@ -1737,7 +1992,7 @@ export function mergeBazarrConfig(
     prevAuthPassword !== getVal("auth", "password");
   if (loginChanged) {
     const prevGen =
-      parseBazarrNonNegativeIntNode(outDoc.getIn(["auth", "session_generation"], true), outDoc) ??
+      parseBazarrNonNegativeIntNode(getSectionFieldNode("auth", "session_generation"), outDoc) ??
       0n;
     const requestedGen =
       typeof opts.sessionGeneration === "bigint" && opts.sessionGeneration >= 0n
@@ -1762,7 +2017,7 @@ export function mergeBazarrConfig(
   ensureSection("general");
   const existingFlaskRes = resolveDynaconfStringScalar(
     outDoc,
-    outDoc.getIn(["general", "flask_secret_key"], true),
+    getSectionFieldNode("general", "flask_secret_key"),
   );
   if (existingFlaskRes.kind !== "string" || !isValidBazarrFlaskSecret(existingFlaskRes.value)) {
     replaceScalarClean(["general", "flask_secret_key"], opts.flaskSecretKey);
@@ -1798,7 +2053,7 @@ export function mergeBazarrConfig(
     }
   }
 
-  const quotedPaths: string[][] = [
+  const quotedPaths: Array<[string, string]> = [
     ["auth", "apikey"],
     ["auth", "username"],
     ["auth", "password"],
@@ -1807,14 +2062,14 @@ export function mergeBazarrConfig(
     ["sonarr", "apikey"],
     ["radarr", "apikey"],
   ];
-  for (const path of quotedPaths) {
-    const node = outDoc.getIn(path, true);
+  for (const [section, key] of quotedPaths) {
+    const node = getSectionFieldNode(section, key);
     if (isScalar(node) && typeof node.value === "string") {
       node.type = Scalar.QUOTE_DOUBLE;
     } else if (typeof node === "string") {
       const scalar = new Scalar(node);
       scalar.type = Scalar.QUOTE_DOUBLE;
-      outDoc.setIn(path, scalar);
+      setSectionFieldNode(section, key, scalar);
     }
   }
   visit(outDoc, {

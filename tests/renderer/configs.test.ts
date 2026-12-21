@@ -1006,9 +1006,13 @@ describe("bazarr config.yaml", () => {
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!pairs [one]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!pairs [{}]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!pairs\n    -\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!pairs\n    - # comment\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [one]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{}]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap\n    -\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{1: a}, {true: b}]\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{0: a}, {false: b}]\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!omap [{1: a}, {1.0: b}]\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool maybe\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool |\n    no\n",
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool |-\n    no \n",
@@ -1028,9 +1032,9 @@ describe("bazarr config.yaml", () => {
       ).toThrow();
     }
 
-    // Explicitly binary-tagged auth.type (`!!binary form`) is rejected by auth validation
-    // and auth readers (Dynaconf constructs bytes, not "form"), and repaired to plain
-    // `type: form` during mergeBazarrConfig.
+    // Explicitly binary-tagged auth.type (`!!binary form`) and binary-tagged mapping keys
+    // (`!!binary type: form`) are rejected by auth validation and auth readers (Dynaconf
+    // constructs bytes, not "form" / "type"), and repaired cleanly during mergeBazarrConfig.
     const binaryAuthTypeYaml = "auth:\n  type: !!binary form\n  apikey: abc\n";
     expect(validateBazarrAuthConfig(binaryAuthTypeYaml).ok).toBe(false);
     expect(readExistingBazarrAuthType(binaryAuthTypeYaml)).toBeUndefined();
@@ -1040,6 +1044,13 @@ describe("bazarr config.yaml", () => {
     expect(validateBazarrAuthConfig(repairedBinaryAuthType).ok).toBe(true);
     expect(readExistingBazarrAuthType(repairedBinaryAuthType)).toBe("form");
     expect(repairedBinaryAuthType).not.toContain("!!binary");
+
+    const binaryAuthKeyYaml = "auth:\n  !!binary type: form\n  apikey: abc\n";
+    expect(validateBazarrAuthConfig(binaryAuthKeyYaml).ok).toBe(false);
+    expect(readExistingBazarrAuthType(binaryAuthKeyYaml)).toBeUndefined();
+    expect(() =>
+      mergeBazarrConfig(binaryAuthKeyYaml, opts, { syncCredentials: true }),
+    ).toThrow(/non-string explicitly tagged key/i);
 
     // Explicitly string-tagged `!!str <<` keys are literal string keys, never YAML merge
     // instructions (both inside managed sections and at the root).
@@ -1075,8 +1086,12 @@ describe("bazarr config.yaml", () => {
       ['provider:\n  v: !!binary "YQ=="\n', "YQ=="],
       ["provider:\n  v: !!pairs [{a: 1}, {b: 2}]\n", "!!pairs"],
       ["provider:\n  v: !!pairs [{a: 1},]\n", "!!pairs"],
+      ["provider:\n  v: !!pairs [{1: a}, {true: b}]\n", "!!pairs"],
+      ["provider:\n  v: !!pairs\n    - a: 1\n    # trailing comment\n", "!!pairs"],
       ["provider:\n  v: !!omap [{a: 1}, {b: 2}]\n", "!!omap"],
       ["provider:\n  v: !!omap [{a: 1},]\n", "!!omap"],
+      ['provider:\n  v: !!omap [{1: a}, {"1": b}]\n', "!!omap"],
+      ["provider:\n  v: !!omap\n    - a: 1\n    # trailing comment\n", "!!omap"],
     ] as const) {
       const validTagYaml = `auth:\n  type: form\n  apikey: abc\n${snippet}`;
       expect(validateBazarrAuthConfig(validTagYaml).ok).toBe(true);

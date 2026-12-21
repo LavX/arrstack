@@ -2656,14 +2656,55 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         expect(readAdminCredentials(midFailDir)?.password).toBe("BrandNewPass888!");
         expect(readState(midFailDir)?.bazarr_restart_pending).toBe(true);
 
-        // Case G: Recreating a missing/empty config.yaml over an existing Bazarr DB while reusing
-        // state.secrets.bazarr_flask_secret sets session_generation > 0 (never 0) so revoked cookies
-        // cannot be revived, and invalid admin usernames are rejected upfront.
+        // Case F2: Missing state.json with an existing Bazarr config.yaml + Step 8 failure ->
+        // resumable state.json with bazarr_restart_pending: true AND admin.txt are BOTH persisted
+        // before Step 8 fails.
+        const missingStateMidFailDir = mkdtempSync(join(tmpdir(), "arrstack-missing-state-mid-"));
+        const missingStateMidFailStorage = mkdtempSync(join(tmpdir(), "arrstack-missing-state-data-"));
+        dirsToClean.push(missingStateMidFailDir, missingStateMidFailStorage);
+        const msmCfgDir = join(missingStateMidFailDir, "config", "bazarr", "config");
+        mkdirSync(msmCfgDir, { recursive: true });
+        writeFileSync(
+          join(msmCfgDir, "config.yaml"),
+          "auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  apikey: msm-key\n  session_generation: 2\ngeneral:\n  flask_secret_key: plain-flask\n",
+        );
+        await expect(
+          runInstall(
+            {
+              ...baseState,
+              install_dir: missingStateMidFailDir,
+              storage_root: missingStateMidFailStorage,
+              services_enabled: ["bazarr"],
+            },
+            "MissingStatePass777!",
+            () => {},
+            {
+              getHostIpFn: async () => {
+                throw new Error("simulated Step 8 failure with missing state.json");
+              },
+              waitForHealthFn: async () => {},
+              execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+            },
+          ),
+        ).rejects.toThrow(/simulated Step 8 failure with missing state\.json/);
+        expect(readAdminCredentials(missingStateMidFailDir)?.password).toBe("MissingStatePass777!");
+        expect(readState(missingStateMidFailDir)?.bazarr_restart_pending).toBe(true);
+
+        // Case G: Recreating missing/empty config.yaml over an existing Bazarr DB advances
+        // auth.session_generation strictly monotonically via the durable bazarr_session_generation
+        // high-water mark even across repeated recoveries and backwards clock steps.
         const recreateDbDir = mkdtempSync(join(tmpdir(), "arrstack-recreate-db-gen-"));
         const recreateDbStorage = mkdtempSync(join(tmpdir(), "arrstack-recreate-db-data-"));
         dirsToClean.push(recreateDbDir, recreateDbStorage);
         mkdirSync(join(recreateDbDir, "config", "bazarr", "db"), { recursive: true });
         writeFileSync(join(recreateDbDir, "config", "bazarr", "db", "bazarr.db"), "sqlite-marker");
+        const okInstallExec = async (cmd: string | string[]) => {
+          const argv = Array.isArray(cmd) ? cmd : [cmd];
+          if (argv.includes("config") && argv.includes("--format")) {
+            return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+          }
+          return { ok: true, code: 0, stdout: "", stderr: "" };
+        };
         await runInstall(
           {
             ...baseState,
@@ -2682,35 +2723,151 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
             legacyConfirmTimeoutMs: 20,
             legacyConfirmIntervalMs: 5,
             bazarrPingWaitMs: 20,
-            execFn: async (cmd) => {
-              const argv = Array.isArray(cmd) ? cmd : [cmd];
-              if (argv.includes("config") && argv.includes("--format")) {
-                return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
-              }
-              return { ok: true, code: 0, stdout: "", stderr: "" };
-            },
+            execFn: okInstallExec,
           },
         );
-        const recreatedCfg = readFileSync(
+        const recreatedCfg1 = readFileSync(
           join(recreateDbDir, "config", "bazarr", "config", "config.yaml"),
           "utf-8",
         );
-        const genMatch = recreatedCfg.match(/session_generation:\s*(\d+)/);
-        expect(genMatch).not.toBeNull();
-        expect(Number(genMatch![1])).toBeGreaterThan(0);
+        const gen1 = Number(recreatedCfg1.match(/session_generation:\s*(\d+)/)![1]);
+        expect(gen1).toBeGreaterThan(0);
+        expect(readState(recreateDbDir)?.bazarr_session_generation).toBe(gen1);
+
+        // Delete config.yaml and recover again with the system clock stepped BACKWARDS by 1 hour:
+        // session_generation MUST still advance strictly past gen1.
+        rmSync(join(recreateDbDir, "config", "bazarr", "config", "config.yaml"));
+        await runInstall(readState(recreateDbDir)!, "AdminPass123!", () => {}, {
+          now: () => Date.parse("2026-12-21T00:00:00.000Z"),
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: okInstallExec,
+        });
+        const recreatedCfg2 = readFileSync(
+          join(recreateDbDir, "config", "bazarr", "config", "config.yaml"),
+          "utf-8",
+        );
+        const gen2 = Number(recreatedCfg2.match(/session_generation:\s*(\d+)/)![1]);
+        expect(gen2).toBeGreaterThan(gen1);
+        expect(readState(recreateDbDir)?.bazarr_session_generation).toBe(gen2);
+
+        // Case H: Legacy schema-v1 state with non-ASCII/space username ("John Doe") remains
+        // readable via readState and reconfigurable unchanged, while a NEW invalid username fails.
+        const legacyUserDir = mkdtempSync(join(tmpdir(), "arrstack-legacy-user-"));
+        const legacyUserStorage = mkdtempSync(join(tmpdir(), "arrstack-legacy-user-data-"));
+        dirsToClean.push(legacyUserDir, legacyUserStorage);
+        writeState(legacyUserDir, {
+          ...baseState,
+          install_dir: legacyUserDir,
+          storage_root: legacyUserStorage,
+          admin: { username: "John Doe" },
+          services_enabled: ["flaresolverr"],
+        });
+        const loadedLegacyUser = readState(legacyUserDir);
+        expect(loadedLegacyUser?.admin.username).toBe("John Doe");
+        await runInstall(loadedLegacyUser!, "AdminPass123!", () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          execFn: okInstallExec,
+        });
+        expect(readState(legacyUserDir)?.admin.username).toBe("John Doe");
 
         await expect(
           runInstall(
             {
-              ...baseState,
-              install_dir: recreateDbDir,
-              storage_root: recreateDbStorage,
+              ...loadedLegacyUser!,
               admin: { username: "bad user=name" },
             },
             "AdminPass123!",
             () => {},
           ),
         ).rejects.toThrow(/Invalid admin username/i);
+
+        // Case I: If a running Bazarr+ overwrites config.yaml with stale credentials during
+        // `pull`/`up`, Step 10 re-applies our credentials right before `restart bazarr` and
+        // verifies config.yaml matches after restart (failing if overwritten during restart).
+        const clobberDir = mkdtempSync(join(tmpdir(), "arrstack-bg-clobber-"));
+        const clobberStorage = mkdtempSync(join(tmpdir(), "arrstack-bg-clobber-data-"));
+        dirsToClean.push(clobberDir, clobberStorage);
+        const clobberCfgDir = join(clobberDir, "config", "bazarr", "config");
+        mkdirSync(clobberCfgDir, { recursive: true });
+        const clobberCfgPath = join(clobberCfgDir, "config.yaml");
+        const staleYaml =
+          'auth:\n  type: form\n  username: "admin"\n  password: "pbkdf2:stale:oldhash"\n  apikey: "clobber-key"\n  session_generation: 1\ngeneral:\n  flask_secret_key: "plain-flask"\n';
+        writeFileSync(clobberCfgPath, staleYaml);
+        const clobberState: State = {
+          ...baseState,
+          install_dir: clobberDir,
+          storage_root: clobberStorage,
+          services_enabled: ["bazarr"],
+          api_keys: { bazarr: "clobber-key" },
+          install_completed_at: "2026-12-19T00:00:00.000Z",
+        };
+        writeState(clobberDir, clobberState);
+        let passwordSeenAtRestart = "";
+        await runInstall(clobberState, "FreshRotatedPass456!", () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: async (cmd) => {
+            const argv = Array.isArray(cmd) ? cmd : [cmd];
+            if (argv.includes("config") && argv.includes("--format")) {
+              return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+            }
+            if (argv.includes("pull")) {
+              // Simulate background Bazarr+ flush clobbering Step 7's config.yaml!
+              writeFileSync(clobberCfgPath, staleYaml);
+            }
+            if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+              return { ok: true, code: 0, stdout: "bz-old-cid\n", stderr: "" };
+            }
+            if (argv.includes("inspect") && argv.includes("bz-old-cid")) {
+              return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
+            }
+            if (argv.includes("restart") && argv.includes("bazarr")) {
+              passwordSeenAtRestart = readFileSync(clobberCfgPath, "utf-8");
+            }
+            return { ok: true, code: 0, stdout: "", stderr: "" };
+          },
+        });
+        expect(passwordSeenAtRestart).not.toContain("pbkdf2:stale:oldhash");
+        expect(readState(clobberDir)?.bazarr_restart_pending).toBeUndefined();
+
+        // If Bazarr+ clobbers config.yaml DURING the restart itself, install MUST fail
+        // and keep bazarr_restart_pending: true.
+        writeFileSync(clobberCfgPath, staleYaml);
+        await expect(
+          runInstall(readState(clobberDir)!, "AnotherPass789!", () => {}, {
+            getHostIpFn: async () => "127.0.0.1",
+            waitForHealthFn: async () => {},
+            legacyConfirmTimeoutMs: 20,
+            legacyConfirmIntervalMs: 5,
+            bazarrPingWaitMs: 20,
+            execFn: async (cmd) => {
+              const argv = Array.isArray(cmd) ? cmd : [cmd];
+              if (argv.includes("config") && argv.includes("--format")) {
+                return { ok: true, code: 0, stdout: JSON.stringify({ name: "arrstack" }), stderr: "" };
+              }
+              if (argv.includes("ps") && argv.includes("-q") && argv.includes("bazarr")) {
+                return { ok: true, code: 0, stdout: "bz-old-cid\n", stderr: "" };
+              }
+              if (argv.includes("inspect") && argv.includes("bz-old-cid")) {
+                return { ok: true, code: 0, stdout: "2020-01-01T00:00:00.000Z\n", stderr: "" };
+              }
+              if (argv.includes("restart") && argv.includes("bazarr")) {
+                // Simulate shutdown flush overwriting config.yaml with stale password hash!
+                writeFileSync(clobberCfgPath, staleYaml);
+              }
+              return { ok: true, code: 0, stdout: "", stderr: "" };
+            },
+          }),
+        ).rejects.toThrow(/overwritten during restart/i);
+        expect(readState(clobberDir)?.bazarr_restart_pending).toBe(true);
       } finally {
         globalThis.fetch = origFetch;
       }

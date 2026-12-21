@@ -1,7 +1,7 @@
 /** @jsxImportSource react */
 import React, { useState } from "react";
 import { Box, Text, useInput } from "ink";
-import type { State } from "../../state/schema.js";
+import { ADMIN_USERNAME_RE, type State } from "../../state/schema.js";
 import { HEADER, colors } from "../shared/theme.js";
 import { useWizardState } from "./useWizardState.js";
 import { StorageField } from "./StorageField.js";
@@ -79,6 +79,7 @@ export function Form({ initial, installDir, isReconfigure, onSubmit, onCancel }:
 
   const [activeSectionIndex, setActiveSectionIndex] = useState(0);
   const [activeFieldIndex, setActiveFieldIndex] = useState(0);
+  const [validationError, setValidationError] = useState<string | null>(null);
 
   function maxField(section: number) {
     return (
@@ -222,7 +223,20 @@ export function Form({ initial, installDir, isReconfigure, onSubmit, onCancel }:
     // Enter on buttons
     if (key.return) {
       if (activeSectionIndex === SEC_FOOTER && activeFieldIndex === 0) {
-        onSubmit(ws.toState(), ws.adminPassword);
+        const nextState = ws.toState();
+        // Allow an existing legacy username unchanged on reconfigure, while
+        // validating newly entered usernames against ADMIN_USERNAME_RE.
+        if (
+          nextState.admin.username !== initial?.admin?.username &&
+          !ADMIN_USERNAME_RE.test(nextState.admin.username)
+        ) {
+          setValidationError(
+            "Admin username must be 1-64 characters using letters, digits, ., _, @, or -",
+          );
+          return;
+        }
+        setValidationError(null);
+        onSubmit(nextState, ws.adminPassword);
         return;
       }
       if (activeSectionIndex === SEC_FOOTER && activeFieldIndex === 1) {
@@ -449,6 +463,8 @@ export function Form({ initial, installDir, isReconfigure, onSubmit, onCancel }:
 
       {/* Separator */}
       <Text color={colors.muted}>{"─".repeat(58)}</Text>
+
+      {validationError && <Text color="red">{validationError}</Text>}
 
       {/* Footer with actions and keybindings */}
       <Box justifyContent="space-between">

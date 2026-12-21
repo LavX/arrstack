@@ -1,5 +1,5 @@
 import { createDecipheriv, createHash, createHmac, timingSafeEqual } from "node:crypto";
-import YAML, { Scalar, isScalar, visit } from "yaml";
+import YAML, { Scalar, isMap, isScalar, visit } from "yaml";
 import { renderFile } from "./engine.js";
 
 export interface BazarrConfigOptions {
@@ -106,11 +106,12 @@ function escapeYamlUnsafeControls(text: string): string {
   );
 }
 
-// Always emit a double-quoted YAML 1.1 / 1.2 string scalar, escaping DEL, C1,
-// line separators, and noncharacters as \uXXXX. Bazarr+ loads config.yaml with
-// Dynaconf 3.2.13 (ruamel safe_load, YAML 1.1), which would otherwise resolve
-// unquoted dates (2026-12-21), timestamps, underscore ints (1_000), binary ints
-// (0b101), or merge keys (=) into non-strings or raise ReaderError/ConstructorError.
+// Always emit a double-quoted YAML string scalar, escaping DEL, C1, line
+// separators, and noncharacters as \uXXXX. Bazarr+ loads config.yaml with
+// Dynaconf 3.2.13 (vendored ruamel safe_load: YAML 1.2 plus extra implicit
+// resolvers for dates/timestamps, `_` digit separators, `0b` binary ints, and
+// `=`), which would otherwise misparse unquoted scalars or raise ReaderError /
+// ConstructorError.
 export function formatYamlStringScalar(value: string): string {
   return escapeYamlUnsafeControls(JSON.stringify(value));
 }
@@ -184,12 +185,6 @@ export function validateBazarrAuthConfig(
     };
   }
   return { ok: true };
-}
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return value && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : {};
 }
 
 // Read auth.apikey from an existing Bazarr+ config.yaml. Supports both
@@ -266,8 +261,52 @@ export function readExistingBazarrFlaskSecret(existingYaml: string): string | un
   }
 }
 
-// Merge installer-owned wiring keys into an existing Bazarr+ config.yaml
-// without clobbering Bazarr+-managed secrets or user customizations.
+export function readExistingBazarrSessionGeneration(existingYaml: string): number | undefined {
+  try {
+    const parsed = YAML.parse(existingYaml) as {
+      auth?: { session_generation?: unknown };
+    } | null;
+    const rawGen = parsed?.auth?.session_generation;
+    return typeof rawGen === "number" && Number.isInteger(rawGen) && rawGen >= 0
+      ? rawGen
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Verify whether `existingYaml` matches `expectedHash` for `auth.password`
+// (supporting both plaintext PBKDF2 hashes and Bazarr+ 2.8+ Fernet-encrypted
+// values when general.secrets_encryption_key is present). Returns true when
+// authentication is deliberately disabled (`auth.type === null`).
+export function bazarrConfigMatchesPasswordHash(
+  existingYaml: string,
+  expectedHash: string,
+): boolean {
+  try {
+    const parsed = YAML.parse(existingYaml) as {
+      auth?: { type?: unknown; password?: unknown };
+      general?: { secrets_encryption_key?: unknown };
+    } | null;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+    if (parsed.auth?.type === null) return true;
+    const rawPw = parsed.auth?.password;
+    if (typeof rawPw !== "string") return false;
+    if (!isEncryptedBazarrSecret(rawPw)) {
+      return rawPw === expectedHash;
+    }
+    const masterKey = parsed.general?.secrets_encryption_key;
+    if (typeof masterKey !== "string" || !masterKey.trim()) return false;
+    return decryptBazarrFernetSecret(rawPw, masterKey) === expectedHash;
+  } catch {
+    return false;
+  }
+}
+
+// Merge installer-owned wiring keys into an existing Bazarr+ config.yaml using
+// AST-preserving YAML.parseDocument edits so untouched user/provider values
+// keep their exact original quoting, comments, and float formatting (e.g.
+// `openrouter_temperature: 1.0`, quoted `'2026-12-21'`, `'1_000'`, `'='`).
 // Preserves general.secrets_encryption_key, explicit auth.type: null (disabled
 // authentication), provider credentials, enabled_providers, and custom
 // general.trusted_proxy.
@@ -276,84 +315,100 @@ export function mergeBazarrConfig(
   opts: BazarrConfigOptions,
   mergeOpts: MergeBazarrConfigOptions = {},
 ): string {
-  const parsed = YAML.parse(existingYaml);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  const outDoc = YAML.parseDocument(existingYaml);
+  if (outDoc.errors.length > 0 || !isMap(outDoc.contents)) {
     throw new Error("existing Bazarr config.yaml is not a YAML mapping");
   }
-  const doc = parsed as Record<string, unknown>;
 
-  const auth = asRecord(doc.auth);
-  if (mergeOpts.forceApiKey || !auth.apikey) {
-    auth.apikey = opts.bazarrApiKey;
+  const ensureSection = (name: string): void => {
+    const existing = outDoc.get(name, true);
+    if (!isMap(existing)) {
+      outDoc.set(name, outDoc.createNode({}));
+    }
+  };
+  const getVal = (section: string, key: string): unknown => outDoc.getIn([section, key]);
+  const hasKey = (section: string, key: string): boolean => outDoc.hasIn([section, key]);
+
+  ensureSection("auth");
+  if (mergeOpts.forceApiKey || !getVal("auth", "apikey")) {
+    outDoc.setIn(["auth", "apikey"], opts.bazarrApiKey);
   }
   // Preserve valid explicit auth.type ("form", "basic", or deliberate null).
   // Normalize missing or invalid values (e.g. "", "Form", "bogus", booleans)
   // to "form" so Bazarr+ does not reset invalid validators to None at boot.
   // Match Bazarr+'s _auth_identity() = (type, username, password) contract
-  // (bazarr/app/config.py:882-894, 4486-4488, 5135-5154): whenever login
-  // identity changes, advance auth.session_generation so previously signed
-  // Flask session cookies are revoked on reload. Note: reconfigure passes
-  // syncCredentials: true with a freshly salted PBKDF2 hash, which advances
-  // session_generation (matching re-saving a password in Bazarr+); callers with
-  // syncCredentials: false or auth.type: null leave session_generation unchanged.
-  const prevAuthType = auth.type;
-  const prevAuthUsername = auth.username;
-  const prevAuthPassword = auth.password;
+  // (bazarr/app/config.py:882-894, 4486-4488, 5135-5154): advance
+  // auth.session_generation whenever the effective login identity changes
+  // (whether via credential sync, repairing an invalid auth.type, or filling
+  // missing credentials).
+  const prevAuthType = getVal("auth", "type");
+  const prevAuthUsername = getVal("auth", "username");
+  const prevAuthPassword = getVal("auth", "password");
   const isValidAuthType =
-    auth.type === "form" || auth.type === "basic" || auth.type === null;
+    prevAuthType === "form" || prevAuthType === "basic" || prevAuthType === null;
   if (!isValidAuthType) {
-    auth.type = "form";
+    outDoc.setIn(["auth", "type"], "form");
   }
-  const authDisabled = auth.type === null;
+  const nextAuthType = getVal("auth", "type");
+  const authDisabled = nextAuthType === null;
   if (!authDisabled) {
-    if (mergeOpts.syncCredentials || !auth.username) {
-      auth.username = opts.username;
+    if (mergeOpts.syncCredentials || !getVal("auth", "username")) {
+      outDoc.setIn(["auth", "username"], opts.username);
     }
-    if (mergeOpts.syncCredentials || !auth.password) {
-      auth.password = opts.passwordHash;
+    if (mergeOpts.syncCredentials || !getVal("auth", "password")) {
+      outDoc.setIn(["auth", "password"], opts.passwordHash);
     }
   }
   const loginChanged =
-    prevAuthType !== auth.type ||
-    prevAuthUsername !== auth.username ||
-    prevAuthPassword !== auth.password;
+    prevAuthType !== getVal("auth", "type") ||
+    prevAuthUsername !== getVal("auth", "username") ||
+    prevAuthPassword !== getVal("auth", "password");
   if (loginChanged) {
-    const rawGen = auth.session_generation;
+    const rawGen = getVal("auth", "session_generation");
     const prevGen =
       typeof rawGen === "number" && Number.isInteger(rawGen) && rawGen >= 0
         ? rawGen
         : 0;
-    auth.session_generation = prevGen + 1;
+    const minNext =
+      typeof opts.sessionGeneration === "number" &&
+      Number.isInteger(opts.sessionGeneration) &&
+      opts.sessionGeneration > prevGen
+        ? opts.sessionGeneration
+        : prevGen + 1;
+    outDoc.setIn(["auth", "session_generation"], minNext);
   }
-  doc.auth = auth;
 
-  const general = asRecord(doc.general);
-  if (!isValidBazarrFlaskSecret(general.flask_secret_key)) {
-    general.flask_secret_key = opts.flaskSecretKey;
+  ensureSection("general");
+  if (!isValidBazarrFlaskSecret(getVal("general", "flask_secret_key"))) {
+    outDoc.setIn(["general", "flask_secret_key"], opts.flaskSecretKey);
   }
-  if (general.setup_complete === undefined) general.setup_complete = true;
-  if (general.trusted_proxy === undefined) general.trusted_proxy = "127.0.0.1";
-  doc.general = general;
+  if (!hasKey("general", "setup_complete") || getVal("general", "setup_complete") === undefined) {
+    outDoc.setIn(["general", "setup_complete"], true);
+  }
+  if (!hasKey("general", "trusted_proxy") || getVal("general", "trusted_proxy") === undefined) {
+    outDoc.setIn(["general", "trusted_proxy"], "127.0.0.1");
+  }
 
   if (opts.sonarrApiKey) {
-    const sonarr = asRecord(doc.sonarr);
-    if (!sonarr.apikey) sonarr.apikey = opts.sonarrApiKey;
-    if (!sonarr.ip) sonarr.ip = "sonarr";
-    if (!sonarr.port) sonarr.port = 8989;
-    doc.sonarr = sonarr;
-    if (general.use_sonarr === undefined) general.use_sonarr = true;
+    ensureSection("sonarr");
+    if (!getVal("sonarr", "apikey")) outDoc.setIn(["sonarr", "apikey"], opts.sonarrApiKey);
+    if (!getVal("sonarr", "ip")) outDoc.setIn(["sonarr", "ip"], "sonarr");
+    if (!getVal("sonarr", "port")) outDoc.setIn(["sonarr", "port"], 8989);
+    if (!hasKey("general", "use_sonarr") || getVal("general", "use_sonarr") === undefined) {
+      outDoc.setIn(["general", "use_sonarr"], true);
+    }
   }
 
   if (opts.radarrApiKey) {
-    const radarr = asRecord(doc.radarr);
-    if (!radarr.apikey) radarr.apikey = opts.radarrApiKey;
-    if (!radarr.ip) radarr.ip = "radarr";
-    if (!radarr.port) radarr.port = 7878;
-    doc.radarr = radarr;
-    if (general.use_radarr === undefined) general.use_radarr = true;
+    ensureSection("radarr");
+    if (!getVal("radarr", "apikey")) outDoc.setIn(["radarr", "apikey"], opts.radarrApiKey);
+    if (!getVal("radarr", "ip")) outDoc.setIn(["radarr", "ip"], "radarr");
+    if (!getVal("radarr", "port")) outDoc.setIn(["radarr", "port"], 7878);
+    if (!hasKey("general", "use_radarr") || getVal("general", "use_radarr") === undefined) {
+      outDoc.setIn(["general", "use_radarr"], true);
+    }
   }
 
-  const outDoc = new YAML.Document(doc);
   const quotedPaths: string[][] = [
     ["auth", "apikey"],
     ["auth", "username"],
@@ -367,6 +422,10 @@ export function mergeBazarrConfig(
     const node = outDoc.getIn(path, true);
     if (isScalar(node) && typeof node.value === "string") {
       node.type = Scalar.QUOTE_DOUBLE;
+    } else if (typeof node === "string") {
+      const scalar = new Scalar(node);
+      scalar.type = Scalar.QUOTE_DOUBLE;
+      outDoc.setIn(path, scalar);
     }
   }
   visit(outDoc, {

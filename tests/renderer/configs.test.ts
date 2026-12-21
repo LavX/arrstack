@@ -115,7 +115,7 @@ describe("bazarr config.yaml", () => {
     expect(merged).toContain('secrets_encryption_key: "fernet-master-key-xyz"');
     expect(merged).toContain('apikey: "existing-bazarr-key"');
     expect(merged).toContain('flask_secret_key: "existing-flask"');
-    expect(merged).toContain("trusted_proxy: 127.0.0.1,172.18.0.2");
+    expect(merged).toContain("trusted_proxy: '127.0.0.1,172.18.0.2'");
     expect(merged).toContain("my-os-user");
     expect(merged).toContain("my-os-password");
     // Missing radarr block is filled in cleanly without clobbering existing settings.
@@ -273,7 +273,7 @@ describe("bazarr config.yaml", () => {
         syncCredentials: true,
       });
       expect(validateBazarrAuthConfig(mergedInvalid).ok).toBe(true);
-      expect(mergedInvalid).toContain("type: form");
+      expect(YAML.parse(mergedInvalid).auth.type).toBe("form");
       expect(mergedInvalid).toContain('username: "admin"');
       expect(mergedInvalid).toContain('password: "pbkdf2:deadbeef:cafef00d"');
     }
@@ -317,9 +317,11 @@ describe("bazarr config.yaml", () => {
     );
     expect(unchangedNullAuth).toContain("session_generation: 2");
 
-    // Fresh renderBazarrConfig AND mergeBazarrConfig double-quote and escape all YAML 1.1
-    // (ruamel / Dynaconf) tricky scalars: dates, timestamps, underscore ints, binary ints,
+    // Fresh renderBazarrConfig AND mergeBazarrConfig double-quote and escape all
+    // ruamel/Dynaconf tricky scalars: dates, timestamps, underscore ints, binary ints,
     // merge key `=`, DEL/C1 control chars, spaces, digits, `#`, `: `, and newlines.
+    const pyProbe = spawnSync("python3", ["-c", "import yaml"], { encoding: "utf-8" });
+    const hasPyYaml = pyProbe.status === 0;
     const trickyValues = [
       "2026-12-21",
       "2025-01-01T10:00:00Z",
@@ -364,18 +366,72 @@ describe("bazarr config.yaml", () => {
       expect(parsedMerged.sonarr.apikey).toBe(tricky);
       expect(parsedMerged.radarr.apikey).toBe(tricky);
 
-      // Cross-check with Python YAML 1.1 safe_load (same scalar resolver family as ruamel/Dynaconf)
-      const pyCheck = spawnSync(
+      if (tricky === "2026-12-21") {
+        expect(rendered).toContain('username: "2026-12-21"');
+        expect(merged).toContain('username: "2026-12-21"');
+      }
+
+      // Enforceable Python YAML safe_load check on BOTH fresh and merged output when PyYAML is present.
+      if (hasPyYaml) {
+        for (const docText of [rendered, merged]) {
+          const pyCheck = spawnSync(
+            "python3",
+            [
+              "-c",
+              "import sys, yaml, json; d = yaml.safe_load(sys.stdin.read()); assert isinstance(d['auth']['username'], str) and isinstance(d['general']['flask_secret_key'], str); print(json.dumps([d['auth']['username'], d['general']['flask_secret_key']]))",
+            ],
+            { input: docText, encoding: "utf-8" },
+          );
+          expect(pyCheck.status, pyCheck.stderr).toBe(0);
+          expect(JSON.parse(pyCheck.stdout.trim())).toEqual([tricky, tricky]);
+        }
+      }
+    }
+
+    // AST-preserving merge keeps untouched non-credential floats (1.0) and quoted strings
+    // ('2026-12-21', '1_000', '=', "yes") intact without clobbering their types or formatting.
+    const preserveInput = [
+      "auth:",
+      '  apikey: "existing-key"',
+      "  type: form",
+      '  username: "admin"',
+      '  password: "pbkdf2:old:hash"',
+      "general:",
+      '  flask_secret_key: "keep-flask"',
+      "translator:",
+      "  openrouter_temperature: 1.0",
+      "opensubtitles:",
+      '  username: "yes"',
+      "custom:",
+      "  date_str: '2026-12-21'",
+      "  num_str: '1_000'",
+      "  eq_str: '='",
+      "",
+    ].join("\n");
+    const preservedMerged = mergeBazarrConfig(preserveInput, opts, { syncCredentials: true });
+    expect(preservedMerged).toContain("openrouter_temperature: 1.0");
+    expect(preservedMerged).toContain("date_str: '2026-12-21'");
+    expect(preservedMerged).toContain("num_str: '1_000'");
+    expect(preservedMerged).toContain("eq_str: '='");
+    expect(preservedMerged).toContain('username: "yes"');
+    if (hasPyYaml) {
+      const pyPreserve = spawnSync(
         "python3",
         [
           "-c",
-          "import sys, yaml, json; d = yaml.safe_load(sys.stdin.read()); assert isinstance(d['auth']['username'], str) and isinstance(d['general']['flask_secret_key'], str); print(json.dumps([d['auth']['username'], d['general']['flask_secret_key']]))",
+          [
+            "import sys, yaml",
+            "d = yaml.safe_load(sys.stdin.read())",
+            "assert type(d['translator']['openrouter_temperature']) is float and d['translator']['openrouter_temperature'] == 1.0",
+            "assert type(d['opensubtitles']['username']) is str and d['opensubtitles']['username'] == 'yes'",
+            "assert type(d['custom']['date_str']) is str and d['custom']['date_str'] == '2026-12-21'",
+            "assert type(d['custom']['num_str']) is str and d['custom']['num_str'] == '1_000'",
+            "assert type(d['custom']['eq_str']) is str and d['custom']['eq_str'] == '='",
+          ].join("\n"),
         ],
-        { input: merged, encoding: "utf-8" },
+        { input: preservedMerged, encoding: "utf-8" },
       );
-      if (pyCheck.status === 0) {
-        expect(JSON.parse(pyCheck.stdout.trim())).toEqual([tricky, tricky]);
-      }
+      expect(pyPreserve.status, pyPreserve.stderr).toBe(0);
     }
 
     // validateBazarrAuthConfig requires a YAML mapping with explicit form, basic, or null auth.type.

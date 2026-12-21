@@ -23,12 +23,10 @@ export const StateSchema = z.object({
   storage_root: z.string(),
   extra_paths: z.array(z.string()).default([]),
   admin: z.object({
-    username: z
-      .string()
-      .regex(
-        ADMIN_USERNAME_RE,
-        "Admin username must be 1-64 characters using letters, digits, ., _, @, or -",
-      ),
+    // Keep schema_version 1 deserialization permissive so legacy installs with
+    // spaces or non-ASCII usernames remain readable by update/doctor/uninstall.
+    // New usernames are validated against ADMIN_USERNAME_RE on install/wizard submit.
+    username: z.string().min(1),
   }),
   services_enabled: z.array(z.string()),
   gpu: z.object({
@@ -132,6 +130,10 @@ export const StateSchema = z.object({
   // config.yaml credentials and cleared only after restart or recreation succeeds,
   // so neither a resumed install nor a subsequent update can leave stale auth active.
   bazarr_restart_pending: z.boolean().optional(),
+  // Durable high-water mark for Bazarr+ auth.session_generation so recreating a
+  // missing/empty config.yaml over an existing install strictly advances past
+  // every previously issued generation even across clock rollbacks or retries.
+  bazarr_session_generation: z.number().int().nonnegative().optional(),
   last_updated_at: z.string().datetime().optional(),
 });
 

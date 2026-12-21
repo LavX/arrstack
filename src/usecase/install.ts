@@ -31,10 +31,12 @@ import { renderServarrConfig } from "../renderer/servarr-config.js";
 import {
   renderBazarrConfig,
   mergeBazarrConfig,
+  bazarrConfigMatchesPasswordHash,
   isEmptyBazarrYaml,
   isValidBazarrFlaskSecret,
   readExistingBazarrApiKey,
   readExistingBazarrFlaskSecret,
+  readExistingBazarrSessionGeneration,
   hasEncryptedBazarrApiKey,
   validateBazarrAuthConfig,
   type BazarrConfigOptions,
@@ -399,11 +401,6 @@ export async function runInstall(
   if (installDirErr) {
     throw new Error(`Invalid install directory: ${installDirErr}`);
   }
-  if (!ADMIN_USERNAME_RE.test(state.admin.username)) {
-    throw new Error(
-      "Invalid admin username: must be 1-64 characters using letters, digits, ., _, @, or -",
-    );
-  }
   const mediaPaths = [state.storage_root, ...(state.extra_paths ?? [])];
   const relativeMediaErr = validateAbsoluteMediaPaths(mediaPaths);
   if (relativeMediaErr) {
@@ -439,12 +436,24 @@ export async function runInstall(
   // historical migration/completion fields, recover them from existing
   // state.json without aborting on corrupt or unreadable files.
   let diskState: State | null = null;
+  let diskStateUnreadable = false;
   try {
     diskState = readState(installDir);
   } catch (err) {
+    diskStateUnreadable = true;
     log.warn(
       "state-read",
       `could not read existing state.json before install: ${(err as Error).message}`,
+    );
+  }
+  // Enforce ADMIN_USERNAME_RE on newly submitted usernames while allowing
+  // legacy installs to keep their existing persisted username unchanged.
+  if (
+    state.admin.username !== diskState?.admin.username &&
+    !ADMIN_USERNAME_RE.test(state.admin.username)
+  ) {
+    throw new Error(
+      "Invalid admin username: must be 1-64 characters using letters, digits, ., _, @, or -",
     );
   }
   const effectiveState: State = {
@@ -670,6 +679,12 @@ export async function runInstall(
   // recreations still force-recreate caddy on the next run to mount the new inode).
   let caddyRecreatePending = Boolean(state.caddy_recreate_pending ?? diskState?.caddy_recreate_pending);
   let bazarrRestartPending = Boolean(state.bazarr_restart_pending ?? diskState?.bazarr_restart_pending);
+  let bazarrSessionGen = Math.max(
+    state.bazarr_session_generation ?? 0,
+    diskState?.bazarr_session_generation ?? 0,
+  );
+  let lastBazarrWriteOpts: BazarrConfigOptions | null = null;
+  let lastBazarrMergeOpts: MergeBazarrConfigOptions | null = null;
   await runStep("Render Caddyfile", onStep, log, async () => {
     const caddyfilePath = join(installDir, "Caddyfile");
     const prevCaddyfile = readRegularFileNoFollow(installDir, caddyfilePath);
@@ -859,46 +874,80 @@ export async function runInstall(
         uid: state.puid,
         gid: state.pgid,
       });
+      if (existingBazarrYaml !== undefined) {
+        const diskGen = readExistingBazarrSessionGeneration(existingBazarrYaml);
+        if (diskGen !== undefined && diskGen > bazarrSessionGen) {
+          bazarrSessionGen = diskGen;
+        }
+      }
       const existingBazarrLikelyRunning =
         existingBazarrYaml !== undefined ||
         hadExistingBazarrDb ||
         Boolean(diskState?.install_completed_at);
       if (existingBazarrLikelyRunning && !bazarrRestartPending) {
         bazarrRestartPending = true;
-        if (diskState !== null) {
+        if (!diskStateUnreadable) {
+          const freshBazarrHistory =
+            diskState === null &&
+            !hadExplicitProviderHistory &&
+            !hadExistingBazarrDb &&
+            !effectiveState.install_completed_at;
+          const baseForRestartPending = diskState ?? {
+            ...effectiveState,
+            ...(freshBazarrHistory ? { bazarr_providers_provisioned: [] } : {}),
+            api_keys: apiKeys,
+            secrets,
+          };
           writeState(installDir, {
-            ...diskState,
+            ...baseForRestartPending,
             ...(caddyRecreatePending ? { caddy_recreate_pending: true } : {}),
+            ...(bazarrSessionGen > 0 ? { bazarr_session_generation: bazarrSessionGen } : {}),
             install_started_at: installStartedAt,
             install_in_progress: true,
             bazarr_restart_pending: true,
           });
         }
       }
-      // When recreating a missing/empty config.yaml over an existing install or
-      // DB while reusing state.secrets.bazarr_flask_secret, set session_generation
-      // to a positive epoch-seconds value rather than 0 so previously revoked
-      // cookies (including gen 0) can never be revived (bazarr/app/auth/generation.py).
-      const initialSessionGeneration = existingBazarrLikelyRunning
-        ? Math.max(1, Math.floor(d.now() / 1000))
-        : 0;
+      // When merging an existing config.yaml, advance past the durable high-water
+      // mark (prevGen + 1). When recreating a missing/empty config.yaml over an
+      // existing install or DB while reusing state.secrets.bazarr_flask_secret,
+      // jump to max(bazarrSessionGen + 1, epochSeconds, 1) so repeated recoveries
+      // or clock rollbacks can never revive previously revoked cookies.
+      const nextSessionGeneration =
+        existingBazarrYaml !== undefined
+          ? Math.max(bazarrSessionGen + 1, 1)
+          : existingBazarrLikelyRunning
+            ? Math.max(bazarrSessionGen + 1, Math.floor(d.now() / 1000), 1)
+            : 0;
+      const bazarrWriteOpts: BazarrConfigOptions = {
+        username: state.admin.username,
+        passwordHash: bazarrHash,
+        bazarrApiKey: apiKeys["bazarr"],
+        flaskSecretKey: bazarrFlaskSecret,
+        sonarrApiKey: apiKeys["sonarr"] ?? "",
+        radarrApiKey: apiKeys["radarr"] ?? "",
+        emptyEnabledProviders: isRecoveringExistingBazarrDb,
+        sessionGeneration: nextSessionGeneration,
+      };
+      const bazarrMergeOpts: MergeBazarrConfigOptions = { forceApiKey, syncCredentials: true };
+      lastBazarrWriteOpts = bazarrWriteOpts;
+      lastBazarrMergeOpts = bazarrMergeOpts;
       const outcome = writeBazarrConfigFile(
         bazarrConfigPath,
-        {
-          username: state.admin.username,
-          passwordHash: bazarrHash,
-          bazarrApiKey: apiKeys["bazarr"],
-          flaskSecretKey: bazarrFlaskSecret,
-          sonarrApiKey: apiKeys["sonarr"] ?? "",
-          radarrApiKey: apiKeys["radarr"] ?? "",
-          emptyEnabledProviders: isRecoveringExistingBazarrDb,
-          sessionGeneration: initialSessionGeneration,
-        },
+        bazarrWriteOpts,
         state.puid,
         state.pgid,
-        { forceApiKey, syncCredentials: true },
+        bazarrMergeOpts,
         installDir,
       );
+      const writtenBazarrYaml = readRegularFileNoFollow(installDir, bazarrConfigPath);
+      const writtenGen =
+        writtenBazarrYaml !== null
+          ? readExistingBazarrSessionGeneration(writtenBazarrYaml)
+          : undefined;
+      if (writtenGen !== undefined && writtenGen > bazarrSessionGen) {
+        bazarrSessionGen = writtenGen;
+      }
       bazarrConfigMerged = outcome === "merged";
       bazarrConfigWritten = true;
       bazarrConfigWrittenAtMs = d.now();
@@ -994,6 +1043,7 @@ export async function runInstall(
       install_in_progress: _prevInProg,
       caddy_recreate_pending: _prevCaddyPending,
       bazarr_restart_pending: _prevBazarrRestartPending,
+      bazarr_session_generation: _prevBazarrSessionGen,
       ...baseState
     } = effectiveState;
     const hasPendingJobs = Object.keys(bazarrProvidersPendingJobs).length > 0;
@@ -1009,6 +1059,7 @@ export async function runInstall(
       ...(hasPendingJobs ? { bazarr_providers_pending_jobs: bazarrProvidersPendingJobs } : {}),
       ...(caddyRecreatePending ? { caddy_recreate_pending: true } : {}),
       ...(bazarrRestartPending ? { bazarr_restart_pending: true } : {}),
+      ...(bazarrSessionGen > 0 ? { bazarr_session_generation: bazarrSessionGen } : {}),
       api_keys: apiKeys,
       secrets,
       install_started_at: installStartedAt,
@@ -1175,12 +1226,48 @@ export async function runInstall(
         if (!startedAtKnown) {
           await waitBrieflyForBazarrPing(d.bazarrPingWaitMs);
         }
+        // Guard against a background Bazarr+ settings flush overwriting our
+        // Step 7 credentials during a slow pull/up window: re-apply config.yaml
+        // immediately before restart if auth.password no longer matches bazarrHash,
+        // and verify again after restart before clearing bazarr_restart_pending.
+        const bazarrConfigPathForRestart = join(installDir, "config", "bazarr", "config", "config.yaml");
+        if (bazarrConfigWritten && lastBazarrWriteOpts && lastBazarrMergeOpts) {
+          const preRestartYaml = readRegularFileNoFollow(installDir, bazarrConfigPathForRestart);
+          if (preRestartYaml === null || !bazarrConfigMatchesPasswordHash(preRestartYaml, bazarrHash)) {
+            writeBazarrConfigFile(
+              bazarrConfigPathForRestart,
+              {
+                ...lastBazarrWriteOpts,
+                sessionGeneration: Math.max(bazarrSessionGen + 1, Math.floor(d.now() / 1000), 1),
+              },
+              state.puid,
+              state.pgid,
+              lastBazarrMergeOpts,
+              installDir,
+            );
+            const reappliedYaml = readRegularFileNoFollow(installDir, bazarrConfigPathForRestart);
+            const reappliedGen =
+              reappliedYaml !== null ? readExistingBazarrSessionGeneration(reappliedYaml) : undefined;
+            if (reappliedGen !== undefined && reappliedGen > bazarrSessionGen) {
+              bazarrSessionGen = reappliedGen;
+              persistSnapshotState();
+            }
+          }
+        }
         const restart = await d.execFn(
           ["docker", "compose", "-f", composeFile, "restart", "bazarr"],
           { timeoutMs: 60_000 },
         );
         if (!restart.ok) {
           throw new Error(`failed to restart bazarr after config write: ${restart.stderr}`);
+        }
+        if (bazarrConfigWritten) {
+          const postRestartYaml = readRegularFileNoFollow(installDir, bazarrConfigPathForRestart);
+          if (postRestartYaml === null || !bazarrConfigMatchesPasswordHash(postRestartYaml, bazarrHash)) {
+            throw new Error(
+              "Bazarr+ config.yaml credentials were overwritten during restart; re-run install --resume to retry",
+            );
+          }
         }
         bazarrRestartPending = false;
         persistSnapshotState();
@@ -1530,6 +1617,7 @@ export async function runInstall(
       install_in_progress: _prevInProg,
       caddy_recreate_pending: _prevCaddyPending,
       bazarr_restart_pending: _prevBazarrRestartPending,
+      bazarr_session_generation: _prevBazarrSessionGen,
       ...baseState
     } = effectiveState;
     const hasPendingJobs = Object.keys(bazarrProvidersPendingJobs).length > 0;
@@ -1538,6 +1626,7 @@ export async function runInstall(
       ...baseState,
       ...(caddyRecreatePending ? { caddy_recreate_pending: true } : {}),
       ...(bazarrRestartPending ? { bazarr_restart_pending: true } : {}),
+      ...(bazarrSessionGen > 0 ? { bazarr_session_generation: bazarrSessionGen } : {}),
       ...(legacyConfirmPending ? { bazarr_legacy_translator_confirm_pending: true } : {}),
       ...(legacyConfirmPending && legacyRemovedAtIso
         ? { bazarr_legacy_translator_removed_at: legacyRemovedAtIso }

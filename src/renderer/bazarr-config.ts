@@ -395,6 +395,12 @@ function stringifyYamlNumberSafe({ format, minFractionDigits, value }: Scalar): 
   return n;
 }
 
+function stringifyYamlExpSafe({ value }: Scalar): string {
+  const num = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(num)) return Number.isNaN(num) ? ".nan" : num < 0 ? "-.inf" : ".inf";
+  return num.toExponential().replace(/^(-?\d+)([eE][+-]?\d+)$/, "$1.0$2");
+}
+
 const SIGNED_FLOAT_TAG: ScalarTag = {
   identify: (value: unknown) => typeof value === "number",
   default: true,
@@ -428,15 +434,16 @@ export function mergeBazarrConfig(
     intAsBigInt: true,
     customTags: (tags) => [
       SIGNED_FLOAT_TAG,
-      ...tags.map((t) =>
-        typeof t === "object" &&
-        t !== null &&
-        !("collection" in t) &&
-        (t.tag === "tag:yaml.org,2002:int" || t.tag === "tag:yaml.org,2002:float") &&
-        !t.format
-          ? { ...t, stringify: stringifyYamlNumberSafe }
-          : t,
-      ),
+      ...tags.map((t) => {
+        if (typeof t !== "object" || t === null || "collection" in t) return t;
+        if (t.tag === "tag:yaml.org,2002:float" && t.format === "EXP") {
+          return { ...t, stringify: stringifyYamlExpSafe };
+        }
+        if ((t.tag === "tag:yaml.org,2002:int" || t.tag === "tag:yaml.org,2002:float") && !t.format) {
+          return { ...t, stringify: stringifyYamlNumberSafe };
+        }
+        return t;
+      }),
     ],
   });
   if (outDoc.errors.length > 0 || !isMap(outDoc.contents)) {
@@ -491,18 +498,22 @@ export function mergeBazarrConfig(
   if (loginChanged) {
     const rawGen = getVal("auth", "session_generation");
     const prevGen =
-      typeof rawGen === "bigint" && rawGen >= 0n && rawGen <= BigInt(Number.MAX_SAFE_INTEGER)
-        ? Number(rawGen)
+      typeof rawGen === "bigint" && rawGen >= 0n
+        ? rawGen
         : typeof rawGen === "number" && Number.isInteger(rawGen) && rawGen >= 0
-          ? rawGen
-          : 0;
-    const minNext =
+          ? BigInt(rawGen)
+          : 0n;
+    const requestedGen =
       typeof opts.sessionGeneration === "number" &&
       Number.isInteger(opts.sessionGeneration) &&
-      opts.sessionGeneration > prevGen
-        ? opts.sessionGeneration
-        : prevGen + 1;
-    outDoc.setIn(["auth", "session_generation"], minNext);
+      opts.sessionGeneration >= 0
+        ? BigInt(opts.sessionGeneration)
+        : 0n;
+    const minNext = requestedGen > prevGen ? requestedGen : prevGen + 1n;
+    outDoc.setIn(
+      ["auth", "session_generation"],
+      minNext > BigInt(Number.MAX_SAFE_INTEGER) ? minNext : Number(minNext),
+    );
   }
 
   ensureSection("general");

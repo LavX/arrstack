@@ -869,6 +869,22 @@ export async function runInstall(
         (!hadExplicitProviderHistory ||
           Boolean(effectiveState.install_completed_at) ||
           (bazarrProvidersProvisioned !== undefined && bazarrProvidersProvisioned.length > 0));
+      const prevDiskAuthType =
+        existingBazarrYaml !== undefined
+          ? readExistingBazarrAuthType(existingBazarrYaml)
+          : undefined;
+      if (
+        bazarrRestartPending &&
+        bazarrRestartExpectedAuthType === undefined &&
+        prevDiskAuthType === null
+      ) {
+        throw new Error(
+          `Bazarr+ config.yaml has auth.type: null while a legacy bazarr_restart_pending marker has no recorded expected auth mode. ` +
+            `Confirm whether disabled authentication is intentional: set auth.type to "form" or "basic" in ${bazarrConfigPath} ` +
+            `(to keep authentication enabled), or set "bazarr_restart_expected_auth_type": null in ${join(installDir, "state.json")} ` +
+            `before re-running: arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+        );
+      }
       // Persist admin.txt, reserve the next bazarr_session_generation durably,
       // AND persist bazarr_restart_pending BEFORE rewriting Bazarr config.yaml
       // so a failure anywhere between Step 7 and Step 8b can never leave
@@ -901,14 +917,10 @@ export async function runInstall(
       if (nextSessionGeneration > bazarrSessionGen) {
         bazarrSessionGen = nextSessionGeneration;
       }
-      const prevDiskAuthType =
-        existingBazarrYaml !== undefined
-          ? readExistingBazarrAuthType(existingBazarrYaml)
-          : undefined;
       const forceAuthTypeOnResume =
         bazarrRestartPending &&
         (bazarrRestartExpectedAuthType === "form" || bazarrRestartExpectedAuthType === "basic") &&
-        prevDiskAuthType === null
+        prevDiskAuthType !== bazarrRestartExpectedAuthType
           ? bazarrRestartExpectedAuthType
           : undefined;
       const expectedAuthTypeForWrite: "form" | "basic" | null =

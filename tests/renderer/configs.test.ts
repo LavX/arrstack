@@ -412,6 +412,8 @@ describe("bazarr config.yaml", () => {
       "  t_plus_one: +1.0",
       "  t_tiny: 0.0000001",
       "  t_neg_tiny: -0.0000001",
+      "  t_exp_neg: -1.0e+12",
+      "  t_exp_pos: 1e5",
       "  big_id: 12345678901234567890",
       "opensubtitles:",
       '  username: "yes"',
@@ -422,46 +424,64 @@ describe("bazarr config.yaml", () => {
       "",
     ].join("\n");
     const preservedMerged = mergeBazarrConfig(preserveInput, opts, { syncCredentials: true });
-    expect(preservedMerged).toContain("openrouter_temperature: 1.0");
-    expect(preservedMerged).toContain("t_dot: 1.0");
-    expect(preservedMerged).toContain("t_zero_dot: 0.0");
-    expect(preservedMerged).toContain("t_neg_one: -1.0");
-    expect(preservedMerged).toContain("t_neg_dot: -1.0");
-    expect(preservedMerged).toContain("t_neg_zero: -0.0");
-    expect(preservedMerged).toContain("t_plus_one: 1.0");
-    expect(preservedMerged).toContain("big_id: 12345678901234567890");
-    expect(preservedMerged).toContain("date_str: '2026-12-21'");
-    expect(preservedMerged).toContain("num_str: '1_000'");
-    expect(preservedMerged).toContain("eq_str: '='");
-    expect(preservedMerged).toContain('username: "yes"');
-    if (hasPyYaml) {
-      const pyPreserve = spawnSync(
-        "python3",
-        [
-          "-c",
+    // Repeated merge must preserve scientific-notation floats, signed floats, and large integers too.
+    const preservedMergedTwice = mergeBazarrConfig(preservedMerged, opts, { syncCredentials: true });
+    for (const candidate of [preservedMerged, preservedMergedTwice]) {
+      expect(candidate).toContain("openrouter_temperature: 1.0");
+      expect(candidate).toContain("t_dot: 1.0");
+      expect(candidate).toContain("t_zero_dot: 0.0");
+      expect(candidate).toContain("t_neg_one: -1.0");
+      expect(candidate).toContain("t_neg_dot: -1.0");
+      expect(candidate).toContain("t_neg_zero: -0.0");
+      expect(candidate).toContain("t_plus_one: 1.0");
+      expect(candidate).toContain("t_tiny: 1.0e-7");
+      expect(candidate).toContain("t_neg_tiny: -1.0e-7");
+      expect(candidate).toContain("t_exp_neg: -1.0e+12");
+      expect(candidate).toContain("t_exp_pos: 1.0e+5");
+      expect(candidate).toContain("big_id: 12345678901234567890");
+      expect(candidate).toContain("date_str: '2026-12-21'");
+      expect(candidate).toContain("num_str: '1_000'");
+      expect(candidate).toContain("eq_str: '='");
+      expect(candidate).toContain('username: "yes"');
+      if (hasPyYaml) {
+        const pyPreserve = spawnSync(
+          "python3",
           [
-            "import sys, yaml",
-            "d = yaml.safe_load(sys.stdin.read())",
-            "assert type(d['translator']['openrouter_temperature']) is float and d['translator']['openrouter_temperature'] == 1.0",
-            "assert type(d['translator']['t_dot']) is float and d['translator']['t_dot'] == 1.0",
-            "assert type(d['translator']['t_zero_dot']) is float and d['translator']['t_zero_dot'] == 0.0",
-            "assert type(d['translator']['t_neg_one']) is float and d['translator']['t_neg_one'] == -1.0",
-            "assert type(d['translator']['t_neg_dot']) is float and d['translator']['t_neg_dot'] == -1.0",
-            "assert type(d['translator']['t_neg_zero']) is float and d['translator']['t_neg_zero'] == 0.0",
-            "assert type(d['translator']['t_plus_one']) is float and d['translator']['t_plus_one'] == 1.0",
-            "assert type(d['translator']['t_tiny']) is float and d['translator']['t_tiny'] == 1e-7",
-            "assert type(d['translator']['t_neg_tiny']) is float and d['translator']['t_neg_tiny'] == -1e-7",
-            "assert type(d['translator']['big_id']) is int and d['translator']['big_id'] == 12345678901234567890",
-            "assert type(d['opensubtitles']['username']) is str and d['opensubtitles']['username'] == 'yes'",
-            "assert type(d['custom']['date_str']) is str and d['custom']['date_str'] == '2026-12-21'",
-            "assert type(d['custom']['num_str']) is str and d['custom']['num_str'] == '1_000'",
-            "assert type(d['custom']['eq_str']) is str and d['custom']['eq_str'] == '='",
-          ].join("\n"),
-        ],
-        { input: preservedMerged, encoding: "utf-8" },
-      );
-      expect(pyPreserve.status, pyPreserve.stderr).toBe(0);
+            "-c",
+            [
+              "import sys, yaml",
+              "d = yaml.safe_load(sys.stdin.read())",
+              "assert type(d['translator']['openrouter_temperature']) is float and d['translator']['openrouter_temperature'] == 1.0",
+              "assert type(d['translator']['t_dot']) is float and d['translator']['t_dot'] == 1.0",
+              "assert type(d['translator']['t_zero_dot']) is float and d['translator']['t_zero_dot'] == 0.0",
+              "assert type(d['translator']['t_neg_one']) is float and d['translator']['t_neg_one'] == -1.0",
+              "assert type(d['translator']['t_neg_dot']) is float and d['translator']['t_neg_dot'] == -1.0",
+              "assert type(d['translator']['t_neg_zero']) is float and d['translator']['t_neg_zero'] == 0.0",
+              "assert type(d['translator']['t_plus_one']) is float and d['translator']['t_plus_one'] == 1.0",
+              "assert type(d['translator']['t_tiny']) is float and d['translator']['t_tiny'] == 1e-7",
+              "assert type(d['translator']['t_neg_tiny']) is float and d['translator']['t_neg_tiny'] == -1e-7",
+              "assert type(d['translator']['t_exp_neg']) is float and d['translator']['t_exp_neg'] == -1.0e12",
+              "assert type(d['translator']['t_exp_pos']) is float and d['translator']['t_exp_pos'] == 1.0e5",
+              "assert type(d['translator']['big_id']) is int and d['translator']['big_id'] == 12345678901234567890",
+              "assert type(d['opensubtitles']['username']) is str and d['opensubtitles']['username'] == 'yes'",
+              "assert type(d['custom']['date_str']) is str and d['custom']['date_str'] == '2026-12-21'",
+              "assert type(d['custom']['num_str']) is str and d['custom']['num_str'] == '1_000'",
+              "assert type(d['custom']['eq_str']) is str and d['custom']['eq_str'] == '='",
+            ].join("\n"),
+          ],
+          { input: candidate, encoding: "utf-8" },
+        );
+        expect(pyPreserve.status, pyPreserve.stderr).toBe(0);
+      }
     }
+
+    // Very large session_generation values (> MAX_SAFE_INTEGER) advance monotonically without regressing.
+    const hugeGenMerged = mergeBazarrConfig(
+      "auth:\n  type: form\n  username: admin\n  password: pbkdf2:old:hash\n  session_generation: 12345678901234567890\n",
+      opts,
+      { syncCredentials: true },
+    );
+    expect(hugeGenMerged).toContain("session_generation: 12345678901234567891");
 
     // bazarrConfigMatchesPasswordHash and bazarrConfigMatchesAdminPassword enforce
     // exact 64-hex PBKDF2 digests, expectedAuthType, and expectedUsername (failing

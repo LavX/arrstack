@@ -169,7 +169,7 @@ sed -i 's/^\([[:space:]]*type:\)[[:space:]]*basic/\1 form/' \
   ~/arrstack/config/bazarr/config/config.yaml
 docker compose -f ~/arrstack/docker-compose.yml start bazarr
 ```
-Or change **Settings -> General -> Security -> Authentication** to **Forms** in the Bazarr+ UI.
+Or change **Settings -> General -> Security -> Authentication** to **Form** in the Bazarr+ UI.
 
 ---
 

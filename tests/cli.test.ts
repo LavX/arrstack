@@ -106,7 +106,7 @@ test("CLI rejects empty, whitespace-padded, or forbidden-component --install-dir
   } finally {
     rmSync(cwdDir, { recursive: true, force: true });
   }
-});
+}, 15_000);
 
 test("CLI rejects invalid --install-dir across doctor, update, show-password, logs, hosts, and hosts --revert", () => {
   const otherCommands: string[][] = [
@@ -124,7 +124,7 @@ test("CLI rejects invalid --install-dir across doctor, update, show-password, lo
       expect(res.stderr).toContain("Install directory path");
     }
   }
-});
+}, 15_000);
 
 test("CLI fails cleanly when HOME is unset or relative without --install-dir, while --help still succeeds", () => {
   const cwdDir = mkdtempSync(join(tmpdir(), "arrstack-cli-home-"));

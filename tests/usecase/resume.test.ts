@@ -70,6 +70,26 @@ test("runResume passes existing state and admin.txt password to runInstall", asy
   expect(receivedState?.services_enabled).toEqual(["sonarr"]);
 });
 
+test("runResume reconciles admin.username from admin.txt when state.json lagged behind a credential change", async () => {
+  const dir = makeDir();
+  writeState(dir, { ...STATE, install_dir: dir, admin: { username: "alice" } });
+  writeFileSync(join(dir, "admin.txt"), "username: bob\npassword: new-pw\ngenerated: now\n");
+
+  let receivedState: State | null = null;
+  let receivedPassword = "";
+  await runResume(dir, {
+    onStep: () => {},
+    runInstallFn: async (state, password) => {
+      receivedState = state;
+      receivedPassword = password;
+      return RESULT;
+    },
+  });
+
+  expect(receivedState?.admin.username).toBe("bob");
+  expect(receivedPassword).toBe("new-pw");
+});
+
 test("runResume rejects when state.json is missing", async () => {
   const dir = makeDir();
   await expect(runResume(dir, { runInstallFn: async () => RESULT })).rejects.toThrow(

@@ -2949,6 +2949,48 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
         expect(restoredYaml).toContain('username: "bob"');
         expect(readState(renameDir)?.bazarr_restart_pending).toBeUndefined();
         expect(readState(renameDir)?.bazarr_restart_expected_auth_type).toBeUndefined();
+
+        // Resuming with bazarr_restart_expected_auth_type: "basic" when on-disk config.yaml
+        // was flipped to "form" restores "basic" (never adopting the mismatched mode).
+        writeState(renameDir, {
+          ...readState(renameDir)!,
+          bazarr_restart_pending: true,
+          bazarr_restart_expected_auth_type: "basic",
+        });
+        await runInstall(readState(renameDir)!, resumedCreds.password, () => {}, {
+          getHostIpFn: async () => "127.0.0.1",
+          waitForHealthFn: async () => {},
+          legacyConfirmTimeoutMs: 20,
+          legacyConfirmIntervalMs: 5,
+          bazarrPingWaitMs: 20,
+          execFn: okInstallExec,
+        });
+        expect(readFileSync(join(rnCfgDir, "config.yaml"), "utf-8")).toContain("type: basic");
+        expect(readState(renameDir)?.bazarr_restart_pending).toBeUndefined();
+        expect(readState(renameDir)?.bazarr_restart_expected_auth_type).toBeUndefined();
+
+        // Legacy bazarr_restart_pending without bazarr_restart_expected_auth_type encountering
+        // auth.type: null fails closed in BOTH runUpdate and runInstall without modifying admin.txt.
+        writeFileSync(join(rnCfgDir, "config.yaml"), "auth:\n  type: null\n  apikey: rn-key\n");
+        const { bazarr_restart_expected_auth_type: _dropExp, ...legacyPendingBase } =
+          readState(renameDir)!;
+        writeState(renameDir, { ...legacyPendingBase, bazarr_restart_pending: true });
+        await expect(
+          runUpdate(renameDir, {
+            captureImages: async () => new Map(),
+            runStreaming: async () => ({ ok: true, code: 0 }),
+            execFn: async () => ({ ok: true, code: 0, stdout: "", stderr: "" }),
+          }),
+        ).rejects.toThrow(/auth\.type: null.*legacy bazarr_restart_pending/i);
+        await expect(
+          runInstall(readState(renameDir)!, "ShouldNotOverwriteAdminTxt!", () => {}, {
+            getHostIpFn: async () => "127.0.0.1",
+            waitForHealthFn: async () => {},
+            execFn: okInstallExec,
+          }),
+        ).rejects.toThrow(/legacy bazarr_restart_pending/i);
+        expect(readAdminCredentials(renameDir)?.password).toBe("  Spaced Pass!  ");
+        expect(readState(renameDir)?.bazarr_restart_pending).toBe(true);
       }
     } finally {
       globalThis.fetch = origFetch;

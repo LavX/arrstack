@@ -48,7 +48,16 @@ export async function runResume(
 
   const install = opts.runInstallFn ?? runInstall;
   return install(
-    { ...state, install_dir: installDir, installer_version: VERSION },
+    {
+      ...state,
+      // admin.txt holds the atomically written (username, password) pair; if a
+      // prior reconfigure crashed after committing admin.txt and before updating
+      // state.json, adopt admin.txt's username so resume never pairs the new
+      // password with the old username or reverts the rename.
+      admin: { ...state.admin, username: creds.username },
+      install_dir: installDir,
+      installer_version: VERSION,
+    },
     creds.password,
     opts.onStep ?? printStep,
   );

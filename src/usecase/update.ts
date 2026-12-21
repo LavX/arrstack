@@ -26,6 +26,7 @@ import { renderCompose } from "../renderer/compose.js";
 import {
   bazarrConfigMatchesAdminPassword,
   readExistingBazarrApiKey,
+  readExistingBazarrAuthType,
   validateBazarrAuthConfig,
 } from "../renderer/bazarr-config.js";
 import { resolveVpnWireguardKey } from "../wiring/nordvpn.js";
@@ -201,6 +202,17 @@ export async function runUpdate(installDir: string, deps?: Partial<UpdateDeps>):
       // BEFORE invoking Compose deployment so stale or disabled credentials
       // are never started by `docker compose up -d`.
       if (state.bazarr_restart_pending) {
+        if (
+          state.bazarr_restart_expected_auth_type === undefined &&
+          readExistingBazarrAuthType(bazarrYaml) === null
+        ) {
+          throw new Error(
+            `Bazarr+ config.yaml has auth.type: null while a legacy bazarr_restart_pending marker has no recorded expected auth mode. ` +
+              `Set auth.type to "form" or "basic" in ${bazarrConfigPath} (to keep authentication enabled) or explicitly set ` +
+              `"bazarr_restart_expected_auth_type": null in ${join(installDir, "state.json")}, then run: ` +
+              `arrstack install --resume --install-dir ${shellQuote(installDir)}`,
+          );
+        }
         const preDeployAdminCreds = readAdminCredentials(installDir);
         if (
           !preDeployAdminCreds ||

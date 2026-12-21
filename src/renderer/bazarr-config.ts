@@ -176,9 +176,104 @@ export function isEmptyBazarrYaml(yamlText: string): boolean {
   return doc.errors.length === 0 && doc.contents === null;
 }
 
+// Exact Dynaconf 3.2.13 conversion directive tokens from
+// `dynaconf.utils.parse_conf.converters`. Dynaconf evaluates strings whose
+// first whitespace-delimited token matches one of these directives even inside
+// double-quoted YAML scalars.
+const DYNACONF_CONVERTER_TOKENS = new Set([
+  "@bool",
+  "@capitalize",
+  "@casefold",
+  "@comment",
+  "@del",
+  "@empty",
+  "@float",
+  "@format",
+  "@get",
+  "@insert",
+  "@int",
+  "@jinja",
+  "@json",
+  "@lower",
+  "@lstrip",
+  "@merge",
+  "@merge_unique",
+  "@none",
+  "@note",
+  "@null",
+  "@read_file",
+  "@reset",
+  "@rstrip",
+  "@split",
+  "@str",
+  "@strip",
+  "@swapcase",
+  "@title",
+  "@upper",
+]);
+
+export function isDynaconfConverterDirective(value: string): boolean {
+  const firstToken = value.split(" ", 1)[0];
+  return DYNACONF_CONVERTER_TOKENS.has(firstToken);
+}
+
+const BAZARR_MANAGED_SECTIONS = new Set(["auth", "general", "sonarr", "radarr"]);
+
+function collectTopLevelKeysWithMerge(
+  doc: YAML.Document,
+  map: YAMLMap,
+  out: Set<string>,
+  visited = new Set<unknown>(),
+): void {
+  if (visited.has(map)) return;
+  visited.add(map);
+  for (const pair of map.items) {
+    if (isYamlMergeKey(pair.key)) continue;
+    const k = getYamlKeyValue(doc, pair.key);
+    if (typeof k === "string") out.add(k);
+  }
+  for (const pair of map.items) {
+    if (!isYamlMergeKey(pair.key)) continue;
+    const rawVal = resolveYamlNode(doc, pair.value);
+    const sources: unknown[] = isSeq(rawVal)
+      ? rawVal.items.map((item) => resolveYamlNode(doc, item))
+      : [rawVal];
+    for (const src of sources) {
+      if (isMap(src)) {
+        collectTopLevelKeysWithMerge(doc, src, out, visited);
+      }
+    }
+  }
+}
+
+function findCaseConflictingSectionsInDoc(doc: YAML.Document): string[] {
+  if (!isMap(doc.contents)) return [];
+  const topKeys = new Set<string>();
+  collectTopLevelKeysWithMerge(doc, doc.contents, topKeys);
+  const conflicts: string[] = [];
+  for (const key of topKeys) {
+    const lower = key.toLowerCase();
+    if (BAZARR_MANAGED_SECTIONS.has(lower) && key !== lower) {
+      conflicts.push(key);
+    }
+  }
+  return conflicts.sort();
+}
+
+export function findCaseConflictingBazarrSections(existingYaml: string): string[] {
+  try {
+    const doc = parseBazarrYamlDocument(existingYaml);
+    if (doc.errors.length > 0 || !isMap(doc.contents)) return [];
+    return findCaseConflictingSectionsInDoc(doc);
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Validate that an existing Bazarr+ config.yaml is a readable YAML mapping with
- * an explicit `auth.type` (`"form"`, `"basic"`, or deliberate `null`).
+ * an explicit `auth.type` (`"form"`, `"basic"`, or deliberate `null`) and no
+ * case-conflicting top-level managed sections (`AUTH`, `GENERAL`, etc.).
  * Bazarr+ defaults missing `auth.type` to `None` (unauthenticated UI with API
  * key exposed), so incomplete or malformed configs must not be deployed blindly.
  */
@@ -187,6 +282,13 @@ export function validateBazarrAuthConfig(
 ): { ok: true } | { ok: false; reason: string } {
   if (isEmptyBazarrYaml(yamlText)) {
     return { ok: false, reason: "config.yaml is empty" };
+  }
+  const caseConflicts = findCaseConflictingBazarrSections(yamlText);
+  if (caseConflicts.length > 0) {
+    return {
+      ok: false,
+      reason: `config.yaml has non-lowercase top-level section(s) (${caseConflicts.join(", ")}) that conflict with Dynaconf case-insensitive loading; consolidate them into lowercase section names`,
+    };
   }
   let parsed: unknown;
   try {
@@ -264,10 +366,10 @@ function resolveDynaconfStringScalar(
   }
   if (resolved.type === Scalar.PLAIN || resolved.type === undefined) {
     const raw = resolved.value;
-    if (raw === "=") {
+    if (raw === "=" || raw === "<<") {
       return {
         kind: "non-string",
-        reason: "unquoted '=' is a YAML value indicator rejected by Dynaconf",
+        reason: `unquoted '${raw}' is a reserved YAML indicator rejected by Dynaconf`,
       };
     }
     const first = raw[0] ?? "";
@@ -308,7 +410,7 @@ function getSectionNode(doc: YAML.Document, sectionName: string): YAMLMap | unde
 // general.secrets_encryption_key is present. Never returns raw ciphertext.
 export function readExistingBazarrApiKey(existingYaml: string): string | undefined {
   try {
-    const doc = YAML.parseDocument(existingYaml, { intAsBigInt: true, merge: true });
+    const doc = parseBazarrYamlDocument(existingYaml);
     if (doc.errors.length > 0 || !isMap(doc.contents)) return undefined;
     const authSection = getSectionNode(doc, "auth");
     if (!authSection) return undefined;
@@ -366,7 +468,7 @@ export function validateExistingBazarrApiKeyForHttp(
   existingYaml: string,
 ): { ok: true } | { ok: false; reason: string } {
   try {
-    const doc = YAML.parseDocument(existingYaml, { intAsBigInt: true, merge: true });
+    const doc = parseBazarrYamlDocument(existingYaml);
     if (doc.errors.length > 0 || !isMap(doc.contents)) {
       return { ok: true };
     }
@@ -384,6 +486,13 @@ export function validateExistingBazarrApiKeyForHttp(
     }
     const rawKey = keyRes.value;
     if (!isEncryptedBazarrSecret(rawKey)) {
+      if (isDynaconfConverterDirective(rawKey)) {
+        return {
+          ok: false,
+          reason:
+            "auth.apikey starts with a Dynaconf conversion directive that Bazarr+ cannot load literally",
+        };
+      }
       if (!isHttpHeaderSafeBazarrApiKey(rawKey)) {
         return {
           ok: false,
@@ -418,7 +527,7 @@ export function validateExistingBazarrApiKeyForHttp(
 
 export function hasEncryptedBazarrApiKey(existingYaml: string): boolean {
   try {
-    const doc = YAML.parseDocument(existingYaml, { intAsBigInt: true, merge: true });
+    const doc = parseBazarrYamlDocument(existingYaml);
     if (doc.errors.length > 0 || !isMap(doc.contents)) return false;
     const authSection = getSectionNode(doc, "auth");
     if (!authSection) return false;
@@ -453,19 +562,27 @@ export function isValidBazarrFlaskSecret(value: unknown): value is string {
 // mergeBazarrConfig resolve the exact same fallback secret.
 export function readExistingBazarrFlaskSecret(existingYaml: string): string | undefined {
   try {
-    const parsed = YAML.parse(existingYaml, { merge: true }) as {
-      general?: { flask_secret_key?: unknown; secrets_encryption_key?: unknown };
-    } | null;
-    const rawSecret = parsed?.general?.flask_secret_key;
-    if (typeof rawSecret !== "string" || rawSecret.trim().length === 0) return undefined;
+    const doc = parseBazarrYamlDocument(existingYaml);
+    if (doc.errors.length > 0 || !isMap(doc.contents)) return undefined;
+    const generalSection = getSectionNode(doc, "general");
+    if (!generalSection) return undefined;
+    const secretRes = resolveDynaconfStringScalar(
+      doc,
+      getMapEntryWithMerge(doc, generalSection, "flask_secret_key"),
+    );
+    if (secretRes.kind !== "string" || secretRes.value.trim().length === 0) return undefined;
+    const rawSecret = secretRes.value;
     if (!isEncryptedBazarrSecret(rawSecret)) {
       return rawSecret;
     }
-    const masterKey = parsed?.general?.secrets_encryption_key;
-    if (typeof masterKey !== "string" || !masterKey.trim()) {
+    const masterRes = resolveDynaconfStringScalar(
+      doc,
+      getMapEntryWithMerge(doc, generalSection, "secrets_encryption_key"),
+    );
+    if (masterRes.kind !== "string" || !masterRes.value.trim()) {
       return undefined;
     }
-    const decrypted = decryptBazarrFernetSecret(rawSecret, masterKey);
+    const decrypted = decryptBazarrFernetSecret(rawSecret, masterRes.value);
     return decrypted !== undefined && decrypted.trim().length > 0 ? decrypted : undefined;
   } catch {
     return undefined;
@@ -781,11 +898,10 @@ function parseBazarrNonNegativeIntNode(node: unknown, doc?: YAML.Document): bigi
 
 export function readExistingBazarrSessionGeneration(existingYaml: string): bigint | undefined {
   try {
-    const doc = YAML.parseDocument(existingYaml, { intAsBigInt: true, merge: true });
+    const doc = parseBazarrYamlDocument(existingYaml);
     if (doc.errors.length > 0 || !isMap(doc.contents)) return undefined;
-    const rawAuth = getMapEntryWithMerge(doc, doc.contents, "auth");
-    const authSection = resolveYamlNode(doc, rawAuth);
-    if (!isMap(authSection)) return undefined;
+    const authSection = getSectionNode(doc, "auth");
+    if (!authSection) return undefined;
     const genNode = getMapEntryWithMerge(doc, authSection, "session_generation");
     return parseBazarrNonNegativeIntNode(genNode, doc);
   } catch {
@@ -812,27 +928,43 @@ function readPlaintextOrDecryptedBazarrAuth(existingYaml: string): {
   password: string | undefined;
 } {
   try {
-    const parsed = YAML.parse(existingYaml, { merge: true }) as {
-      auth?: { type?: unknown; username?: unknown; password?: unknown };
-      general?: { secrets_encryption_key?: unknown };
-    } | null;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const doc = parseBazarrYamlDocument(existingYaml);
+    if (doc.errors.length > 0 || !isMap(doc.contents)) {
       return { authType: undefined, username: undefined, password: undefined };
     }
-    const rawType = parsed.auth?.type;
+    const authSection = getSectionNode(doc, "auth");
+    if (!authSection) {
+      return { authType: undefined, username: undefined, password: undefined };
+    }
+    const rawTypeNode = resolveYamlNode(doc, getMapEntryWithMerge(doc, authSection, "type"));
+    const rawType = isScalar(rawTypeNode) ? rawTypeNode.value : undefined;
     const authType =
       rawType === "form" || rawType === "basic" || rawType === null ? rawType : undefined;
-    const masterKey = parsed.general?.secrets_encryption_key;
-    const resolveSecret = (raw: unknown): string | undefined => {
-      if (typeof raw !== "string") return undefined;
-      if (!isEncryptedBazarrSecret(raw)) return raw;
-      if (typeof masterKey !== "string" || !masterKey.trim()) return undefined;
-      return decryptBazarrFernetSecret(raw, masterKey);
+    const generalSection = getSectionNode(doc, "general");
+    const masterRes = generalSection
+      ? resolveDynaconfStringScalar(
+          doc,
+          getMapEntryWithMerge(doc, generalSection, "secrets_encryption_key"),
+        )
+      : { kind: "absent" as const };
+    const masterKey =
+      masterRes.kind === "string" && masterRes.value.trim().length > 0
+        ? masterRes.value
+        : undefined;
+    const resolveSecret = (keyName: string): string | undefined => {
+      const res = resolveDynaconfStringScalar(
+        doc,
+        getMapEntryWithMerge(doc, authSection, keyName),
+      );
+      if (res.kind !== "string") return undefined;
+      if (!isEncryptedBazarrSecret(res.value)) return res.value;
+      if (!masterKey) return undefined;
+      return decryptBazarrFernetSecret(res.value, masterKey);
     };
     return {
       authType,
-      username: resolveSecret(parsed.auth?.username),
-      password: resolveSecret(parsed.auth?.password),
+      username: resolveSecret("username"),
+      password: resolveSecret("password"),
     };
   } catch {
     return { authType: undefined, username: undefined, password: undefined };
@@ -932,19 +1064,15 @@ const SIGNED_FLOAT_TAG: ScalarTag = {
   stringify: stringifyYamlNumberSafe,
 };
 
-// Merge installer-owned wiring keys into an existing Bazarr+ config.yaml using
-// AST-preserving YAML.parseDocument edits so untouched user/provider keys keep
-// their quoting, comments, large integer precision, and signed float types
-// (including `1.0`, `1.`, `0.`, `-1.0`, `-1.`, `-0.0`).
-// Preserves general.secrets_encryption_key, explicit auth.type: null (disabled
-// authentication), provider credentials, enabled_providers, and custom
-// general.trusted_proxy.
-export function mergeBazarrConfig(
-  existingYaml: string,
-  opts: BazarrConfigOptions,
-  mergeOpts: MergeBazarrConfigOptions = {},
-): string {
-  const outDoc = YAML.parseDocument(existingYaml, {
+// Match Dynaconf 3.2.13's vendored ruamel.yaml.resolver.Resolver float-exp
+// rule: a leading-dot exponent requires an explicit sign (`[eE][-+][0-9]+`),
+// so `.5e2`, `+.5e2`, `-.5e2`, and `.5E2` remain plain strings instead of
+// being parsed as floats and re-emitted as `5.0e+1`.
+const DYNACONF_FLOAT_EXP_RE =
+  /^[-+]?(?:[0-9]+(?:\.[0-9]*)?[eE][-+]?[0-9]+|\.[0-9]+[eE][-+][0-9]+)$/;
+
+function parseBazarrYamlDocument(yamlText: string): YAML.Document {
+  return YAML.parseDocument(yamlText, {
     keepSourceTokens: true,
     intAsBigInt: true,
     merge: true,
@@ -953,7 +1081,7 @@ export function mergeBazarrConfig(
       ...tags.map((t) => {
         if (typeof t !== "object" || t === null || "collection" in t) return t;
         if (t.tag === "tag:yaml.org,2002:float" && t.format === "EXP") {
-          return { ...t, stringify: stringifyYamlExpSafe };
+          return { ...t, test: DYNACONF_FLOAT_EXP_RE, stringify: stringifyYamlExpSafe };
         }
         if ((t.tag === "tag:yaml.org,2002:int" || t.tag === "tag:yaml.org,2002:float") && !t.format) {
           return { ...t, stringify: stringifyYamlNumberSafe };
@@ -962,8 +1090,30 @@ export function mergeBazarrConfig(
       }),
     ],
   });
+}
+
+// Merge installer-owned wiring keys into an existing Bazarr+ config.yaml using
+// AST-preserving YAML.parseDocument edits so untouched user/provider keys keep
+// their quoting, comments, large integer precision, and signed float types
+// (including `1.0`, `1.`, `0.`, `-1.0`, `-1.`, `-0.0`) as well as Dynaconf
+// plain-string forms like `.5e2`.
+// Preserves general.secrets_encryption_key, explicit auth.type: null (disabled
+// authentication), provider credentials, enabled_providers, and custom
+// general.trusted_proxy.
+export function mergeBazarrConfig(
+  existingYaml: string,
+  opts: BazarrConfigOptions,
+  mergeOpts: MergeBazarrConfigOptions = {},
+): string {
+  const outDoc = parseBazarrYamlDocument(existingYaml);
   if (outDoc.errors.length > 0 || !isMap(outDoc.contents)) {
     throw new Error("existing Bazarr config.yaml is not a YAML mapping");
+  }
+  const caseConflicts = findCaseConflictingSectionsInDoc(outDoc);
+  if (caseConflicts.length > 0) {
+    throw new Error(
+      `existing Bazarr config.yaml has non-lowercase top-level section(s) (${caseConflicts.join(", ")}) that conflict with Dynaconf case-insensitive loading; consolidate them into lowercase section names`,
+    );
   }
   // Materialize root-level aliased keys and expand root-level `<<:` merge keys
   // first so inherited or aliased top-level sections (`auth`, `general`,

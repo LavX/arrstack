@@ -32,6 +32,8 @@ import {
   renderBazarrConfig,
   mergeBazarrConfig,
   bazarrConfigMatchesPasswordHash,
+  findCaseConflictingBazarrSections,
+  isDynaconfConverterDirective,
   isEmptyBazarrYaml,
   isHttpHeaderSafeBazarrApiKey,
   isValidBazarrFlaskSecret,
@@ -266,12 +268,18 @@ export function writeBazarrConfigFile(
   }
   if (
     (outcome === "created" || mergeOpts.syncCredentials) &&
-    writtenAuthType !== null &&
-    !bazarrConfigMatchesPasswordHash(content, opts.passwordHash, writtenAuthType, opts.username)
+    writtenAuthType !== null
   ) {
-    throw new Error(
-      "refusing to write Bazarr config.yaml: synchronized credentials failed YAML round-trip check",
-    );
+    if (isDynaconfConverterDirective(opts.username)) {
+      throw new Error(
+        "refusing to write Bazarr config.yaml: auth.username starts with a Dynaconf conversion directive that Bazarr+ cannot load literally",
+      );
+    }
+    if (!bazarrConfigMatchesPasswordHash(content, opts.passwordHash, writtenAuthType, opts.username)) {
+      throw new Error(
+        "refusing to write Bazarr config.yaml: synchronized credentials failed YAML round-trip check",
+      );
+    }
   }
   if (outcome === "created" && isValidBazarrFlaskSecret(opts.flaskSecretKey)) {
     const roundTrippedSecret = readExistingBazarrFlaskSecret(content);
@@ -494,10 +502,21 @@ export async function runInstall(
         );
       }
       if (preflightBazarrRaw !== null && !isEmptyBazarrYaml(preflightBazarrRaw)) {
-        const preflightKey = readExistingBazarrApiKey(preflightBazarrRaw);
-        if (preflightKey && !isHttpHeaderSafeBazarrApiKey(preflightKey)) {
+        const preflightCaseConflicts = findCaseConflictingBazarrSections(preflightBazarrRaw);
+        if (preflightCaseConflicts.length > 0) {
           throw new Error(
-            `Bazarr+ auth.apikey in ${preflightBazarrPath} contains whitespace, control, or non-ASCII characters that cannot be sent reliably in an X-API-KEY HTTP header. ` +
+            `Bazarr+ config.yaml at ${preflightBazarrPath} has non-lowercase top-level section(s) (${preflightCaseConflicts.join(", ")}) that conflict with Dynaconf case-insensitive loading; consolidate them into lowercase section names and re-run.`,
+          );
+        }
+        const preflightKey = readExistingBazarrApiKey(preflightBazarrRaw);
+        if (
+          preflightKey &&
+          (!isHttpHeaderSafeBazarrApiKey(preflightKey) ||
+            (!hasEncryptedBazarrApiKey(preflightBazarrRaw) &&
+              isDynaconfConverterDirective(preflightKey)))
+        ) {
+          throw new Error(
+            `Bazarr+ auth.apikey in ${preflightBazarrPath} contains whitespace, control, non-ASCII characters, or a Dynaconf conversion directive that cannot be loaded and sent reliably in an X-API-KEY HTTP header. ` +
               `While Bazarr+ is stopped, replace auth.apikey in ${preflightBazarrPath} with a new 32-character hex value (for example: openssl rand -hex 16), then re-run.`,
           );
         }
@@ -506,13 +525,22 @@ export async function runInstall(
   }
   // Enforce ADMIN_USERNAME_RE on newly submitted usernames BEFORE creating
   // installDir or install.log, while allowing legacy installs to keep their
-  // existing persisted username unchanged.
+  // existing persisted username unchanged unless it starts with a Dynaconf
+  // conversion directive that would break Bazarr+ startup.
   if (
     state.admin.username !== diskState?.admin.username &&
     !ADMIN_USERNAME_RE.test(state.admin.username)
   ) {
     throw new Error(
-      "Invalid admin username: must be 1-64 characters using letters, digits, ., _, @, or -",
+      "Invalid admin username: must be 1-64 characters using letters, digits, ., _, @, or -, and cannot start with @",
+    );
+  }
+  if (
+    state.services_enabled.includes("bazarr") &&
+    isDynaconfConverterDirective(state.admin.username)
+  ) {
+    throw new Error(
+      "Invalid admin username for Bazarr+: usernames starting with a Dynaconf directive (@int, @none, @str, @format, etc.) cannot be loaded literally by Bazarr+; choose a different username",
     );
   }
 
@@ -892,9 +920,12 @@ export async function runInstall(
         existingBazarrYaml !== undefined && hasEncryptedBazarrApiKey(existingBazarrYaml);
       let forceApiKey = false;
       if (existingBazarrApiKey) {
-        if (!isHttpHeaderSafeBazarrApiKey(existingBazarrApiKey)) {
+        if (
+          !isHttpHeaderSafeBazarrApiKey(existingBazarrApiKey) ||
+          (!existingKeyEncrypted && isDynaconfConverterDirective(existingBazarrApiKey))
+        ) {
           throw new Error(
-            `Bazarr+ auth.apikey in ${bazarrConfigPath} contains whitespace, control, or non-ASCII characters that cannot be sent reliably in an X-API-KEY HTTP header. ` +
+            `Bazarr+ auth.apikey in ${bazarrConfigPath} contains whitespace, control, non-ASCII characters, or a Dynaconf conversion directive that cannot be loaded and sent reliably in an X-API-KEY HTTP header. ` +
               `While Bazarr+ is stopped, replace auth.apikey in ${bazarrConfigPath} with a new 32-character hex value (for example: openssl rand -hex 16), then re-run.`,
           );
         }

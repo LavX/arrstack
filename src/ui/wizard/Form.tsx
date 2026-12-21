@@ -2,6 +2,7 @@
 import React, { useEffect, useState } from "react";
 import { Box, Text, useInput } from "ink";
 import { ADMIN_USERNAME_RE, type State } from "../../state/schema.js";
+import { isDynaconfConverterDirective } from "../../renderer/bazarr-config.js";
 import { HEADER, colors } from "../shared/theme.js";
 import { useWizardState } from "./useWizardState.js";
 import { StorageField } from "./StorageField.js";
@@ -227,14 +228,24 @@ export function Form({ initial, installDir, isReconfigure, onSubmit, onCancel }:
     if (key.return) {
       if (activeSectionIndex === SEC_FOOTER && activeFieldIndex === 0) {
         const nextState = ws.toState();
-        // Allow an existing legacy username unchanged on reconfigure, while
-        // validating newly entered usernames against ADMIN_USERNAME_RE.
+        // Allow an existing legacy username unchanged on reconfigure (unless it
+        // starts with a Dynaconf conversion directive when Bazarr+ is enabled),
+        // while validating newly entered usernames against ADMIN_USERNAME_RE.
         if (
           nextState.admin.username !== initial?.admin?.username &&
           !ADMIN_USERNAME_RE.test(nextState.admin.username)
         ) {
           setValidationError(
-            "Admin username must be 1-64 characters using letters, digits, ., _, @, or -",
+            "Admin username must be 1-64 characters using letters, digits, ., _, @, or -, and cannot start with @",
+          );
+          return;
+        }
+        if (
+          nextState.services_enabled.includes("bazarr") &&
+          isDynaconfConverterDirective(nextState.admin.username)
+        ) {
+          setValidationError(
+            "Admin username cannot start with a Dynaconf directive (@int, @none, @str, @format, etc.) when Bazarr+ is enabled",
           );
           return;
         }

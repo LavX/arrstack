@@ -6,6 +6,8 @@ import { renderServarrConfig } from "../../src/renderer/servarr-config";
 import {
   renderBazarrConfig,
   mergeBazarrConfig,
+  findCaseConflictingBazarrSections,
+  isDynaconfConverterDirective,
   isHttpHeaderSafeBazarrApiKey,
   readExistingBazarrApiKey,
   readExistingBazarrFlaskSecret,
@@ -15,6 +17,7 @@ import {
   bazarrConfigMatchesPasswordHash,
   bazarrConfigMatchesAdminPassword,
 } from "../../src/renderer/bazarr-config";
+import { ADMIN_USERNAME_RE } from "../../src/state/schema";
 import { bazarrPbkdf2Hash, verifyBazarrPbkdf2Hash } from "../../src/auth/hash";
 import { renderQbitConfig } from "../../src/renderer/qbit-config";
 import { renderRecyclarrConfig } from "../../src/renderer/recyclarr-config";
@@ -921,6 +924,8 @@ describe("bazarr config.yaml", () => {
     expect(validateExistingBazarrApiKeyForHttp('auth:\n  type: form\n  apikey: "1_000"\n').ok).toBe(true);
     expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: !!str 1_000\n").ok).toBe(true);
     expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: _1\n").ok).toBe(true);
+    expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: .5e2\n").ok).toBe(true);
+    expect(validateExistingBazarrApiKeyForHttp('auth:\n  type: form\n  apikey: "<<"\n').ok).toBe(true);
     expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: enc:v1:undecryptable\n").ok).toBe(true);
     for (const badYaml of [
       'auth:\n  type: form\n  apikey: ""\n',
@@ -929,6 +934,8 @@ describe("bazarr config.yaml", () => {
       'auth:\n  type: form\n  apikey: "  padded  "\n',
       'auth:\n  type: form\n  apikey: " enc:v1:abc"\n',
       'auth:\n  type: form\n  apikey: "enc:v2:bad "\n',
+      'auth:\n  type: form\n  apikey: "@int"\n',
+      'auth:\n  type: form\n  apikey: "@str foo"\n',
       'auth:\n  type: form\n  apikey: "a東b"\n',
       "auth:\n  type: form\n  apikey: 0b1101\n",
       "auth:\n  type: form\n  apikey: 1_000\n",
@@ -936,6 +943,7 @@ describe("bazarr config.yaml", () => {
       "auth:\n  type: form\n  apikey: 2026-01-01\n",
       "auth:\n  type: form\n  apikey: 1_000.5\n",
       "auth:\n  type: form\n  apikey: =\n",
+      "auth:\n  type: form\n  apikey: <<\n",
       "auth:\n  type: form\n  apikey: !!int 123\n",
       "auth:\n  type: form\n  apikey: !!bool true\n",
       "d: &d { apikey: 0b1101 }\nauth:\n  <<: *d\n  type: form\n",
@@ -945,6 +953,41 @@ describe("bazarr config.yaml", () => {
     // Padded or non-v1 enc:v* plaintext keys are NOT treated as encrypted ciphertext.
     expect(readExistingBazarrApiKey('auth:\n  type: form\n  apikey: " enc:v1:abc"\n')).toBe(" enc:v1:abc");
     expect(readExistingBazarrApiKey('auth:\n  type: form\n  apikey: "enc:v2:bad "\n')).toBe("enc:v2:bad ");
+
+    // Dynaconf 3.2.13 plain strings like `.5e2` are preserved verbatim in auth.apikey
+    // and untouched provider credentials instead of being converted to floats (`5.0e+1`),
+    // while unquoted `<<` is repaired during merge.
+    const dotExpYaml = "auth: {type: form, apikey: .5e2}\nprovider: {password: .5e2}\n";
+    expect(readExistingBazarrApiKey(dotExpYaml)).toBe(".5e2");
+    const mergedDotExp = mergeBazarrConfig(dotExpYaml, opts, { syncCredentials: true });
+    expect(mergedDotExp).toContain('apikey: ".5e2"');
+    expect(mergedDotExp).toContain("password: .5e2");
+    expect(mergedDotExp).not.toContain("5.0e+1");
+
+    const unquotedMergeValYaml = "auth: {type: form, apikey: <<}\n";
+    expect(readExistingBazarrApiKey(unquotedMergeValYaml)).toBeUndefined();
+    expect(mergeBazarrConfig(unquotedMergeValYaml, opts, { syncCredentials: true })).toContain(
+      `apikey: "${opts.bazarrApiKey}"`,
+    );
+
+    // Dynaconf conversion directives (`@int`, `@none`, `@str`, `@format`) are rejected by
+    // ADMIN_USERNAME_RE and detected by isDynaconfConverterDirective while normal email
+    // usernames remain valid.
+    for (const directiveUser of ["@int", "@none", "@str", "@format", "@bool", "@del"]) {
+      expect(ADMIN_USERNAME_RE.test(directiveUser)).toBe(false);
+      expect(isDynaconfConverterDirective(directiveUser)).toBe(true);
+    }
+    expect(ADMIN_USERNAME_RE.test("admin@example.com")).toBe(true);
+    expect(isDynaconfConverterDirective("admin@example.com")).toBe(false);
+
+    // Case-conflicting Dynaconf top-level managed sections (`AUTH:`, `GENERAL:`) are rejected
+    // by findCaseConflictingBazarrSections, validateBazarrAuthConfig, and mergeBazarrConfig.
+    const caseConflictYaml = "auth: {type: form, apikey: abc}\nAUTH: {type: basic, apikey: xyz}\n";
+    expect(findCaseConflictingBazarrSections(caseConflictYaml)).toEqual(["AUTH"]);
+    expect(validateBazarrAuthConfig(caseConflictYaml).ok).toBe(false);
+    expect(() =>
+      mergeBazarrConfig(caseConflictYaml, opts, { syncCredentials: true }),
+    ).toThrow(/non-lowercase top-level section\(s\).*AUTH/i);
 
     // Aliased mapping keys (`*k: null`) are materialized before mutation so no duplicate
     // keys are emitted and auth.type: null is preserved.

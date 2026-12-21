@@ -2907,7 +2907,8 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           expect(readState(badKeyDir)?.install_in_progress).toBeUndefined();
         }
 
-        // writeBazarrConfigFile verifies expected auth.type BEFORE writing to disk.
+        // writeBazarrConfigFile verifies expected auth.type and rejects Dynaconf directive
+        // usernames BEFORE writing to disk.
         const preWriteMismatchDir = mkdtempSync(join(tmpdir(), "arrstack-auth-mismatch-"));
         dirsToClean.push(preWriteMismatchDir);
         const pmCfgPath = join(preWriteMismatchDir, "config.yaml");
@@ -2932,6 +2933,67 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           ),
         ).toThrow(/does not match expected auth\.type/i);
         expect(readFileSync(pmCfgPath, "utf-8")).toBe(origBasicYaml);
+
+        expect(() =>
+          writeBazarrConfigFile(
+            pmCfgPath,
+            {
+              username: "@int",
+              passwordHash: "pbkdf2:aa:bb",
+              bazarrApiKey: "keep-basic-key",
+              flaskSecretKey: "plain-flask",
+              sonarrApiKey: "",
+              radarrApiKey: "",
+              authType: "basic",
+            },
+            1000,
+            1000,
+            { syncCredentials: true },
+            preWriteMismatchDir,
+          ),
+        ).toThrow(/Dynaconf conversion directive/i);
+        expect(readFileSync(pmCfgPath, "utf-8")).toBe(origBasicYaml);
+
+        // Dynaconf directive usernames (`@int`, `@none`) and case-conflicting top-level
+        // sections (`AUTH:`) abort runInstall in preflight BEFORE creating install.log.
+        const directiveUserDir = mkdtempSync(join(tmpdir(), "arrstack-directive-user-"));
+        const directiveUserStorage = mkdtempSync(join(tmpdir(), "arrstack-directive-storage-"));
+        dirsToClean.push(directiveUserDir, directiveUserStorage);
+        await expect(
+          runInstall(
+            {
+              ...baseState,
+              install_dir: directiveUserDir,
+              storage_root: directiveUserStorage,
+              admin: { username: "@int" },
+              services_enabled: ["bazarr"],
+            },
+            "AdminPass123!",
+            () => {},
+          ),
+        ).rejects.toThrow(/Invalid admin username/i);
+        expect(existsSync(join(directiveUserDir, "install.log"))).toBe(false);
+
+        const caseConflictDir = mkdtempSync(join(tmpdir(), "arrstack-case-conflict-"));
+        const caseConflictStorage = mkdtempSync(join(tmpdir(), "arrstack-case-storage-"));
+        dirsToClean.push(caseConflictDir, caseConflictStorage);
+        const ccCfgDir = join(caseConflictDir, "config", "bazarr", "config");
+        mkdirSync(ccCfgDir, { recursive: true });
+        writeFileSync(
+          join(ccCfgDir, "config.yaml"),
+          "auth: {type: form, apikey: abc}\nAUTH: {type: basic, apikey: xyz}\n",
+        );
+        writeState(caseConflictDir, {
+          ...baseState,
+          install_dir: caseConflictDir,
+          storage_root: caseConflictStorage,
+          services_enabled: ["bazarr"],
+          install_completed_at: "2026-12-19T00:00:00.000Z",
+        });
+        await expect(
+          runInstall(readState(caseConflictDir)!, "AdminPass123!", () => {}),
+        ).rejects.toThrow(/non-lowercase top-level section\(s\).*AUTH/i);
+        expect(existsSync(join(caseConflictDir, "install.log"))).toBe(false);
 
         // Unreadable existing Bazarr config.yaml (EACCES) also aborts runInstall in preflight
         // BEFORE creating install.log, mutating .env/compose/state, or invoking Docker.

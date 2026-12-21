@@ -1,7 +1,10 @@
 import { z } from "zod";
 
 export const StrictIsoDatetime = z.string().datetime({ offset: true });
-export const ADMIN_USERNAME_RE = /^[A-Za-z0-9._@-]{1,64}$/;
+// Require a non-'@' first character (e.g. `admin` or `user@example.com`, never
+// `@int`/`@none`/`@str`/`@format` which Dynaconf evaluates as conversion
+// directives even inside double-quoted YAML strings in Bazarr+'s config.yaml).
+export const ADMIN_USERNAME_RE = /^[A-Za-z0-9._-][A-Za-z0-9._@-]{0,63}$/;
 
 export const PendingHubJobSchema = z.preprocess(
   (v) =>

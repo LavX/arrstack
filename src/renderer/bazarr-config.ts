@@ -264,6 +264,141 @@ export function findConflictingBazarrSections(existingYaml: string): string[] {
   }
 }
 
+// Exact 12 explicit YAML tags supported by Bazarr+'s pinned Dynaconf 3.2.13
+// vendored `ruamel.yaml.constructor.SafeConstructor`.
+const DYNACONF_SUPPORTED_YAML_TAGS = new Set([
+  "tag:yaml.org,2002:binary",
+  "tag:yaml.org,2002:bool",
+  "tag:yaml.org,2002:float",
+  "tag:yaml.org,2002:int",
+  "tag:yaml.org,2002:map",
+  "tag:yaml.org,2002:null",
+  "tag:yaml.org,2002:omap",
+  "tag:yaml.org,2002:pairs",
+  "tag:yaml.org,2002:seq",
+  "tag:yaml.org,2002:set",
+  "tag:yaml.org,2002:str",
+  "tag:yaml.org,2002:timestamp",
+]);
+
+function isValidDynaconfTaggedInt(node: Scalar): boolean {
+  if (typeof node.value === "bigint") return true;
+  if (typeof node.value !== "string") return false;
+  const raw = node.value;
+  const first = raw[0] ?? "";
+  if (!DYNACONF_INT_FIRST_CHARS.includes(first) || !DYNACONF_PLAIN_INT_RE.test(raw)) {
+    return false;
+  }
+  const unsigned = raw.startsWith("+") || raw.startsWith("-") ? raw.slice(1) : raw;
+  const body =
+    unsigned.startsWith("0b") || unsigned.startsWith("0o") || unsigned.startsWith("0x")
+      ? unsigned.slice(2)
+      : unsigned;
+  return body.replace(/_/g, "").length > 0;
+}
+
+function isValidDynaconfTaggedFloat(node: Scalar): boolean {
+  if (typeof node.value === "number") return true;
+  if (typeof node.value !== "string") return false;
+  const raw = node.value;
+  const first = raw[0] ?? "";
+  return DYNACONF_FLOAT_FIRST_CHARS.includes(first) && DYNACONF_PLAIN_FLOAT_RE.test(raw);
+}
+
+// Validate that a parsed YAML Document can be constructed by Bazarr+'s pinned
+// Dynaconf 3.2.13 YAML loader: valid syntax, mapping root, constructible via
+// `doc.toJS()` (catching unresolved aliases like `*missing` and invalid merge
+// sources like `<<: 123`), and no unsupported explicit tags (`!custom`) or
+// invalid tagged scalar/collection constructions (`!!int bad`, `!!float bad`,
+// `!!bool bad`, `!!null bad`, `!!map [1]`, `!!seq {k: 1}`).
+function validateYamlDocForDynaconf(doc: YAML.Document): string | null {
+  if (doc.errors.length > 0) {
+    return "config.yaml is not valid YAML";
+  }
+  if (!isMap(doc.contents)) {
+    return "config.yaml is not a YAML mapping";
+  }
+  try {
+    doc.toJS();
+  } catch {
+    return "config.yaml is not valid YAML";
+  }
+  let tagError: string | null = null;
+  visit(doc, {
+    Node(_key, node) {
+      if (tagError !== null) return visit.BREAK;
+      const tag = (node as { tag?: unknown }).tag;
+      if (typeof tag !== "string" || tag.length === 0) return undefined;
+      if (!DYNACONF_SUPPORTED_YAML_TAGS.has(tag)) {
+        tagError = `config.yaml has unsupported YAML tag (${tag})`;
+        return visit.BREAK;
+      }
+      if (tag === "tag:yaml.org,2002:map" || tag === "tag:yaml.org,2002:set") {
+        if (!isMap(node)) {
+          tagError = `config.yaml has invalid ${tag} node`;
+          return visit.BREAK;
+        }
+        return undefined;
+      }
+      if (
+        tag === "tag:yaml.org,2002:seq" ||
+        tag === "tag:yaml.org,2002:omap" ||
+        tag === "tag:yaml.org,2002:pairs"
+      ) {
+        if (!isSeq(node)) {
+          tagError = `config.yaml has invalid ${tag} node`;
+          return visit.BREAK;
+        }
+        return undefined;
+      }
+      if (!isScalar(node)) {
+        tagError = `config.yaml has invalid ${tag} scalar`;
+        return visit.BREAK;
+      }
+      if (tag === "tag:yaml.org,2002:int" && !isValidDynaconfTaggedInt(node)) {
+        tagError = "config.yaml has invalid !!int scalar";
+        return visit.BREAK;
+      }
+      if (tag === "tag:yaml.org,2002:float" && !isValidDynaconfTaggedFloat(node)) {
+        tagError = "config.yaml has invalid !!float scalar";
+        return visit.BREAK;
+      }
+      if (tag === "tag:yaml.org,2002:bool" && typeof node.value !== "boolean") {
+        tagError = "config.yaml has invalid !!bool scalar";
+        return visit.BREAK;
+      }
+      if (tag === "tag:yaml.org,2002:null" && node.value !== null) {
+        tagError = "config.yaml has invalid !!null scalar";
+        return visit.BREAK;
+      }
+      if (
+        tag === "tag:yaml.org,2002:timestamp" &&
+        (typeof node.value !== "string" || !DYNACONF_PLAIN_TIMESTAMP_RE.test(node.value))
+      ) {
+        tagError = "config.yaml has invalid !!timestamp scalar";
+        return visit.BREAK;
+      }
+      if (tag === "tag:yaml.org,2002:binary") {
+        const src = (node as { srcToken?: { source?: string } }).srcToken?.source;
+        if (typeof src === "string" && !/^[A-Za-z0-9+/=\s]*$/.test(src)) {
+          tagError = "config.yaml has invalid !!binary scalar";
+          return visit.BREAK;
+        }
+      }
+      return undefined;
+    },
+  });
+  return tagError;
+}
+
+export function validateBazarrYamlForDynaconf(
+  yamlText: string,
+): { ok: true } | { ok: false; reason: string } {
+  const doc = parseBazarrYamlDocument(yamlText);
+  const err = validateYamlDocForDynaconf(doc);
+  return err ? { ok: false, reason: err } : { ok: true };
+}
+
 function formatDiagnosticValue(value: unknown): string {
   if (typeof value === "bigint") return value.toString();
   return JSON.stringify(value);
@@ -271,10 +406,12 @@ function formatDiagnosticValue(value: unknown): string {
 
 /**
  * Validate that an existing Bazarr+ config.yaml is a readable YAML mapping with
- * an explicit `auth.type` (`"form"`, `"basic"`, or deliberate `null`), no
- * conflicting top-level Dynaconf section overrides (`AUTH`, `auth.type`,
- * `auth__type`, etc.), and no plaintext `auth.username` / `auth.password`
- * starting with a pinned Dynaconf 3.2.13 converter prefix.
+ * valid Dynaconf-constructible YAML, an explicit `auth.type` (`"form"`,
+ * `"basic"`, or deliberate `null`), no conflicting top-level Dynaconf section
+ * overrides (`AUTH`, `auth.type`, `auth__type`, etc.), and no plaintext
+ * `auth.username`, `auth.password`, `general.flask_secret_key`, or
+ * `general.secrets_encryption_key` starting with a pinned Dynaconf 3.2.13
+ * converter prefix.
  * Bazarr+ defaults missing `auth.type` to `None` (unauthenticated UI with API
  * key exposed), so incomplete or malformed configs must not be deployed blindly.
  */
@@ -292,19 +429,9 @@ export function validateBazarrAuthConfig(
     };
   }
   const doc = parseBazarrYamlDocument(yamlText);
-  if (doc.errors.length > 0) {
-    return { ok: false, reason: "config.yaml is not valid YAML" };
-  }
-  if (!isMap(doc.contents)) {
-    return { ok: false, reason: "config.yaml is not a YAML mapping" };
-  }
-  // Validate full YAML construction (catching unresolved aliases like `*missing`
-  // and invalid merge sources like `<<: 123` that `parseDocument` defers until
-  // `toJS()`).
-  try {
-    doc.toJS();
-  } catch {
-    return { ok: false, reason: "config.yaml is not valid YAML" };
+  const syntaxError = validateYamlDocForDynaconf(doc);
+  if (syntaxError) {
+    return { ok: false, reason: syntaxError };
   }
   const authSection = getSectionNode(doc, "auth");
   if (!authSection) {
@@ -333,6 +460,31 @@ export function validateBazarrAuthConfig(
         ok: false,
         reason: `config.yaml has auth.${field} starting with a Dynaconf conversion directive that Bazarr+ cannot load literally`,
       };
+    }
+  }
+  const generalSection = getSectionNode(doc, "general");
+  if (generalSection) {
+    for (const field of ["flask_secret_key", "secrets_encryption_key"] as const) {
+      const res = resolveDynaconfStringScalar(
+        doc,
+        getMapEntryWithMerge(doc, generalSection, field),
+      );
+      if (res.kind === "non-string" && field === "flask_secret_key") {
+        return {
+          ok: false,
+          reason: `config.yaml has non-string general.flask_secret_key (${res.reason})`,
+        };
+      }
+      if (
+        res.kind === "string" &&
+        !isEncryptedBazarrSecret(res.value) &&
+        isDynaconfConverterDirective(res.value)
+      ) {
+        return {
+          ok: false,
+          reason: `config.yaml has general.${field} starting with a Dynaconf conversion directive that Bazarr+ cannot load literally`,
+        };
+      }
     }
   }
   return { ok: true };
@@ -1140,7 +1292,11 @@ export function mergeBazarrConfig(
   mergeOpts: MergeBazarrConfigOptions = {},
 ): string {
   const outDoc = parseBazarrYamlDocument(existingYaml);
-  if (outDoc.errors.length > 0 || !isMap(outDoc.contents)) {
+  const syntaxError = validateYamlDocForDynaconf(outDoc);
+  if (syntaxError) {
+    throw new Error(`existing Bazarr ${syntaxError}`);
+  }
+  if (!isMap(outDoc.contents)) {
     throw new Error("existing Bazarr config.yaml is not a YAML mapping");
   }
   const sectionConflicts = findConflictingSectionsInDoc(outDoc);

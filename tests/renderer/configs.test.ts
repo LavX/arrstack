@@ -985,22 +985,32 @@ describe("bazarr config.yaml", () => {
     expect(ADMIN_USERNAME_RE.test("admin@example.com")).toBe(true);
     expect(isDynaconfConverterDirective("admin@example.com")).toBe(false);
 
-    // validateBazarrAuthConfig rejects unresolved aliases (`*missing`), invalid merge
-    // sources (`<<: 123`), and numeric auth.type (`123`) cleanly without throwing on BigInt.
-    expect(
-      validateBazarrAuthConfig("auth:\n  type: form\n  username: *missing\n  apikey: abc\n").ok,
-    ).toBe(false);
-    expect(validateBazarrAuthConfig("auth:\n  type: form\n  <<: 123\n").ok).toBe(false);
+    // validateBazarrAuthConfig and mergeBazarrConfig reject unresolved aliases (`*missing`),
+    // invalid merge sources (`<<: 123`), unsupported explicit tags (`!custom`), invalid tagged
+    // scalars (`!!int bad`), converter-prefixed Flask secrets (`@integer`), and numeric
+    // auth.type (`123`) cleanly without throwing on BigInt.
+    for (const invalidConstructionYaml of [
+      "auth:\n  type: form\n  username: *missing\n  apikey: abc\n",
+      "auth:\n  type: form\n  apikey: abc\n  <<: 123\n",
+      "auth:\n  type: !custom form\n  apikey: abc\n",
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!int bad\n",
+    ]) {
+      expect(validateBazarrAuthConfig(invalidConstructionYaml).ok).toBe(false);
+      expect(() =>
+        mergeBazarrConfig(invalidConstructionYaml, opts, { syncCredentials: true }),
+      ).toThrow();
+    }
     const numTypeCheck = validateBazarrAuthConfig("auth:\n  type: 123\n  apikey: abc\n");
     expect(numTypeCheck.ok).toBe(false);
     if (!numTypeCheck.ok) {
       expect(numTypeCheck.reason).toContain("123");
     }
 
-    // readExistingBazarrFlaskSecret rejects converter-prefixed Flask secrets (`@integer`),
-    // and mergeBazarrConfig replaces them with opts.flaskSecretKey.
+    // readExistingBazarrFlaskSecret and validateBazarrAuthConfig reject converter-prefixed
+    // Flask secrets (`@integer`), and mergeBazarrConfig replaces them with opts.flaskSecretKey.
     const badFlaskYaml =
       'auth:\n  type: form\n  apikey: abc\ngeneral:\n  flask_secret_key: "@integer"\n';
+    expect(validateBazarrAuthConfig(badFlaskYaml).ok).toBe(false);
     expect(readExistingBazarrFlaskSecret(badFlaskYaml)).toBeUndefined();
     const repairedFlaskYaml = mergeBazarrConfig(badFlaskYaml, opts, { syncCredentials: true });
     expect(repairedFlaskYaml).not.toContain("@integer");

@@ -2117,6 +2117,18 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
       "auth:\n  type: 123\n  apikey: abc\n",
       /invalid auth\.type \(123\)/i,
     ],
+    [
+      'auth:\n  type: form\n  apikey: abc\ngeneral:\n  flask_secret_key: "@integer"\n',
+      /general\.flask_secret_key.*Dynaconf conversion directive/i,
+    ],
+    [
+      "auth:\n  type: !custom form\n  apikey: abc\n",
+      /unsupported YAML tag \(!custom\)/i,
+    ],
+    [
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!int bad\n",
+      /invalid !!int scalar/i,
+    ],
   ] as const) {
     const badAuthDir = makeInstallDir(true, false);
     seedBazarrConfig(badAuthDir, badAuthYaml);

@@ -44,6 +44,7 @@ import {
   readExistingBazarrSessionGeneration,
   hasEncryptedBazarrApiKey,
   validateBazarrAuthConfig,
+  validateBazarrYamlForDynaconf,
   validateExistingBazarrApiKeyForHttp,
   type BazarrConfigOptions,
   type MergeBazarrConfigOptions,
@@ -516,6 +517,12 @@ export async function runInstall(
         );
       }
       if (preflightBazarrRaw !== null && !isEmptyBazarrYaml(preflightBazarrRaw)) {
+        const preflightSyntax = validateBazarrYamlForDynaconf(preflightBazarrRaw);
+        if (!preflightSyntax.ok) {
+          throw new Error(
+            `Bazarr+ configuration at ${preflightBazarrPath} is invalid (${preflightSyntax.reason}). Fix ${preflightBazarrPath} or restore it from backup before re-running.`,
+          );
+        }
         const preflightSectionConflicts = findConflictingBazarrSections(preflightBazarrRaw);
         if (preflightSectionConflicts.length > 0) {
           throw new Error(

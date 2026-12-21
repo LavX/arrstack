@@ -3019,6 +3019,33 @@ describe("runInstall (Bazarr+ 2.8.3 reconfigure, restart safety, OCI cleanup, le
           expect(existsSync(join(caseConflictDir, "install.log"))).toBe(false);
         }
 
+        // Malformed existing config.yaml (`<<: 123`, `*missing`, `!custom`, `!!int bad`)
+        // aborts runInstall in preflight BEFORE creating install.log or merging.
+        for (const badSyntaxYaml of [
+          "auth:\n  type: form\n  apikey: abc\n  <<: 123\n",
+          "auth:\n  type: form\n  username: *missing\n  apikey: abc\n",
+          "auth:\n  type: !custom form\n  apikey: abc\n",
+          "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!int bad\n",
+        ]) {
+          const badSyntaxDir = mkdtempSync(join(tmpdir(), "arrstack-bad-syntax-"));
+          const badSyntaxStorage = mkdtempSync(join(tmpdir(), "arrstack-bad-syntax-storage-"));
+          dirsToClean.push(badSyntaxDir, badSyntaxStorage);
+          const bsCfgDir = join(badSyntaxDir, "config", "bazarr", "config");
+          mkdirSync(bsCfgDir, { recursive: true });
+          writeFileSync(join(bsCfgDir, "config.yaml"), badSyntaxYaml);
+          writeState(badSyntaxDir, {
+            ...baseState,
+            install_dir: badSyntaxDir,
+            storage_root: badSyntaxStorage,
+            services_enabled: ["bazarr"],
+            install_completed_at: "2026-12-19T00:00:00.000Z",
+          });
+          await expect(
+            runInstall(readState(badSyntaxDir)!, "AdminPass123!", () => {}),
+          ).rejects.toThrow(/is invalid/i);
+          expect(existsSync(join(badSyntaxDir, "install.log"))).toBe(false);
+        }
+
         // Recovery over missing config.yaml with an invalid persisted state.api_keys.bazarr
         // (`"@int"` or ciphertext `"enc:v1:stale"`) or directive Flask secret (`"@integer"`)
         // mints fresh valid 32-hex values instead of writing unusable values into YAML.

@@ -2045,6 +2045,11 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
     'auth:\n  type: form\n  apikey: "  padded-key  "\n',
     'auth:\n  type: form\n  apikey: "   "\n',
     'auth:\n  type: form\n  apikey: "\u00a0"\n',
+    'auth:\n  type: form\n  apikey: " enc:v1:abc"\n',
+    'auth:\n  type: form\n  apikey: "enc:v2:bad "\n',
+    "auth:\n  type: form\n  apikey: 0b1101\n",
+    "auth:\n  type: form\n  apikey: 1_000\n",
+    "auth:\n  type: form\n  apikey: 2026-01-01\n",
     "auth:\n  type: form\n  apikey: !!int 123\n",
   ]) {
     const paddedKeyDir = makeInstallDir(true, false);

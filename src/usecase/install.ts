@@ -254,6 +254,16 @@ export function writeBazarrConfigFile(
     );
   }
   const writtenAuthType = readExistingBazarrAuthType(content);
+  if (mergeOpts.forceAuthType !== undefined && writtenAuthType !== mergeOpts.forceAuthType) {
+    throw new Error(
+      `refusing to write Bazarr config.yaml: auth.type (${JSON.stringify(writtenAuthType)}) does not match required auth.type (${JSON.stringify(mergeOpts.forceAuthType)})`,
+    );
+  }
+  if (opts.authType !== undefined && writtenAuthType !== opts.authType) {
+    throw new Error(
+      `refusing to write Bazarr config.yaml: auth.type (${JSON.stringify(writtenAuthType)}) does not match expected auth.type (${JSON.stringify(opts.authType)})`,
+    );
+  }
   if (
     (outcome === "created" || mergeOpts.syncCredentials) &&
     writtenAuthType !== null &&

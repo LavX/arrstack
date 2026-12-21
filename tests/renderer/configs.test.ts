@@ -912,23 +912,66 @@ describe("bazarr config.yaml", () => {
     expect(isHttpHeaderSafeBazarrApiKey("ключ")).toBe(false);
     expect(isHttpHeaderSafeBazarrApiKey("abc\u00a0")).toBe(false);
 
-    // validateExistingBazarrApiKeyForHttp distinguishes absent/null/undecryptable keys
-    // from whitespace-only, non-string, padded, control, or non-ASCII existing keys.
+    // validateExistingBazarrApiKeyForHttp distinguishes absent/null/undecryptable enc:v1: keys
+    // from whitespace-only, Dynaconf non-string (0b1101, 1_000, !!int 1_000, 2026-01-01, =),
+    // non-v1 / whitespace-padded enc:v1: plaintext keys, padded, control, or non-ASCII keys.
     expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n").ok).toBe(true);
     expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: null\n").ok).toBe(true);
     expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: valid-key-123\n").ok).toBe(true);
+    expect(validateExistingBazarrApiKeyForHttp('auth:\n  type: form\n  apikey: "1_000"\n').ok).toBe(true);
+    expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: !!str 1_000\n").ok).toBe(true);
+    expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: _1\n").ok).toBe(true);
     expect(validateExistingBazarrApiKeyForHttp("auth:\n  type: form\n  apikey: enc:v1:undecryptable\n").ok).toBe(true);
     for (const badYaml of [
       'auth:\n  type: form\n  apikey: ""\n',
       'auth:\n  type: form\n  apikey: "   "\n',
       'auth:\n  type: form\n  apikey: "\u00a0"\n',
       'auth:\n  type: form\n  apikey: "  padded  "\n',
+      'auth:\n  type: form\n  apikey: " enc:v1:abc"\n',
+      'auth:\n  type: form\n  apikey: "enc:v2:bad "\n',
       'auth:\n  type: form\n  apikey: "a東b"\n',
+      "auth:\n  type: form\n  apikey: 0b1101\n",
+      "auth:\n  type: form\n  apikey: 1_000\n",
+      "auth:\n  type: form\n  apikey: !!int 1_000\n",
+      "auth:\n  type: form\n  apikey: 2026-01-01\n",
+      "auth:\n  type: form\n  apikey: 1_000.5\n",
+      "auth:\n  type: form\n  apikey: =\n",
       "auth:\n  type: form\n  apikey: !!int 123\n",
       "auth:\n  type: form\n  apikey: !!bool true\n",
+      "d: &d { apikey: 0b1101 }\nauth:\n  <<: *d\n  type: form\n",
     ]) {
       expect(validateExistingBazarrApiKeyForHttp(badYaml).ok).toBe(false);
     }
+    // Padded or non-v1 enc:v* plaintext keys are NOT treated as encrypted ciphertext.
+    expect(readExistingBazarrApiKey('auth:\n  type: form\n  apikey: " enc:v1:abc"\n')).toBe(" enc:v1:abc");
+    expect(readExistingBazarrApiKey('auth:\n  type: form\n  apikey: "enc:v2:bad "\n')).toBe("enc:v2:bad ");
+
+    // Aliased mapping keys (`*k: null`) are materialized before mutation so no duplicate
+    // keys are emitted and auth.type: null is preserved.
+    const aliasedKeyYaml = "key: &k type\nauth:\n  *k : null\n  apikey: abc\n";
+    const mergedAliasedKey = mergeBazarrConfig(aliasedKeyYaml, opts, { syncCredentials: true });
+    const parsedAliasedKey = YAML.parse(mergedAliasedKey, { merge: true });
+    expect(parsedAliasedKey.auth.type).toBeNull();
+    expect(parsedAliasedKey.auth.apikey).toBe("abc");
+    expect(mergedAliasedKey).not.toContain("*k");
+
+    // Replacing anchored collections (`apikey: &a [foo]`) or invalid anchored sections
+    // (`general: &a null`) rescues external aliases instead of leaving dangling anchors.
+    const anchoredCollectionYaml = "auth:\n  type: form\n  apikey: &a [foo]\nother: *a\n";
+    const parsedAnchoredCollection = YAML.parse(
+      mergeBazarrConfig(anchoredCollectionYaml, opts, { syncCredentials: true }),
+      { merge: true },
+    );
+    expect(parsedAnchoredCollection.auth.apikey).toBe(opts.bazarrApiKey);
+    expect(parsedAnchoredCollection.other).toEqual(["foo"]);
+
+    const anchoredBadSectionYaml = "auth: {type: form, apikey: good}\ngeneral: &a null\nother: *a\n";
+    const parsedAnchoredBadSection = YAML.parse(
+      mergeBazarrConfig(anchoredBadSectionYaml, opts, { syncCredentials: true }),
+      { merge: true },
+    );
+    expect(parsedAnchoredBadSection.other).toBeNull();
+    expect(parsedAnchoredBadSection.general.setup_complete).toBe(true);
 
     // Port validation enforces Bazarr+'s 1..65535 integer range (preserving `9_999`, replacing `65536`),
     // and whitespace-only credentials are replaced even when syncCredentials is false.

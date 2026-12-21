@@ -53,14 +53,15 @@ export interface MergeBazarrConfigOptions {
   forceAuthType?: "form" | "basic";
 }
 
-// Bazarr+ 2.8+ encrypts stored secrets in config.yaml with a versioned prefix
-// (e.g. "enc:v1:..."). Those ciphertexts cannot be used directly as X-API-KEY.
-const ENCRYPTED_SECRET_RE = /^enc:v\d+:/;
+// Bazarr+ 2.8+ encrypts stored secrets in config.yaml with exact prefix
+// "enc:v1:" (bazarr/secret_store/crypto.py:54,150-157: SECRET_MARKER_PREFIX,
+// `isinstance(value, str) and value.startswith("enc:v1:")`, without trimming
+// or matching other version prefixes).
 const FERNET_PREFIX = "enc:v1:";
 const URLSAFE_B64_RE = /^[A-Za-z0-9_-]+=*$/;
 
 export function isEncryptedBazarrSecret(value: unknown): boolean {
-  return typeof value === "string" && ENCRYPTED_SECRET_RE.test(value.trim());
+  return typeof value === "string" && value.startsWith(FERNET_PREFIX);
 }
 
 // Decrypt a Bazarr+ 2.8+ Fernet secret ("enc:v1:<urlsafe-b64 token>") using
@@ -75,9 +76,8 @@ export function decryptBazarrFernetSecret(
   value: string,
   masterKey: string,
 ): string | undefined {
-  const trimmed = value.trim();
-  if (!trimmed.startsWith(FERNET_PREFIX) || !masterKey) return undefined;
-  const tokenText = trimmed.slice(FERNET_PREFIX.length);
+  if (!value.startsWith(FERNET_PREFIX) || !masterKey) return undefined;
+  const tokenText = value.slice(FERNET_PREFIX.length);
   if (!tokenText || !URLSAFE_B64_RE.test(tokenText)) return undefined;
 
   try {
@@ -214,27 +214,125 @@ export function validateBazarrAuthConfig(
   return { ok: true };
 }
 
+// Implicit non-string plain-scalar patterns in Dynaconf 3.2.13's vendored
+// ruamel.yaml.resolver.Resolver (matching exact first-character triggers).
+const DYNACONF_INT_FIRST_CHARS = "+-0123456789";
+const DYNACONF_PLAIN_INT_RE =
+  /^(?:[-+]?0b[01_]+|[-+]?0o?[0-7_]+|[-+]?[0-9_]+|[-+]?0x[0-9a-fA-F_]+)$/;
+const DYNACONF_FLOAT_FIRST_CHARS = "+-.0123456789";
+const DYNACONF_PLAIN_FLOAT_RE =
+  /^(?:[-+]?[0-9][0-9_]*\.[0-9_]*(?:[eE][-+]?[0-9]+)?|[-+]?[0-9][0-9_]*(?:[eE][-+]?[0-9]+)|[-+]?\.[0-9_]+(?:[eE][-+][0-9]+)?|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$/;
+const DYNACONF_TIMESTAMP_FIRST_CHARS = "0123456789";
+const DYNACONF_PLAIN_TIMESTAMP_RE =
+  /^(?:[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt]|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]*)?(?:[ \t]*(?:Z|[-+][0-9]{1,2}(?::[0-9]{2})?))?)$/;
+
+type DynaconfStringResolution =
+  | { kind: "absent" }
+  | { kind: "string"; value: string }
+  | { kind: "non-string"; reason: string };
+
+// Resolve a YAML AST node according to Bazarr+'s pinned Dynaconf 3.2.13
+// vendored ruamel safe_load string semantics so plain scalars like `0b1101`,
+// `1_000`, `2026-01-01`, `1_000.5`, `=`, or explicitly tagged `!!int 1_000`
+// are classified as non-strings just as Dynaconf resolves them.
+function resolveDynaconfStringScalar(
+  doc: YAML.Document,
+  node: unknown,
+): DynaconfStringResolution {
+  const resolved = resolveYamlNode(doc, node);
+  if (resolved === undefined) return { kind: "absent" };
+  if (!isScalar(resolved)) {
+    return { kind: "non-string", reason: "value is not a string scalar" };
+  }
+  if (resolved.tag) {
+    if (resolved.tag === "tag:yaml.org,2002:null") {
+      return { kind: "absent" };
+    }
+    if (resolved.tag !== "tag:yaml.org,2002:str") {
+      return {
+        kind: "non-string",
+        reason: `value has non-string YAML tag (${resolved.tag})`,
+      };
+    }
+    return { kind: "string", value: String(resolved.value ?? "") };
+  }
+  if (resolved.value === null || resolved.value === undefined) {
+    return { kind: "absent" };
+  }
+  if (typeof resolved.value !== "string") {
+    return { kind: "non-string", reason: "value is not a string" };
+  }
+  if (resolved.type === Scalar.PLAIN || resolved.type === undefined) {
+    const raw = resolved.value;
+    if (raw === "=") {
+      return {
+        kind: "non-string",
+        reason: "unquoted '=' is a YAML value indicator rejected by Dynaconf",
+      };
+    }
+    const first = raw[0] ?? "";
+    if (DYNACONF_INT_FIRST_CHARS.includes(first) && DYNACONF_PLAIN_INT_RE.test(raw)) {
+      return {
+        kind: "non-string",
+        reason: "unquoted numeric literal is parsed as an integer by Dynaconf",
+      };
+    }
+    if (DYNACONF_FLOAT_FIRST_CHARS.includes(first) && DYNACONF_PLAIN_FLOAT_RE.test(raw)) {
+      return {
+        kind: "non-string",
+        reason: "unquoted float literal is parsed as a float by Dynaconf",
+      };
+    }
+    if (
+      DYNACONF_TIMESTAMP_FIRST_CHARS.includes(first) &&
+      DYNACONF_PLAIN_TIMESTAMP_RE.test(raw)
+    ) {
+      return {
+        kind: "non-string",
+        reason: "unquoted timestamp literal is parsed as a date/datetime by Dynaconf",
+      };
+    }
+  }
+  return { kind: "string", value: resolved.value };
+}
+
+function getSectionNode(doc: YAML.Document, sectionName: string): YAMLMap | undefined {
+  if (!isMap(doc.contents)) return undefined;
+  const raw = getMapEntryWithMerge(doc, doc.contents, sectionName);
+  const resolved = resolveYamlNode(doc, raw);
+  return isMap(resolved) ? resolved : undefined;
+}
+
 // Read auth.apikey from an existing Bazarr+ config.yaml. Supports both
 // plaintext keys and Bazarr+ 2.8+ Fernet-encrypted keys ("enc:v1:...") when
 // general.secrets_encryption_key is present. Never returns raw ciphertext.
 export function readExistingBazarrApiKey(existingYaml: string): string | undefined {
   try {
-    const parsed = YAML.parse(existingYaml, { merge: true }) as {
-      auth?: { apikey?: unknown };
-      general?: { secrets_encryption_key?: unknown };
-    } | null;
-    const key = parsed?.auth?.apikey;
-    if (typeof key !== "string" || key.trim().length === 0) return undefined;
+    const doc = YAML.parseDocument(existingYaml, { intAsBigInt: true, merge: true });
+    if (doc.errors.length > 0 || !isMap(doc.contents)) return undefined;
+    const authSection = getSectionNode(doc, "auth");
+    if (!authSection) return undefined;
+    const keyRes = resolveDynaconfStringScalar(
+      doc,
+      getMapEntryWithMerge(doc, authSection, "apikey"),
+    );
+    if (keyRes.kind !== "string" || keyRes.value.trim().length === 0) return undefined;
+    const key = keyRes.value;
     if (!isEncryptedBazarrSecret(key)) {
       // Preserve plaintext API key verbatim (Bazarr+'s _safe_apikey_compare
       // compares X-API-KEY byte-for-byte without trimming).
       return key;
     }
-    const masterKey = parsed?.general?.secrets_encryption_key;
-    if (typeof masterKey !== "string" || !masterKey.trim()) {
+    const generalSection = getSectionNode(doc, "general");
+    if (!generalSection) return undefined;
+    const masterRes = resolveDynaconfStringScalar(
+      doc,
+      getMapEntryWithMerge(doc, generalSection, "secrets_encryption_key"),
+    );
+    if (masterRes.kind !== "string" || !masterRes.value.trim()) {
       return undefined;
     }
-    const decrypted = decryptBazarrFernetSecret(key, masterKey);
+    const decrypted = decryptBazarrFernetSecret(key, masterRes.value);
     return decrypted !== undefined && decrypted.trim().length > 0 ? decrypted : undefined;
   } catch {
     return undefined;
@@ -259,28 +357,32 @@ export function isHttpHeaderSafeBazarrApiKey(value: string): boolean {
 }
 
 // Validate that any existing auth.apikey in config.yaml (plaintext or
-// Fernet-decrypted) is HTTP-header-safe for X-API-KEY. Used by `update`
-// pre-deploy (which does not rewrite or repair blank/non-string keys in
-// config.yaml). Missing/null keys and undecryptable ciphertexts pass so
-// normal bootstrap or encrypted-key recovery handles them.
+// Fernet-decrypted) is a Dynaconf-valid string and HTTP-header-safe for
+// X-API-KEY. Used by `update` pre-deploy (which does not rewrite or repair
+// blank/non-string keys in config.yaml). Missing/null keys and undecryptable
+// `enc:v1:` ciphertexts pass so normal bootstrap or encrypted-key recovery
+// handles them.
 export function validateExistingBazarrApiKeyForHttp(
   existingYaml: string,
 ): { ok: true } | { ok: false; reason: string } {
   try {
-    const parsed = YAML.parse(existingYaml, { merge: true }) as {
-      auth?: { apikey?: unknown };
-      general?: { secrets_encryption_key?: unknown };
-    } | null;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    const doc = YAML.parseDocument(existingYaml, { intAsBigInt: true, merge: true });
+    if (doc.errors.length > 0 || !isMap(doc.contents)) {
       return { ok: true };
     }
-    const rawKey = parsed.auth?.apikey;
-    if (rawKey === undefined || rawKey === null) {
+    const authSection = getSectionNode(doc, "auth");
+    if (!authSection) return { ok: true };
+    const keyRes = resolveDynaconfStringScalar(
+      doc,
+      getMapEntryWithMerge(doc, authSection, "apikey"),
+    );
+    if (keyRes.kind === "absent") {
       return { ok: true };
     }
-    if (typeof rawKey !== "string") {
-      return { ok: false, reason: "auth.apikey is not a string" };
+    if (keyRes.kind === "non-string") {
+      return { ok: false, reason: `auth.apikey ${keyRes.reason}` };
     }
+    const rawKey = keyRes.value;
     if (!isEncryptedBazarrSecret(rawKey)) {
       if (!isHttpHeaderSafeBazarrApiKey(rawKey)) {
         return {
@@ -291,11 +393,16 @@ export function validateExistingBazarrApiKeyForHttp(
       }
       return { ok: true };
     }
-    const masterKey = parsed.general?.secrets_encryption_key;
-    if (typeof masterKey !== "string" || !masterKey.trim()) {
+    const generalSection = getSectionNode(doc, "general");
+    if (!generalSection) return { ok: true };
+    const masterRes = resolveDynaconfStringScalar(
+      doc,
+      getMapEntryWithMerge(doc, generalSection, "secrets_encryption_key"),
+    );
+    if (masterRes.kind !== "string" || !masterRes.value.trim()) {
       return { ok: true };
     }
-    const decrypted = decryptBazarrFernetSecret(rawKey, masterKey);
+    const decrypted = decryptBazarrFernetSecret(rawKey, masterRes.value);
     if (decrypted !== undefined && !isHttpHeaderSafeBazarrApiKey(decrypted)) {
       return {
         ok: false,
@@ -311,8 +418,15 @@ export function validateExistingBazarrApiKeyForHttp(
 
 export function hasEncryptedBazarrApiKey(existingYaml: string): boolean {
   try {
-    const parsed = YAML.parse(existingYaml, { merge: true }) as { auth?: { apikey?: unknown } } | null;
-    return isEncryptedBazarrSecret(parsed?.auth?.apikey);
+    const doc = YAML.parseDocument(existingYaml, { intAsBigInt: true, merge: true });
+    if (doc.errors.length > 0 || !isMap(doc.contents)) return false;
+    const authSection = getSectionNode(doc, "auth");
+    if (!authSection) return false;
+    const keyRes = resolveDynaconfStringScalar(
+      doc,
+      getMapEntryWithMerge(doc, authSection, "apikey"),
+    );
+    return keyRes.kind === "string" && isEncryptedBazarrSecret(keyRes.value);
   } catch {
     return false;
   }
@@ -453,8 +567,20 @@ function cloneMaterialized(
   return node;
 }
 
+// Materialize any aliased mapping keys (`*k: value`) in `map` to cloned
+// resolved keys so `YAMLMap.has()` / `getIn()` / `setIn()` match the same
+// keys as Dynaconf / ruamel instead of appending duplicate literal keys.
+function materializeAliasedKeysInMap(doc: YAML.Document, map: YAMLMap): void {
+  for (const pair of map.items) {
+    if (isAlias(pair.key)) {
+      pair.key = cloneMaterialized(doc, pair.key);
+    }
+  }
+}
+
 // Look up a key in a YAMLMap, following YAML 1.1 `<<` merge keys (single alias
-// or sequence of aliases) in standard precedence order without mutating the AST.
+// or sequence of aliases) and aliased mapping keys in standard precedence order
+// without mutating the AST.
 function getMapEntryWithMerge(
   doc: YAML.Document,
   map: YAMLMap,
@@ -463,8 +589,11 @@ function getMapEntryWithMerge(
 ): unknown {
   if (visited.has(map)) return undefined;
   visited.add(map);
-  if (map.has(keyName)) {
-    return map.get(keyName, true);
+  for (const pair of map.items) {
+    if (isYamlMergeKey(pair.key)) continue;
+    if (getYamlKeyValue(doc, pair.key) === keyName) {
+      return pair.value;
+    }
   }
   for (const pair of map.items) {
     if (!isYamlMergeKey(pair.key)) continue;
@@ -836,9 +965,11 @@ export function mergeBazarrConfig(
   if (outDoc.errors.length > 0 || !isMap(outDoc.contents)) {
     throw new Error("existing Bazarr config.yaml is not a YAML mapping");
   }
-  // Expand any root-level `<<:` merge keys first so inherited top-level
-  // sections (`auth`, `general`, `sonarr`, `radarr`) are materialized before
-  // section edits instead of being shadowed by empty replacement maps.
+  // Materialize root-level aliased keys and expand root-level `<<:` merge keys
+  // first so inherited or aliased top-level sections (`auth`, `general`,
+  // `sonarr`, `radarr`) are materialized before section edits instead of being
+  // duplicated or shadowed by empty replacement maps.
+  materializeAliasedKeysInMap(outDoc, outDoc.contents);
   expandMergeKeysInMap(outDoc, outDoc.contents);
 
   const ensureSection = (name: string): void => {
@@ -848,6 +979,7 @@ export function mergeBazarrConfig(
       if (isMap(resolved)) {
         const cloned = cloneMaterialized(outDoc, resolved);
         if (isMap(cloned)) {
+          materializeAliasedKeysInMap(outDoc, cloned);
           expandMergeKeysInMap(outDoc, cloned);
           outDoc.set(name, cloned);
           return;
@@ -855,6 +987,7 @@ export function mergeBazarrConfig(
       }
     }
     if (isMap(existing)) {
+      materializeAliasedKeysInMap(outDoc, existing);
       // If this section itself carries an anchor (e.g. `sonarr: &arr { ... }`)
       // referenced by another section (`radarr: { <<: *arr }`) or untouched key,
       // materialize those aliases against the ORIGINAL unedited map BEFORE
@@ -864,6 +997,13 @@ export function mergeBazarrConfig(
       }
       expandMergeKeysInMap(outDoc, existing);
       return;
+    }
+    if (existing !== undefined) {
+      // Rescue every anchor inside an invalid non-map section (e.g.
+      // `general: &a null`, `sonarr: &s [bad]`) before replacing it so
+      // external aliases never become dangling references.
+      const removedAnchors = collectAnchoredNodes(existing);
+      rescueAliasesToNodes(outDoc, removedAnchors, existing);
     }
     outDoc.set(name, outDoc.createNode({}));
   };
@@ -880,6 +1020,10 @@ export function mergeBazarrConfig(
   }
   const isNonEmptyString = (val: unknown): val is string =>
     typeof val === "string" && val.trim().length > 0;
+  const isValidDynaconfNonEmptyString = (section: string, key: string): boolean => {
+    const res = resolveDynaconfStringScalar(outDoc, outDoc.getIn([section, key], true));
+    return res.kind === "string" && res.value.trim().length > 0;
+  };
   // Bazarr+ validates Sonarr/Radarr ports as integers in 1..65535
   // (bazarr/app/config.py:1110, 1194).
   const isValidBazarrPort = (section: string, key: string): boolean => {
@@ -901,23 +1045,27 @@ export function mergeBazarrConfig(
     if (isScalar(existing)) {
       if (existing.comment) fresh.comment = existing.comment;
       if (existing.commentBefore) fresh.commentBefore = existing.commentBefore;
-      if (existing.anchor) {
-        if (preserveAnchorRef) {
-          fresh.anchor = existing.anchor;
-        } else {
-          // Materialize aliases referencing this anchored scalar with its
-          // original pre-edit value before overwriting so edits to one service
-          // (e.g. `sonarr.ip: &host ""`, `sonarr.apikey: &key ""`) never leak
-          // into sibling sections (`radarr.ip: *host`, `radarr.apikey: *key`).
-          rescueAliasesToNodes(outDoc, new Set([existing]), existing);
-        }
+      if (existing.anchor && preserveAnchorRef) {
+        fresh.anchor = existing.anchor;
+      } else if (existing.anchor) {
+        // Materialize aliases referencing this anchored scalar with its
+        // original pre-edit value before overwriting so edits to one service
+        // (e.g. `sonarr.ip: &host ""`, `sonarr.apikey: &key ""`) never leak
+        // into sibling sections (`radarr.ip: *host`, `radarr.apikey: *key`).
+        rescueAliasesToNodes(outDoc, new Set([existing]), existing);
       }
+    } else if (existing !== undefined) {
+      // Replacing a malformed anchored collection (e.g. `apikey: &a [foo]`)
+      // must rescue every anchor inside that subtree before overwriting so
+      // external aliases never become dangling references.
+      const removedAnchors = collectAnchoredNodes(existing);
+      rescueAliasesToNodes(outDoc, removedAnchors, existing);
     }
     outDoc.setIn(path, fresh);
   };
 
   ensureSection("auth");
-  if (mergeOpts.forceApiKey || !isNonEmptyString(getVal("auth", "apikey"))) {
+  if (mergeOpts.forceApiKey || !isValidDynaconfNonEmptyString("auth", "apikey")) {
     replaceScalarClean(["auth", "apikey"], opts.bazarrApiKey);
   }
 

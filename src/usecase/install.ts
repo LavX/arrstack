@@ -29,6 +29,10 @@ import { getTemplateSource } from "../renderer/engine.js";
 import { renderCaddyfile } from "../renderer/caddy.js";
 import { renderServarrConfig } from "../renderer/servarr-config.js";
 import {
+  readExistingSportarrApiKey,
+  renderSportarrConfig,
+} from "../renderer/sportarr-config.js";
+import {
   renderBazarrConfig,
   mergeBazarrConfig,
   bazarrConfigMatchesPasswordHash,
@@ -67,6 +71,7 @@ import { linkJellyseerrToArrs } from "../wiring/jellyseerr-arr.js";
 import { seedArrAdmin, ARR_AUTH_TARGETS } from "../wiring/arr-auth.js";
 import { configureTrailarr } from "../wiring/trailarr.js";
 import { configureArr } from "../wiring/sonarr-radarr.js";
+import { configureSportarr, seedSportarrAdmin } from "../wiring/sportarr.js";
 import { configureQbit } from "../wiring/qbittorrent.js";
 import { isNordVpnToken, resolveVpnWireguardKey } from "../wiring/nordvpn.js";
 import { setupJellyfin } from "../wiring/jellyfin.js";
@@ -74,6 +79,7 @@ import { linkJellyseerr } from "../wiring/jellyseerr.js";
 import {
   BazarrSettingsReadValidationError,
   configureBazarrLanguages,
+  configureBazarrSportarr,
   confirmLegacyTranslatorStopped,
   findLegacyTranslatorNotice,
 } from "../wiring/bazarr.js";
@@ -888,6 +894,33 @@ export async function runInstall(
       });
     }
 
+    const sportarrSvc = services.find((s) => s.id === "sportarr");
+    if (sportarrSvc) {
+      const configDir = join(installDir, "config", "sportarr");
+      const sportarrConfigPath = join(configDir, "config.xml");
+      const existingSportarrXml = readRegularFileNoFollow(installDir, sportarrConfigPath);
+      const existingSportarrKey =
+        existingSportarrXml !== null ? readExistingSportarrApiKey(existingSportarrXml) : undefined;
+      if (existingSportarrKey) {
+        // Reuse the live API key and leave Sportarr's config.xml untouched so
+        // existing password hashes and user settings are preserved on reconfigure.
+        apiKeys["sportarr"] = existingSportarrKey;
+      } else if (existingSportarrXml === null || existingSportarrXml.trim().length === 0) {
+        const key =
+          typeof apiKeys["sportarr"] === "string" && apiKeys["sportarr"].trim().length > 0
+            ? apiKeys["sportarr"].trim()
+            : generateApiKey();
+        apiKeys["sportarr"] = key;
+        const xml = renderSportarrConfig({ apiKey: key });
+        atomicWriteFileExclusive(sportarrConfigPath, xml, {
+          mode: 0o600,
+          uid: state.puid,
+          gid: state.pgid,
+          rootDir: installDir,
+        });
+      }
+    }
+
     const bazarrSvc = services.find((s) => s.id === "bazarr");
     if (bazarrSvc) {
       // Bazarr reads its config from $CONFIG_DIR/config/config.yaml (note the
@@ -1574,8 +1607,8 @@ export async function runInstall(
   // Step 12: Integration wiring (Phase 9)
   const has = (id: string) => state.services_enabled.includes(id);
 
-  const extraMediaPaths = (kind: "movies" | "tv") =>
-    state.extra_paths.map((_, i) => `/data/extra-${i}/${kind === "tv" ? "tv" : "movies"}`);
+  const extraMediaPaths = (kind: "movies" | "tv" | "sports") =>
+    state.extra_paths.map((_, i) => `/data/extra-${i}/${kind}`);
 
   // Step 12a: Jellyfin setup (must be first, Jellyseerr depends on it)
   if (has("jellyfin")) {
@@ -1585,6 +1618,13 @@ export async function runInstall(
         { name: "TV Shows", type: "tvshows", paths: ["/data/media/tv", ...extraMediaPaths("tv")] },
         { name: "Music", type: "music", paths: ["/data/media/music"] },
       ];
+      if (has("sportarr")) {
+        libs.push({
+          name: "Sports",
+          type: "tvshows",
+          paths: ["/data/media/sports", ...extraMediaPaths("sports")],
+        });
+      }
       await setupJellyfin(state.admin.username, adminPassword, libs);
     });
   }
@@ -1746,6 +1786,16 @@ export async function runInstall(
     });
   }
 
+  if (has("sportarr") && apiKeys.sportarr) {
+    await runStep("Seeding sportarr admin credentials", onStep, log, async () => {
+      await seedSportarrAdmin({
+        apiKey: apiKeys.sportarr,
+        username: state.admin.username,
+        password: adminPassword,
+      });
+    });
+  }
+
   // Step 12d: Prowlarr wiring
   // Order matters: apps FIRST, then indexers. Prowlarr auto-pushes an indexer
   // to every registered app at creation time; doing the reverse means the
@@ -1753,9 +1803,17 @@ export async function runInstall(
   // re-push existing indexers. FlareSolverr must also be wired before
   // indexers so Cloudflare-gated trackers can actually be probed.
   if (has("prowlarr")) {
-    // Register Sonarr/Radarr first so subsequent indexer creations auto-push.
-    await runStep("Registering Sonarr and Radarr in Prowlarr", onStep, log, async () => {
-      await registerProwlarrApps(apiKeys.prowlarr, apiKeys.sonarr ?? "", apiKeys.radarr ?? "");
+    // Register Sonarr/Radarr (and Sportarr if enabled) first so subsequent
+    // indexer creations auto-push.
+    const appLabel = has("sportarr") ? "Sonarr, Radarr, and Sportarr" : "Sonarr and Radarr";
+    await runStep(`Registering ${appLabel} in Prowlarr`, onStep, log, async () => {
+      await registerProwlarrApps(
+        apiKeys.prowlarr,
+        apiKeys.sonarr ?? "",
+        apiKeys.radarr ?? "",
+        "http://localhost:9696",
+        has("sportarr") ? (apiKeys.sportarr ?? "") : "",
+      );
     });
 
     // Wire FlareSolverr so CF-gated trackers can be probed. The tag id
@@ -1814,6 +1872,30 @@ export async function runInstall(
         qbitPass: adminPassword,
         category: "movies",
         qbitHost: effectiveVpn.enabled ? "gluetun" : "qbittorrent",
+      });
+    });
+  }
+
+  // Step 12g1: Sportarr root folders + download client
+  if (has("sportarr") && apiKeys.sportarr) {
+    await runStep("Configuring Sportarr root folders and download client", onStep, log, async () => {
+      await configureSportarr(apiKeys.sportarr, {
+        rootFolder: "/data/media/sports",
+        extraFolders: state.extra_paths.map((_, i) => `/data/extra-${i}/sports`),
+        qbitUser: state.admin.username,
+        qbitPass: adminPassword,
+        category: "sportarr",
+        qbitHost: effectiveVpn.enabled ? "gluetun" : "qbittorrent",
+      });
+    });
+  }
+
+  // Step 12g1b: Bazarr+ native Sportarr connection (runs after Sportarr is up)
+  if (has("bazarr") && has("sportarr") && apiKeys.bazarr && apiKeys.sportarr) {
+    await runStep("Linking Bazarr+ to Sportarr", onStep, log, async () => {
+      await configureBazarrSportarr({
+        bazarrApiKey: apiKeys.bazarr,
+        sportarrApiKey: apiKeys.sportarr,
       });
     });
   }

@@ -15,6 +15,9 @@ interface AppDefinition {
 
 const RADARR_SYNC_CATEGORIES = [2000, 2010, 2020, 2030, 2040, 2045, 2050, 2060, 2070, 2080];
 const SONARR_SYNC_CATEGORIES = [5030, 5040, 5045, 5090];
+// Sportarr documents using Prowlarr's Sonarr application profile with TV/Sport
+// (5060) and TV HD/UHD categories until native Sportarr app support ships.
+const SPORTARR_SYNC_CATEGORIES = [5000, 5030, 5040, 5045, 5060];
 
 function buildSonarrApp(prowlarrUrl: string, apiKey: string): AppDefinition {
   return {
@@ -44,6 +47,21 @@ function buildRadarrApp(prowlarrUrl: string, apiKey: string): AppDefinition {
       { name: "baseUrl", value: "http://radarr:7878" },
       { name: "apiKey", value: apiKey },
       { name: "syncCategories", value: RADARR_SYNC_CATEGORIES },
+    ],
+  };
+}
+
+function buildSportarrApp(prowlarrUrl: string, apiKey: string): AppDefinition {
+  return {
+    name: "Sportarr",
+    implementation: "Sonarr",
+    configContract: "SonarrSettings",
+    syncLevel: "fullSync",
+    fields: [
+      { name: "prowlarrUrl", value: prowlarrUrl },
+      { name: "baseUrl", value: "http://sportarr:1867" },
+      { name: "apiKey", value: apiKey },
+      { name: "syncCategories", value: SPORTARR_SYNC_CATEGORIES },
     ],
   };
 }
@@ -107,7 +125,8 @@ export async function registerProwlarrApps(
   prowlarrKey: string,
   sonarrKey: string,
   radarrKey: string,
-  baseUrl = "http://localhost:9696"
+  baseUrl = "http://localhost:9696",
+  sportarrKey = "",
 ): Promise<void> {
   const headers = {
     "X-Api-Key": prowlarrKey,
@@ -122,7 +141,7 @@ export async function registerProwlarrApps(
   }
   const existingApps = (await listRes.json()) as Array<{ id: number; name: string }>;
 
-  // prowlarrUrl is validated by Prowlarr from Sonarr/Radarr's perspective,
+  // prowlarrUrl is validated by Prowlarr from Sonarr/Radarr/Sportarr's perspective,
   // so it must resolve from inside those containers. Use the docker service
   // name, not localhost. baseUrl (the installer's outbound target) stays as-is.
   const prowlarrUrl = "http://prowlarr:9696";
@@ -131,6 +150,10 @@ export async function registerProwlarrApps(
 
   await upsertApp(sonarrApp, existingApps, headers, baseUrl);
   await upsertApp(radarrApp, existingApps, headers, baseUrl);
+  if (sportarrKey) {
+    const sportarrApp = buildSportarrApp(prowlarrUrl, sportarrKey);
+    await upsertApp(sportarrApp, existingApps, headers, baseUrl);
+  }
 
   await triggerIndexerSync(headers, baseUrl);
 }

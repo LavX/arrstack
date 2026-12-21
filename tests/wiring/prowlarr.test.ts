@@ -1,6 +1,11 @@
-import { test, expect } from "bun:test";
+import { test, expect, afterEach } from "bun:test";
 import { PUBLIC_INDEXERS, addProwlarrIndexers } from "../../src/wiring/prowlarr-indexers.js";
 import { registerProwlarrApps } from "../../src/wiring/prowlarr-apps.js";
+
+const origFetch = globalThis.fetch;
+afterEach(() => {
+  globalThis.fetch = origFetch;
+});
 
 test("PUBLIC_INDEXERS has 8 entries with required fields", () => {
   expect(PUBLIC_INDEXERS).toHaveLength(8);
@@ -38,4 +43,54 @@ test("registerProwlarrApps is exported as async function", () => {
   const result = registerProwlarrApps("pk", "sk", "rk", "http://localhost:9696");
   expect(result).toBeInstanceOf(Promise);
   result.catch(() => {});
+});
+
+test("registerProwlarrApps registers Sportarr via Sonarr profile when sportarrKey is provided", async () => {
+  const postedApps: any[] = [];
+  globalThis.fetch = (async (url: any, init: any) => {
+    const u = String(url);
+    const method = init?.method ?? "GET";
+    if (u.endsWith("/api/v1/applications") && method === "GET") {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    if (u.endsWith("/api/v1/applications") && method === "POST") {
+      postedApps.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: postedApps.length }), { status: 201 });
+    }
+    if (u.endsWith("/api/v1/command") && method === "POST") {
+      return new Response(JSON.stringify({ id: 1 }), { status: 201 });
+    }
+    return new Response("not found", { status: 404 });
+  }) as any;
+
+  await registerProwlarrApps("pk", "sk", "rk", "http://prowlarr.test", "sp-key");
+  expect(postedApps.map((a) => a.name)).toEqual(["Sonarr", "Radarr", "Sportarr"]);
+  const sportarr = postedApps.find((a) => a.name === "Sportarr");
+  expect(sportarr.implementation).toBe("Sonarr");
+  expect(sportarr.configContract).toBe("SonarrSettings");
+  expect(sportarr.fields).toContainEqual({ name: "baseUrl", value: "http://sportarr:1867" });
+  expect(sportarr.fields).toContainEqual({ name: "apiKey", value: "sp-key" });
+  expect(sportarr.fields.find((f: any) => f.name === "syncCategories")?.value).toContain(5060);
+});
+
+test("registerProwlarrApps omits Sportarr when sportarrKey is empty", async () => {
+  const postedApps: any[] = [];
+  globalThis.fetch = (async (url: any, init: any) => {
+    const u = String(url);
+    const method = init?.method ?? "GET";
+    if (u.endsWith("/api/v1/applications") && method === "GET") {
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
+    if (u.endsWith("/api/v1/applications") && method === "POST") {
+      postedApps.push(JSON.parse(init.body));
+      return new Response(JSON.stringify({ id: postedApps.length }), { status: 201 });
+    }
+    if (u.endsWith("/api/v1/command") && method === "POST") {
+      return new Response(JSON.stringify({ id: 1 }), { status: 201 });
+    }
+    return new Response("not found", { status: 404 });
+  }) as any;
+
+  await registerProwlarrApps("pk", "sk", "rk", "http://prowlarr.test");
+  expect(postedApps.map((a) => a.name)).toEqual(["Sonarr", "Radarr"]);
 });

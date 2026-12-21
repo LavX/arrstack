@@ -609,3 +609,86 @@ export async function confirmLegacyTranslatorStopped(
     `Bazarr legacy-translator confirmation failed: HTTP ${res.status}\n${await readBody(res)}`,
   );
 }
+
+export interface BazarrSportarrWiringOptions {
+  bazarrApiKey: string;
+  sportarrApiKey: string;
+  base?: string;
+  sportarrHost?: string;
+  sportarrPort?: number;
+}
+
+export type BazarrSportarrWiringResult = "configured" | "exists";
+
+// Registers Sportarr as a native Bazarr+ arr instance (POST /api/system/arr-instances)
+// and enables settings.general.use_sportarr (POST /api/system/settings). Idempotent:
+// if any Sportarr instance is already registered in Bazarr+, leave user settings intact.
+export async function configureBazarrSportarr(
+  opts: BazarrSportarrWiringOptions,
+): Promise<BazarrSportarrWiringResult> {
+  const base = opts.base ?? "http://localhost:6767";
+  const sportarrHost = opts.sportarrHost ?? "sportarr";
+  const sportarrPort = opts.sportarrPort ?? 1867;
+
+  await waitForBazarrApiReady(base, opts.bazarrApiKey);
+
+  const listRes = await fetchWithRetry(`${base}/api/system/arr-instances?kind=sportarr`, {
+    headers: { "X-API-KEY": opts.bazarrApiKey },
+  });
+  if (!listRes.ok) {
+    throw new Error(
+      `Bazarr GET /api/system/arr-instances?kind=sportarr failed: HTTP ${listRes.status}\n${await readBody(listRes)}`,
+    );
+  }
+  const existing = (await listRes.json()) as unknown;
+  if (Array.isArray(existing) && existing.length > 0) {
+    return "exists";
+  }
+
+  const createRes = await fetchWithRetry(`${base}/api/system/arr-instances`, {
+    method: "POST",
+    headers: {
+      "X-API-KEY": opts.bazarrApiKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      kind: "sportarr",
+      name: "Sportarr",
+      ip: sportarrHost,
+      port: sportarrPort,
+      base_url: "",
+      ssl: false,
+      verify_ssl: false,
+      api_key: opts.sportarrApiKey,
+      enabled: true,
+      is_default: true,
+    }),
+  });
+  if (createRes.status === 409) {
+    return "exists";
+  }
+  if (!createRes.ok) {
+    throw new Error(
+      `Bazarr POST /api/system/arr-instances (sportarr) failed: HTTP ${createRes.status}\n${await readBody(createRes)}`,
+    );
+  }
+
+  const enableForm = new URLSearchParams({
+    "settings-general-use_sportarr": "true",
+  });
+  const enableRes = await fetchWithRetry(`${base}/api/system/settings`, {
+    method: "POST",
+    headers: {
+      "X-API-KEY": opts.bazarrApiKey,
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: enableForm.toString(),
+  });
+  if (!enableRes.ok) {
+    throw new Error(
+      `Bazarr POST /api/system/settings (use_sportarr) failed: HTTP ${enableRes.status}\n${await readBody(enableRes)}`,
+    );
+  }
+
+  return "configured";
+}

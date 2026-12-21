@@ -106,9 +106,9 @@ Layout created under the storage root (TRaSH Guides compliant):
 ```
 data/
   torrents/
-    tv/ movies/ music/ books/
+    tv/ movies/ music/ books/ sports/
   media/
-    tv/ movies/ music/
+    tv/ movies/ music/ sports/
 ```
 
 ### 3. Admin credentials
@@ -131,6 +131,7 @@ Toggle each service. Defaults in bold.
 | FlareSolverr  | **on**  | Cloudflare challenge solver |
 | Sonarr        | **on**  | TV automation |
 | Radarr        | **on**  | Movie automation |
+| Sportarr      | off     | Sports event automation (optional) |
 | Bazarr+       | **on**  | Subtitles, LavX fork with AI translator |
 | Jellyfin      | **on**  | Media server |
 | Jellyseerr    | **on**  | Request frontend |

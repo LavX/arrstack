@@ -2,6 +2,7 @@ import { describe, expect, test, afterEach } from "bun:test";
 import {
   BazarrSettingsReadValidationError,
   configureBazarrLanguages,
+  configureBazarrSportarr,
   confirmLegacyTranslatorStopped,
   waitForBazarrApiReady,
 } from "../../src/wiring/bazarr.js";
@@ -629,5 +630,82 @@ describe("confirmLegacyTranslatorStopped", () => {
       }),
     ).rejects.toThrow();
     expect(Date.now() - start).toBeLessThan(250);
+  });
+});
+
+describe("configureBazarrSportarr", () => {
+  const origFetch = globalThis.fetch;
+  afterEach(() => {
+    globalThis.fetch = origFetch;
+  });
+
+  test("registers native Sportarr instance and enables use_sportarr when none exists", async () => {
+    const calls: Array<{ url: string; method: string; body?: string }> = [];
+    globalThis.fetch = (async (url: any, init: any) => {
+      const u = String(url);
+      const method = init?.method ?? "GET";
+      calls.push({ url: u, method, body: typeof init?.body === "string" ? init.body : undefined });
+      if (u.endsWith("/api/system/status")) {
+        return new Response(JSON.stringify({ data: {} }), { status: 200 });
+      }
+      if (u.endsWith("/api/system/arr-instances?kind=sportarr")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (u.endsWith("/api/system/arr-instances") && method === "POST") {
+        return new Response(JSON.stringify({ id: 1, kind: "sportarr" }), { status: 201 });
+      }
+      if (u.endsWith("/api/system/settings") && method === "POST") {
+        return new Response(null, { status: 204 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as any;
+
+    await expect(
+      configureBazarrSportarr({
+        bazarrApiKey: "BZKEY",
+        sportarrApiKey: "SPKEY",
+        base: "http://bz.test",
+      }),
+    ).resolves.toBe("configured");
+
+    const createCall = calls.find((c) => c.url.endsWith("/api/system/arr-instances") && c.method === "POST");
+    expect(createCall).toBeDefined();
+    expect(JSON.parse(createCall!.body!)).toMatchObject({
+      kind: "sportarr",
+      name: "Sportarr",
+      ip: "sportarr",
+      port: 1867,
+      api_key: "SPKEY",
+      enabled: true,
+      is_default: true,
+    });
+
+    const settingsCall = calls.find((c) => c.url.endsWith("/api/system/settings") && c.method === "POST");
+    expect(settingsCall).toBeDefined();
+    expect(new URLSearchParams(settingsCall!.body!).get("settings-general-use_sportarr")).toBe("true");
+  });
+
+  test("returns exists without modifying settings when a Sportarr instance already exists", async () => {
+    const calls: string[] = [];
+    globalThis.fetch = (async (url: any, init: any) => {
+      const u = String(url);
+      calls.push(`${init?.method ?? "GET"} ${u}`);
+      if (u.endsWith("/api/system/status")) {
+        return new Response(JSON.stringify({ data: {} }), { status: 200 });
+      }
+      if (u.endsWith("/api/system/arr-instances?kind=sportarr")) {
+        return new Response(JSON.stringify([{ id: 1, kind: "sportarr", name: "Sportarr" }]), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as any;
+
+    await expect(
+      configureBazarrSportarr({
+        bazarrApiKey: "BZKEY",
+        sportarrApiKey: "SPKEY",
+        base: "http://bz.test",
+      }),
+    ).resolves.toBe("exists");
+    expect(calls.some((c) => c.startsWith("POST "))).toBe(false);
   });
 });

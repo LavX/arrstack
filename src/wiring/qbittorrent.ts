@@ -5,6 +5,7 @@ const CATEGORIES = [
   { name: "movies", savePath: "/data/torrents/movies" },
   { name: "music", savePath: "/data/torrents/music" },
   { name: "books", savePath: "/data/torrents/books" },
+  { name: "sportarr", savePath: "/data/torrents/sports" },
 ] as const;
 
 export async function configureQbit(

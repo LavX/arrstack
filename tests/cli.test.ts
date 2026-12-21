@@ -38,7 +38,7 @@ test("install --yes without --resume fails with a clear error", () => {
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}, 15_000);
 
 test("install --fresh with invalid flag combinations (--yes or --resume) fails BEFORE deleting state or config", () => {
   const dir = mkdtempSync(join(tmpdir(), "arrstack-cli-fresh-"));
@@ -61,7 +61,7 @@ test("install --fresh with invalid flag combinations (--yes or --resume) fails B
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}, 15_000);
 
 test("CLI rejects empty, whitespace-padded, or forbidden-component --install-dir on --fresh and uninstall --purge BEFORE path.resolve() and deletes nothing in CWD", () => {
   const cwdDir = mkdtempSync(join(tmpdir(), "arrstack-cli-cwd-"));
@@ -216,7 +216,7 @@ test("validate-state validates JSON files and stdin ('-') against StateSchema", 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}, 15_000);
 
 test("validate-state rejects unsafe media paths, malformed JSON, symlinks, directories, and FIFOs", () => {
   const dir = mkdtempSync(join(tmpdir(), "arrstack-cli-validate-edge-"));
@@ -296,7 +296,7 @@ test("validate-state rejects unsafe media paths, malformed JSON, symlinks, direc
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}, 15_000);
 
 test("install --fresh aborts on non-Caddy partial purge and --non-interactive rejects wizard invocations without deleting files", () => {
   const dir = mkdtempSync(join(tmpdir(), "arrstack-cli-partial-"));

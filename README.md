@@ -102,6 +102,7 @@ Twelve services, grouped by role. Each runs in its own container under the share
 | Indexer | FlareSolverr | Cloudflare challenge solver, wired as a Prowlarr proxy tag |
 | Arr | Sonarr | TV show manager, linked to Prowlarr + qBittorrent + Bazarr+ |
 | Arr | Radarr | Movie manager, linked to Prowlarr + qBittorrent + Bazarr+ |
+| Optional | Sportarr | Sports event PVR (UFC, F1, football, etc.), auto-wired to Prowlarr, qBittorrent, Bazarr+, and Jellyfin when enabled |
 | Media | Jellyfin | Media server, hardware transcoding auto-detected |
 | Request | Jellyseerr | Request UI, Jellyfin auth pre-imported, `/setup` skipped |
 | Reverse proxy | Caddy | TLS terminator, LAN or DuckDNS or Cloudflare DNS-01 wildcard |

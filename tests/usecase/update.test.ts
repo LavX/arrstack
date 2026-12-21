@@ -2164,6 +2164,22 @@ test("runUpdate refuses to clear bazarr_restart_pending when config.yaml credent
       "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!bool |\n    no\n",
       /invalid !!bool scalar/i,
     ],
+    [
+      "auth:\n  type: !!binary form\n  apikey: abc\n",
+      /invalid auth\.type/i,
+    ],
+    [
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!pairs\n    -\n",
+      /invalid tag:yaml\.org,2002:pairs/i,
+    ],
+    [
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: !!timestamp 0001-01-01T00:00:00+01:00\n",
+      /invalid !!timestamp scalar/i,
+    ],
+    [
+      "auth:\n  type: form\n  apikey: abc\nprovider:\n  value: 2026-01-01T23:59:59.9999999Z\n",
+      /invalid timestamp/i,
+    ],
   ] as const) {
     const badAuthDir = makeInstallDir(true, false);
     seedBazarrConfig(badAuthDir, badAuthYaml);

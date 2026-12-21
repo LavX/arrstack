@@ -340,10 +340,29 @@ function isValidDynaconfTimestampString(raw: string): boolean {
     const minute = Number(m[5]);
     const second = Number(m[6]);
     if (hour > 23 || minute > 59 || second > 59) return false;
-    if (m[9] !== undefined) {
+    const fracRaw = m[7];
+    if (fracRaw && fracRaw.length > 0) {
+      let fraction = Number(fracRaw.slice(0, 6).padEnd(6, "0"));
+      if (fracRaw.length > 6 && Number(fracRaw[6]) > 4) {
+        fraction += 1;
+      }
+      // Python datetime(..., microsecond) raises ValueError when ruamel's
+      // 7th-digit rounding overflows to 1_000_000 (e.g. `.9999995..`).
+      if (fraction > 999999) return false;
+    }
+    if (m[8] !== undefined && m[9] !== undefined) {
+      const tzSign = m[8];
       const tzHour = Number(m[9]);
       const tzMinute = m[10] !== undefined ? Number(m[10]) : 0;
-      if (tzHour > 23 || tzMinute > 59) return false;
+      // Match Python's `data -= timedelta(hours=tz_hour, minutes=tz_minute)`
+      // representable year boundary (0001..9999) to catch OverflowError.
+      const baseDt = new Date(0);
+      baseDt.setUTCFullYear(year, month - 1, day);
+      baseDt.setUTCHours(hour, minute, second, 0);
+      const deltaMs = (tzHour * 60 + tzMinute) * 60_000 * (tzSign === "-" ? -1 : 1);
+      const adjusted = new Date(baseDt.getTime() - deltaMs);
+      const adjYear = adjusted.getUTCFullYear();
+      if (adjYear < 1 || adjYear > 9999) return false;
     }
   }
   return true;
@@ -388,10 +407,17 @@ function isValidDynaconfPairsOrOmapSeq(node: YAMLSeq): boolean {
     }
   ).srcToken;
   if (srcToken && Array.isArray(srcToken.items)) {
-    for (const item of srcToken.items) {
-      if (!item) continue;
-      // Ignore separator-only trailing-comma CST entries (e.g. `[{a: 1},]`).
-      if (item.key === undefined && item.value === undefined) continue;
+    const isFlowSeq = srcToken.type === "flow-collection";
+    for (let idx = 0; idx < srcToken.items.length; idx += 1) {
+      const item = srcToken.items[idx];
+      if (!item) return false;
+      // Only skip a trailing-comma separator entry at the end of a flow
+      // sequence (`[{a: 1},]`). Empty block-sequence entries (`-`) are null
+      // elements that Dynaconf rejects with ConstructorError.
+      if (item.key === undefined && item.value === undefined) {
+        if (isFlowSeq && idx === srcToken.items.length - 1) continue;
+        return false;
+      }
       // Compact flow-pair syntax (`[a: 1, b: 2]`) is a valid single-entry map.
       if (item.key !== undefined) continue;
       const val = item.value;
@@ -566,6 +592,25 @@ export function validateBazarrYamlForDynaconf(
   return err ? { ok: false, reason: err } : { ok: true };
 }
 
+// Tag-aware resolution for `auth.type`: accepts only untagged or `!!str`
+// `"form"` / `"basic"`, or untagged / `!!null` `null`. Rejects non-string
+// explicit tags like `!!binary form` (which Dynaconf constructs as `bytes`,
+// causing Bazarr+ to reset `auth.type` to `None`).
+function resolveBazarrAuthTypeNode(
+  doc: YAML.Document,
+  node: unknown,
+): "form" | "basic" | null | undefined {
+  const resolved = resolveYamlNode(doc, node);
+  if (!isScalar(resolved)) return undefined;
+  if (resolved.tag) {
+    if (resolved.tag === "tag:yaml.org,2002:null") return null;
+    if (resolved.tag !== "tag:yaml.org,2002:str") return undefined;
+  }
+  const val = resolved.value;
+  if (val === "form" || val === "basic" || val === null) return val;
+  return undefined;
+}
+
 function formatDiagnosticValue(value: unknown): string {
   if (typeof value === "bigint") return value.toString();
   return JSON.stringify(value);
@@ -609,11 +654,16 @@ export function validateBazarrAuthConfig(
     return { ok: false, reason: "config.yaml is missing an explicit auth.type" };
   }
   const resolvedType = resolveYamlNode(doc, typeNode);
-  const authType = isScalar(resolvedType) ? resolvedType.value : undefined;
-  if (authType !== "form" && authType !== "basic" && authType !== null) {
+  const authType = resolveBazarrAuthTypeNode(doc, typeNode);
+  if (authType === undefined) {
+    const diagValue = isScalar(resolvedType)
+      ? resolvedType.tag
+        ? `${resolvedType.tag} ${String(resolvedType.value)}`
+        : resolvedType.value
+      : undefined;
     return {
       ok: false,
-      reason: `config.yaml has invalid auth.type (${formatDiagnosticValue(authType)})`,
+      reason: `config.yaml has invalid auth.type (${formatDiagnosticValue(diagValue)})`,
     };
   }
   for (const field of ["username", "password"] as const) {
@@ -1266,10 +1316,7 @@ export function readExistingBazarrAuthType(
     if (findConflictingSectionsInDoc(doc).length > 0) return undefined;
     const authSection = getSectionNode(doc, "auth");
     if (!authSection) return undefined;
-    const rawTypeNode = resolveYamlNode(doc, getMapEntryWithMerge(doc, authSection, "type"));
-    const t = isScalar(rawTypeNode) ? rawTypeNode.value : undefined;
-    if (t === "form" || t === "basic" || t === null) return t;
-    return undefined;
+    return resolveBazarrAuthTypeNode(doc, getMapEntryWithMerge(doc, authSection, "type"));
   } catch {
     return undefined;
   }
@@ -1292,10 +1339,10 @@ function readPlaintextOrDecryptedBazarrAuth(existingYaml: string): {
     if (!authSection) {
       return { authType: undefined, username: undefined, password: undefined };
     }
-    const rawTypeNode = resolveYamlNode(doc, getMapEntryWithMerge(doc, authSection, "type"));
-    const rawType = isScalar(rawTypeNode) ? rawTypeNode.value : undefined;
-    const authType =
-      rawType === "form" || rawType === "basic" || rawType === null ? rawType : undefined;
+    const authType = resolveBazarrAuthTypeNode(
+      doc,
+      getMapEntryWithMerge(doc, authSection, "type"),
+    );
     const generalSection = getSectionNode(doc, "general");
     const masterRes = generalSection
       ? resolveDynaconfStringScalar(
@@ -1657,7 +1704,7 @@ export function mergeBazarrConfig(
   // auth.session_generation whenever the effective login identity changes
   // (whether via credential sync, repairing an invalid auth.type, or filling
   // missing credentials).
-  const prevAuthType = getVal("auth", "type");
+  const prevAuthType = resolveBazarrAuthTypeNode(outDoc, outDoc.getIn(["auth", "type"], true));
   const prevAuthUsername = getVal("auth", "username");
   const prevAuthPassword = getVal("auth", "password");
   if (opts.authType === null && (prevAuthType === "form" || prevAuthType === "basic")) {
@@ -1674,7 +1721,7 @@ export function mergeBazarrConfig(
   } else if (!isValidAuthType) {
     replaceScalarClean(["auth", "type"], "form");
   }
-  const nextAuthType = getVal("auth", "type");
+  const nextAuthType = resolveBazarrAuthTypeNode(outDoc, outDoc.getIn(["auth", "type"], true));
   const authDisabled = nextAuthType === null;
   if (!authDisabled) {
     if (mergeOpts.syncCredentials || !isNonEmptyString(getVal("auth", "username"))) {
@@ -1685,7 +1732,7 @@ export function mergeBazarrConfig(
     }
   }
   const loginChanged =
-    prevAuthType !== getVal("auth", "type") ||
+    prevAuthType !== nextAuthType ||
     prevAuthUsername !== getVal("auth", "username") ||
     prevAuthPassword !== getVal("auth", "password");
   if (loginChanged) {
